@@ -2,9 +2,10 @@
   "name": "oil-perps-price-pusher",
   "version": "1.0.0",
   "private": true,
-  "description": "Keeps the commodity markets' Pyth push-feed accounts fresh (docs/lp-pool.md D54)",
+  "description": "Keeps the commodity markets' Pyth push-feed accounts fresh, and pauses a market whose feed lags (docs/lp-pool.md D54, D55)",
   "scripts": {
     "start": "tsx src/main.ts",
+    "watch": "tsx src/watcher.ts",
     "selftest": "tsx src/selftest.ts",
     "typecheck": "tsc -p tsconfig.json"
   },

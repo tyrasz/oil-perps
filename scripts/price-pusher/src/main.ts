@@ -67,7 +67,7 @@ interface Config {
   commodities: string[];
 }
 
-function log(event: string, fields: Record<string, unknown> = {}): void {
+export function log(event: string, fields: Record<string, unknown> = {}): void {
   const out = { t: new Date().toISOString(), event, ...fields };
   console.log(JSON.stringify(out, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
 }
@@ -122,7 +122,7 @@ export function loadConfig(argv: string[], env: NodeJS.ProcessEnv = process.env)
   };
 }
 
-function loadKeypair(env: NodeJS.ProcessEnv = process.env): Keypair {
+export function loadKeypair(env: NodeJS.ProcessEnv = process.env): Keypair {
   const file = env.PUSHER_KEYPAIR || env.ANCHOR_WALLET || path.join(os.homedir(), '.config/solana/id.json');
   return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(file, 'utf8'))));
 }
@@ -147,7 +147,7 @@ interface HermesParsed {
   price: { price: string; conf: string; expo: number; publish_time: number };
 }
 
-async function hermesQuotes(hermes: HermesClient, ids: string[]): Promise<Map<string, Quote>> {
+export async function hermesQuotes(hermes: HermesClient, ids: string[]): Promise<Map<string, Quote>> {
   const update = await hermes.getLatestPriceUpdates(ids, { parsed: true });
   const out = new Map<string, Quote>();
   for (const p of (update.parsed ?? []) as HermesParsed[]) {
@@ -164,7 +164,7 @@ async function hermesQuotes(hermes: HermesClient, ids: string[]): Promise<Map<st
  * Send `txs` in order (the SDK's VAA posting must land before the feed
  * update): each to every RPC, rebroadcast until the first RPC confirms it.
  */
-async function sendInOrder(txs: VersionedTransaction[], connections: Connection[], timeoutMs = 45_000): Promise<string[]> {
+export async function sendInOrder(txs: VersionedTransaction[], connections: Connection[], timeoutMs = 45_000): Promise<string[]> {
   const sigs: string[] = [];
   for (const tx of txs) {
     const raw = tx.serialize();
