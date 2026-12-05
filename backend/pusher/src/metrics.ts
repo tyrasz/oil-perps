@@ -61,6 +61,11 @@ export function serve(reg: Registry, health: HealthFn, host: string, port: numbe
     res.writeHead(404);
     res.end();
   });
+  // A port already taken is a configuration error: say so and exit 2
+  server.on('error', (e) => {
+    console.error(`metrics: cannot listen on ${host}:${port}: ${(e as Error).message} (set METRICS_PORT, 0 = off)`);
+    process.exit(2);
+  });
   server.listen(port, host);
   return server;
 }

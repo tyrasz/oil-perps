@@ -84,13 +84,14 @@ curl -sf "http://127.0.0.1:9474/metrics" > "$WORK/4-metrics.prom" || fail "/metr
 grep -q '"event":"error"' "$WORK/4-run.log" || fail "the injected outage was not seen"
 # Every failed push must be the injected Hermes outage, nothing on chain
 if grep '"event":"pushFailed"' "$WORK/4-run.log" | grep -v 'Hermes endpoint failed' | grep -q .; then fail "a push failed on chain: $(grep '"event":"pushFailed"' "$WORK/4-run.log" | grep -v 'Hermes endpoint' | head -1)"; fi
-"${TSX[@]}" e2e/leftover-vaas.ts > "$WORK/4-vaas.json" || fail "encoded VAAs left open: $(cat "$WORK/4-vaas.json")"
 echo "e2e: 4 ok: 60 s live, outage recovered; $(grep -E '^pusher_(push_batches|transactions)_total|^pusher_push_failures' "$WORK/4-metrics.prom" | tr '\n' ' ')"
 
 # 6. Graceful stop (before 5, so nothing else writes the accounts)
 kill -TERM "$PUSHER_PID"; set +e; wait "$PUSHER_PID"; code=$?; set -e
 [ "$code" = 0 ] && grep -q '"event":"stop"' "$WORK/4-run.log" || fail "graceful stop: exit $code"
-echo "e2e: 6 ok: SIGTERM -> stop, exit 0"
+# Only once stopped: a push in flight has its encoded VAA open for a moment
+"${TSX[@]}" e2e/leftover-vaas.ts > "$WORK/6-vaas.json" || fail "encoded VAAs left open: $(cat "$WORK/6-vaas.json")"
+echo "e2e: 6 ok: SIGTERM -> stop, exit 0; no encoded VAA left open"
 
 # 5. An older update is skipped
 "${TSX[@]}" e2e/older-update.ts GOLD > "$WORK/5-older.json" || fail "older update: $(cat "$WORK/5-older.json")"

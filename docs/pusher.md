@@ -239,10 +239,10 @@ The pusher **narrows** the window: the stored price is at most one heartbeat (5 
   - a locally signed slot;
   - Hermes 401, failover and older updates against an in-process mock;
   - the lag watcher's cases.
-- **`e2e/pyth-e2e.sh`** (by hand; needs the Agave 4.4.1 CLI) runs the pusher on Pyth's real programs ([below](#pyth-programs-on-localnet)) for all five feeds. Results of 2026-12-05:
+- **`e2e/pyth-e2e.sh`** (by hand; needs the Agave 4.4.1 CLI) runs the pusher on Pyth's real programs ([below](#pyth-programs-on-localnet)) for all five feeds, on either pair (`PYTH_PAIR=pro|legacy`). Results of 2026-12-05, both pairs the same:
   1. a wrong key: Hermes 401, exit 3, nothing sent;
   2. `--dry-run` built 4 transactions for 5 feeds and sent nothing (balance unchanged);
-  3. `--once` created the 5 shard-0 accounts (owner `rec2HHDD…`, Full, each feed id, 0.00182352 SOL each) in 4 transactions;
+  3. `--once` created the 5 shard-0 accounts (owner the pair's Receiver, Full, each feed id, 0.00182352 SOL each) in 4 transactions;
   4. 60 s live, with 8 Hermes 503s injected: every account stayed under 15 s old and the outage was recovered. 0 pushes failed on chain, and no encoded VAA was left open;
   5. an update 3 s older than the stored one was skipped by the push oracle: the transaction succeeded and the account was unchanged. Pyth's code says the same: "Pushing a stale price succeeds without changing the on-chain state";
   6. SIGTERM: `stop`, exit 0;
