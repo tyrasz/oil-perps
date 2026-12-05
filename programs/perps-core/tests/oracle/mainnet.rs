@@ -150,7 +150,7 @@ fn fixtures() -> Vec<Fixture> {
         },
         // Written on a localnet by the real pro-compatible push oracle,
         // Receiver and Wormhole (cloned from mainnet) when
-        // scripts/price-pusher pushed a mainnet XAU/USD update (D54): what
+        // the price pusher (backend/pusher) pushed a mainnet XAU/USD update (D54): what
         // the protocol's pusher will leave in the GOLD market's account
         Fixture {
             file: "localnet_pusher_xau_usd_pro.bin",

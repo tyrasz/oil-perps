@@ -17,7 +17,8 @@ cover](#what-a-live-run-covers-and-cannot-cover), [CI](#ci), and the on-chain
 pieces: [test schedule](#test-schedule-schedule_test_hourly--2-d46),
 [feature gate](#feature-gate-perps-core-localnet),
 [mock oracle](#mock-oracle-programsmock-pyth),
-[localnet build](#localnet-build), [safety](#safety).
+[price sources](#price-sources) (mock-pyth, or Pyth's real programs with the
+pusher), [localnet build](#localnet-build), [safety](#safety).
 
 ## Running a live simulation
 
@@ -66,6 +67,7 @@ crosses one close and one reopen in about 40 minutes.
 | `scripts/localnet/src/checker.ts` | live invariant checker and report |
 | `scripts/localnet/src/{lib,view,params}.ts` | shared: localhost guard, PDAs, sending and error classification, consistent reads, parameters |
 | `scripts/localnet/src/logic.ts`, `selftest.ts` | the harness's pure decisions (reopen print, checker coverage, gap and bad-debt measurement, gapper sizing) and their validator-free tests (CI) |
+| `scripts/localnet/src/stalecheck.ts` | `PRICE_SOURCE=pyth` only: after the pusher stops, an open on the stale push-oracle account must be refused `StaleOraclePrice` |
 | `scripts/localnet/screenshots.js` | the frontend against the running validator, Playwright screenshots |
 
 Everything lives under `target/` (gitignored): the ledger in
@@ -640,6 +642,51 @@ its price at will.
   reasons on a price no instruction can read. The self-test covers the
   encoders and the decoder.
 
+## Price sources
+
+`PRICE_SOURCE` picks what owns and writes the OIL feed (default `mock`, the
+CI and smoke default for speed):
+
+| | `mock` | `pyth` |
+|---|---|---|
+| oracle program (`config.oracle_program`) | mock-pyth | Pyth's Receiver `rec2HHDD…` (the pro pair), dumped from mainnet |
+| feed account | a mock-pyth account | the push oracle's shard-0 PDA for the OIL feed id, as on mainnet |
+| who writes it | the price driver, `mock_pyth_set_price` | the price driver publishes to a mock Hermes; `backend/pusher` pushes it through Pyth's push oracle, Receiver and Wormhole receiver |
+| extra components | none | `hermes`, `pusher`, `monitor` (run.sh requires them alive) |
+
+```
+PRICE_SOURCE=pyth DURATION_SECS=1500 MIN_WEEKLY_REOPENS=1 REOPEN_TAIL_SECS=300 \
+  REPORT_DIR=/some/dir scripts/localnet/run.sh
+```
+
+With `pyth`, `up.sh` does the following:
+
+1. Runs `backend/pusher/e2e/pyth-mainnet/fetch.sh pro`. The first time, this is one read-only pass over mainnet (`solana program dump`, `solana account`) into `target/pyth-mainnet`. Every run checks the files against the committed SHA-256 pins.
+2. Writes a genesis with a **local guardian set** (`e2e/genesis.ts`), replacing mainnet's guardian set at the same index and with the same layout.
+3. Loads the Receiver, the push oracle and the Wormhole receiver as `--bpf-program`. They are sBPF v0 and run on solana-test-validator 4.4.1 with no feature flag ([pusher.md](pusher.md#pyth-programs-on-localnet)).
+4. Starts the mock Hermes. It needs a random bearer key, so the authorization path runs, and serves the OIL feed with updates signed by the local guardians. Its Merkle proofs have mainnet's 12 nodes.
+5. Starts the pusher (`MARKET_HOURS=test-hourly`, 500 ms polls, 5 s heartbeat, two RPC URLs, its own fee-payer key).
+6. Runs `setup.ts`. Setup publishes the start price and waits for the pusher's first push to create the account, before `initialize_market` pins it.
+7. Starts the staleness monitor, and the components as usual.
+
+The price driver's path is unchanged:
+
+- **Prints and gaps:** the GBM, the jumps and every reopen gap are the same.
+- **Publishing:** each print goes to the mock Hermes with the chain time as publish time.
+- **Reopen print:** it goes out `PRICE_REOPEN_LEAD_SECS` = 6 s before the reopen (3 with mock-pyth). It must also pass through the pusher's poll and a confirmation, about 1–2 s here.
+- **Stale break:** nothing is published, so Hermes has nothing newer, the pusher has nothing to push, and the account goes stale on its own, as a real halted Pyth feed does. The quiet-time prober's `StaleOraclePrice` then comes from the real account.
+
+At the end of the run, `run.sh`:
+
+1. saves the pusher's and the monitor's `/metrics` (`pusher-metrics.prom`, `monitor-metrics.prom` in `REPORT_DIR`);
+2. stops the pusher with SIGTERM and requires a graceful `stop`;
+3. runs `stalecheck.ts`. It waits until the market is in session with the account over 60 s old (at most 15 minutes), and an open must be refused `StaleOraclePrice`. `STALECHECK=0` skips it.
+
+Needs `npm ci` in `backend/pusher` as well. Ports: the mock Hermes on
+`HERMES_PORT` (8788), the pusher's metrics on `PUSHER_METRICS_PORT` (9464),
+the monitor's on `MONITOR_METRICS_PORT` (9465). Results of the 2026-12-05 run:
+[lp-pool.md](lp-pool.md) D56.
+
 ## Localnet build
 
 ```
@@ -672,6 +719,11 @@ SBF_OUT_DIR=$PWD/target/deploy-localnet cargo test -p mock-pyth
   trusts whoever holds the feed authority, which is fine on localhost only.
 * Keep both binaries in `target/deploy-localnet` and only ever load them into
   `solana-test-validator` on localhost.
+* `PRICE_SOURCE=pyth` reads mainnet once (`solana program dump`, `solana
+  account`; nothing is signed or sent) and loads what it read into the local
+  validator only. The local guardian keys are generated per run under
+  `target/localnet/pyth` and are accepted by that genesis alone; the mock
+  Hermes binds 127.0.0.1 and the price driver refuses a non-local Hermes URL.
 * The harness talks to localhost only: every TypeScript component connects
   through `lib.ts` `connect()`, which throws on any RPC URL whose host is not
   `127.0.0.1`/`localhost`; `screenshots.js` checks the same; the validator

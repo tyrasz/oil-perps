@@ -9,7 +9,19 @@ DEPLOY=$ROOT/target/deploy-localnet
 KEEPER_BIN=${KEEPER_BIN:-$ROOT/backend/keeper/target/debug/oil-perps-keeper}
 PIDS=$LOCALNET_DIR/pids
 LOGS=$LOCALNET_DIR/logs
-export LOCALNET_DIR RPC_URL ANCHOR_WALLET=$WALLET
+# Price source (docs/localnet.md#price-sources): mock (default, mock-pyth) or
+# pyth (Pyth's real programs, the mock Hermes and backend/pusher)
+PRICE_SOURCE=${PRICE_SOURCE:-mock}
+case $PRICE_SOURCE in mock|pyth) ;; *) echo "localnet: PRICE_SOURCE must be mock or pyth" >&2; exit 1 ;; esac
+PUSHER_DIR=$ROOT/backend/pusher
+HERMES_PORT=${HERMES_PORT:-8788}
+MOCK_HERMES_URL=http://127.0.0.1:$HERMES_PORT
+PUSHER_METRICS_PORT=${PUSHER_METRICS_PORT:-9464}
+MONITOR_METRICS_PORT=${MONITOR_METRICS_PORT:-9465}
+# The components run.sh requires alive
+REQUIRED="validator price keeper bots checker"
+[ "$PRICE_SOURCE" = pyth ] && REQUIRED="$REQUIRED hermes pusher monitor"
+export LOCALNET_DIR RPC_URL ANCHOR_WALLET=$WALLET PRICE_SOURCE MOCK_HERMES_URL
 
 ts() {
   # ts-node from the root node_modules, transpile-only (tsc --noEmit checks types separately)

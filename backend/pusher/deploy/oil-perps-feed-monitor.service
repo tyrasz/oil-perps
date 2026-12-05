@@ -1,0 +1,25 @@
+# systemd unit for the feed staleness monitor (docs/pusher.md#monitor). Run it
+# on a different host from the pusher, with different RPCs: it is how a dead
+# pusher (or its host, key, Hermes access or RPCs) gets noticed. It holds no key.
+[Unit]
+Description=oil-perps Pyth feed staleness monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=monitor
+Group=monitor
+WorkingDirectory=/opt/oil-perps/backend/pusher
+EnvironmentFile=/etc/oil-perps/monitor.env
+Environment=NODE_OPTIONS=--no-warnings
+ExecStart=/usr/bin/node --import tsx src/monitor.ts
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

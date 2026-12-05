@@ -181,10 +181,14 @@ jobs:
       - run: npm run build
         working-directory: frontend
 
-  # The price pusher (scripts/price-pusher, docs/price-pusher.md, D54): its
-  # types and its decisions. The localnet end-to-end run (e2e/run.sh) clones
-  # Pyth's programs from mainnet and is run by hand.
-  price-pusher:
+  # The price pusher service (backend/pusher, docs/pusher.md, D54-D56): its
+  # types, its trigger, backoff, fee, market-hours and monitor decisions, the
+  # accumulator encoder against a real mainnet update, the Hermes client
+  # (401, failover) against an in-process mock, and the lag watcher's cases.
+  # The end-to-end runs on Pyth's real programs (e2e/pyth-e2e.sh, and the
+  # localnet harness with PRICE_SOURCE=pyth) read mainnet once and are run by
+  # hand (docs/pusher.md#tests).
+  pusher:
     name: Price pusher (typecheck, self-test)
     runs-on: ubuntu-latest
     steps:
@@ -193,11 +197,14 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: scripts/price-pusher/package-lock.json
+          cache-dependency-path: backend/pusher/package-lock.json
       - run: npm ci --ignore-scripts
-        working-directory: scripts/price-pusher
+        working-directory: backend/pusher
       - run: npm run typecheck && npm run selftest
-        working-directory: scripts/price-pusher
+        working-directory: backend/pusher
+      # The pinned SHA-256s of Pyth's mainnet programs: both pairs, well formed
+      - run: test "$(grep -cE '^[0-9a-f]{64} (pro|legacy) ' e2e/pyth-mainnet/pins.sha256)" = 12
+        working-directory: backend/pusher
 
   session-vectors:
     name: Session vectors up to date

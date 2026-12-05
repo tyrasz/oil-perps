@@ -48,6 +48,48 @@ export const VAMM_ID = new PublicKey("3Vft6oJxPvHXELuqrPgCdPqJf1LxGpqDxBdqNhJxLZ
 export const MOCK_PYTH_ID = new PublicKey("MockPyth11111111111111111111111111111111111");
 export const BPF_LOADER_UPGRADEABLE = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 
+// ---------------------------------------------------------------------------
+// Price source (docs/localnet.md#price-sources)
+// ---------------------------------------------------------------------------
+
+/**
+ * "mock" (default): the TEST ONLY mock-pyth program writes the feed.
+ * "pyth": Pyth's real Receiver, push oracle and Wormhole receiver (dumped
+ * from mainnet, a local guardian set at genesis) own the feed; the price
+ * driver publishes to the mock Hermes and backend/pusher pushes it
+ * (docs/pusher.md#localnet).
+ */
+export const PRICE_SOURCE: "mock" | "pyth" = process.env.PRICE_SOURCE === "pyth" ? "pyth" : "mock";
+if (process.env.PRICE_SOURCE && process.env.PRICE_SOURCE !== "mock" && process.env.PRICE_SOURCE !== "pyth") {
+  throw new Error(`PRICE_SOURCE ${process.env.PRICE_SOURCE}: mock or pyth`);
+}
+/** The pro-compatible pair (frontend/src/config/pythFeeds.ts), the one the pyth mode loads. */
+export const PYTH_RECEIVER_ID = new PublicKey("rec2HHDDnjLfj4kE7VyEtFA1HPGQLK33259532cRyHp");
+export const PYTH_PUSH_ORACLE_ID = new PublicKey("pyt2F414BA6dPttK6RddPZUdHfapoBN24GL5wbrPCou");
+export const MOCK_HERMES_URL = process.env.MOCK_HERMES_URL ?? "http://127.0.0.1:8788";
+
+/** The owner every price read checks: ProtocolConfig.oracle_program. */
+export function oracleProgramId(): PublicKey {
+  return PRICE_SOURCE === "pyth" ? PYTH_RECEIVER_ID : MOCK_PYTH_ID;
+}
+
+/** The push oracle's shard-0 account for a feed id (seeds [0u16 LE, feed id]), what a market pins in pyth mode. */
+export function pushFeedAccount(feedId: number[]): PublicKey {
+  return PublicKey.findProgramAddressSync([Buffer.from([0, 0]), Buffer.from(feedId)], PYTH_PUSH_ORACLE_ID)[0];
+}
+
+/** Publish a price to the mock Hermes (pyth mode): a new signed slot, which the pusher then pushes. */
+export async function hermesPublish(feedId: string, price8: bigint, conf8: bigint, publishTime: number): Promise<boolean> {
+  assertLocal(MOCK_HERMES_URL);
+  const r = await fetch(`${MOCK_HERMES_URL}/mock/price`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: feedId, price: Number(price8) / 1e8, conf: Number(conf8) / 1e8, publishTime }),
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => null);
+  return !!r?.ok;
+}
+
 export const SCHEDULE_TEST_HOURLY = 2;
 export const USDC = 1_000_000;
 export const CONTRACT = 1_000_000;
@@ -101,6 +143,8 @@ export interface LocalnetState {
   feed: string;
   /** The feed's Pyth feed id (hex), as the market pins it */
   feedId: string;
+  /** "mock" (mock-pyth writes the feed) or "pyth" (Pyth's programs, the pusher writes it) */
+  priceSource?: "mock" | "pyth";
   market: string;
   vault: string;
   vaultToken: string;
@@ -347,6 +391,8 @@ const PROGRAM_NAMES: Record<string, string> = {
   [MM_REGISTRY_ID.toBase58()]: "mm_registry",
   [ORDERBOOK_ID.toBase58()]: "orderbook",
   [MOCK_PYTH_ID.toBase58()]: "mock_pyth",
+  [PYTH_RECEIVER_ID.toBase58()]: "pyth_receiver",
+  [PYTH_PUSH_ORACLE_ID.toBase58()]: "pyth_push_oracle",
   "11111111111111111111111111111111": "system",
   TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA: "spl_token",
 };

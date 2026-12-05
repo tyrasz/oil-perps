@@ -10,7 +10,7 @@
 #      the guardian key, and the market reads is_paused;
 #   4. a key that is neither guardian nor admin is refused at start.
 # Needs the Agave 4.4.1 CLI on PATH, target/deploy/perps_core.so, `npm ci` in
-# the repository root and in scripts/price-pusher.
+# the repository root and in backend/pusher.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
