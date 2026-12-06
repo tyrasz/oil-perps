@@ -11,9 +11,16 @@
 // reopen print held back PRICE_STALE_REOPEN_DELAY seconds after the reopen,
 // so the market opens on a stale feed (StaleOraclePrice). Logs every
 // publish to logs/price.jsonl.
+//
+// PRICE_SOURCE=pyth (docs/localnet.md#price-sources): the same path, but each
+// print is published to the mock Hermes (a new slot signed by the local
+// guardian set) with the chain time as publish time, and backend/pusher
+// pushes it through Pyth's real programs. A print the driver does not make
+// (the stale break) is then a Hermes with nothing newer, as on a real
+// closed or halted feed.
 
 import { PublicKey } from "@solana/web3.js";
-import { PRICE_LOG, Rng, appendJsonl, chainTime, connect, loadState, log, mockPythSetPriceIx, namedKey, send, sleep, stopRequested } from "./lib";
+import { PRICE_LOG, PRICE_SOURCE, Rng, appendJsonl, chainTime, connect, hermesPublish, loadState, log, mockPythSetPriceIx, namedKey, send, sleep, stopRequested } from "./lib";
 import { isOpen, secondsSinceOpen } from "../../../frontend/src/utils/session";
 import { breakIndexAt, nextReopen, printReopenNow } from "./logic";
 
@@ -26,7 +33,9 @@ const JUMP_RATE = Number(process.env.PRICE_JUMP_RATE ?? 1 / 600); // per open se
 const JUMP_SIZE = Number(process.env.PRICE_JUMP_SIZE ?? 0.01);
 const BREAK_GAP = Number(process.env.PRICE_BREAK_GAP ?? 0.004);
 const FLOOR = 8; // stay above the market's $7.50 oracle floor
-const LEAD = Number(process.env.PRICE_REOPEN_LEAD_SECS ?? 3);
+// pyth mode: the print also has to go through the pusher (a poll and a
+// confirmation, ~1-2 s on localnet), so it goes out earlier
+const LEAD = Number(process.env.PRICE_REOPEN_LEAD_SECS ?? (PRICE_SOURCE === "pyth" ? 6 : 3));
 const STALE_BREAK = Number(process.env.PRICE_STALE_BREAK ?? 2);
 const STALE_DELAY = Number(process.env.PRICE_STALE_REOPEN_DELAY ?? 8);
 const FORCED = (process.env.PRICE_WEEKEND_GAPS ?? "").split(",").map((s) => s.trim()).filter(Boolean).map(Number);
@@ -52,7 +61,8 @@ async function main() {
   let weekends = 0;
   let lastT = await chainTime(conn);
   let published = 0;
-  log(C, `driving ${feed.toBase58()} from $${px} every ${TICK} s (σ ${(SIGMA * Math.sqrt(2_820) * 100).toFixed(1)}%/week)`);
+  if ((st.priceSource ?? "mock") !== PRICE_SOURCE) throw new Error(`state.json was set up with PRICE_SOURCE=${st.priceSource ?? "mock"}, this driver runs ${PRICE_SOURCE}`);
+  log(C, `driving ${feed.toBase58()} (${PRICE_SOURCE === "pyth" ? "through the mock Hermes and the pusher" : "mock-pyth"}) from $${px} every ${TICK} s (σ ${(SIGMA * Math.sqrt(2_820) * 100).toFixed(1)}%/week)`);
 
   // The reopen print of the current closed spell went out already
   let printed = false;
@@ -63,9 +73,12 @@ async function main() {
     const p8 = BigInt(Math.round(px * 1e8));
     // The last digit alternates so a republished frozen price is never a duplicate transaction
     const conf = p8 / 3_000n + BigInt(published++ % 2);
-    const r = await send(conn, "price-driver", "mock_pyth_set_price", [mockPythSetPriceIx(feed, authority.publicKey, p8, conf)], [authority], { cu: 20_000, noFetch: true });
-    appendJsonl(PRICE_LOG, { t, wall: Math.floor(Date.now() / 1000), price: px, open, event, ok: r.ok });
-    return r.ok;
+    const ok =
+      PRICE_SOURCE === "pyth"
+        ? await hermesPublish(st.feedId, p8, conf, t)
+        : (await send(conn, "price-driver", "mock_pyth_set_price", [mockPythSetPriceIx(feed, authority.publicKey, p8, conf)], [authority], { cu: 20_000, noFetch: true })).ok;
+    appendJsonl(PRICE_LOG, { t, wall: Math.floor(Date.now() / 1000), price: px, open, event, ok, source: PRICE_SOURCE });
+    return ok;
   };
   const schedule = st.marketConfig.sessionSchedule as number;
 

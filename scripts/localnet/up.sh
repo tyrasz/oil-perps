@@ -7,13 +7,19 @@
 #   2. setup.ts: mint, mock-pyth feed, protocol config, the OIL market on
 #      SCHEDULE_TEST_HOURLY with its seeded LP pool, venues, funded bot wallets
 #   3. the components in LOCALNET_COMPONENTS (default: price keeper bots checker)
+# PRICE_SOURCE=pyth (docs/localnet.md#price-sources) loads Pyth's real
+# Receiver, push oracle and Wormhole receiver instead of mock-pyth (dumped
+# from mainnet once by backend/pusher/e2e/pyth-mainnet/fetch.sh, read only,
+# SHA-256 pinned) with a local guardian set at genesis, and starts the mock
+# Hermes, backend/pusher and its staleness monitor before setup: the pusher's
+# first push creates the feed account the market pins.
 # Run scripts/localnet/build.sh first. Stop with scripts/localnet/down.sh.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 need solana-test-validator
 need solana
 
-for so in perps_core mm_registry orderbook prop_amm vamm mock_pyth; do
+for so in perps_core mm_registry orderbook prop_amm vamm $([ "$PRICE_SOURCE" = mock ] && echo mock_pyth); do
   [ -f "$DEPLOY/$so.so" ] || { echo "localnet: $DEPLOY/$so.so is missing: run scripts/localnet/build.sh" >&2; exit 1; }
 done
 [ -f "$ROOT/target/idl/perps_core.json" ] || { echo "localnet: IDLs missing: run scripts/localnet/build.sh" >&2; exit 1; }
@@ -24,6 +30,16 @@ fi
 
 rm -rf "$LOCALNET_DIR" "$LEDGER"
 mkdir -p "$PIDS" "$LOGS"
+
+if [ "$PRICE_SOURCE" = pyth ]; then
+  [ -d "$PUSHER_DIR/node_modules" ] || { echo "localnet: run npm ci in backend/pusher first" >&2; exit 1; }
+  # Cached under target/pyth-mainnet after the first fetch; checks the pins
+  "$PUSHER_DIR/e2e/pyth-mainnet/fetch.sh" pro
+  (cd "$PUSHER_DIR" && node --import tsx e2e/genesis.ts pro "$LOCALNET_DIR/pyth")
+  mapfile -t ORACLE_ARGS < "$LOCALNET_DIR/pyth/validator.args"
+else
+  ORACLE_ARGS=(--bpf-program MockPyth11111111111111111111111111111111111 "$DEPLOY/mock_pyth.so")
+fi
 
 # Disk: the test validator writes ~0.5 MB of RocksDB a second, mostly the
 # code_shred column family (coding shreds, which --limit-ledger-size does not
@@ -45,7 +61,7 @@ start validator solana-test-validator --reset --quiet \
   --upgradeable-program 2XhUqeGhdkhKdZXkjHmMmFMXBJfYVVCbFxKjKqkCdMzt "$DEPLOY/orderbook.so" "$WALLET" \
   --upgradeable-program PropAMM111111111111111111111111111111111111 "$DEPLOY/prop_amm.so" "$WALLET" \
   --upgradeable-program 3Vft6oJxPvHXELuqrPgCdPqJf1LxGpqDxBdqNhJxLZbm "$DEPLOY/vamm.so" "$WALLET" \
-  --bpf-program MockPyth11111111111111111111111111111111111 "$DEPLOY/mock_pyth.so"
+  "${ORACLE_ARGS[@]}"
 
 for i in $(seq 1 90); do
   solana -u "$RPC_URL" cluster-version >/dev/null 2>&1 && break
@@ -56,7 +72,30 @@ done
 # Let the first slots land before deploy-time accounts are read
 sleep 2
 
+if [ "$PRICE_SOURCE" = pyth ]; then
+  # The pusher's fee payer: its own key, holding only SOL (docs/pusher.md#keys)
+  mkdir -p "$LOCALNET_DIR/keys"
+  solana-keygen new --no-bip39-passphrase --silent --force -o "$LOCALNET_DIR/keys/pusher.json" > /dev/null
+  solana -u "$RPC_URL" -k "$WALLET" transfer --allow-unfunded-recipient "$LOCALNET_DIR/keys/pusher.json" 100 > /dev/null
+  OIL_FEED_ID=$(node -e "console.log(require('fs').readFileSync('$ROOT/frontend/src/config/pythFeeds.ts','utf8').match(/OIL: '(?:0x)?([0-9a-f]{64})'/)[1])")
+  # A local key, so the bearer-key path is exercised (Hermes' 401 included)
+  HERMES_KEY=localnet-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+  start hermes env -C "$PUSHER_DIR" node --import tsx src/mock/hermes.ts \
+    --guardians "$LOCALNET_DIR/pyth/guardians.json" --api-key "$HERMES_KEY" --port "$HERMES_PORT" --feed "$OIL_FEED_ID:75:-8"
+  start pusher env -C "$PUSHER_DIR" PYTH_PROGRAMS=pro PYTH_API_KEY="$HERMES_KEY" HERMES_URLS="$MOCK_HERMES_URL" \
+    RPC_URLS="$RPC_URL,http://localhost:$RPC_PORT" PUSHER_KEYPAIR="$LOCALNET_DIR/keys/pusher.json" MARKET_HOURS=test-hourly \
+    POLL_MS="${PUSHER_POLL_MS:-500}" HEARTBEAT_SECS="${PUSHER_HEARTBEAT_SECS:-5}" METRICS_PORT="$PUSHER_METRICS_PORT" MIN_BALANCE_SOL=1 \
+    node --import tsx src/main.ts OIL
+fi
+
 ts scripts/localnet/src/setup.ts 2>&1 | tee "$LOGS/setup.log"
+
+if [ "$PRICE_SOURCE" = pyth ]; then
+  # Independent of the pusher: reads the pinned account only (once it exists)
+  start monitor env -C "$PUSHER_DIR" PYTH_PROGRAMS=pro RPC_URLS="$RPC_URL" MARKET_HOURS=test-hourly \
+    MONITOR_MAX_AGE_SECS="${MONITOR_MAX_AGE_SECS:-20}" POLL_MS=2000 METRICS_PORT="$MONITOR_METRICS_PORT" \
+    node --import tsx src/monitor.ts OIL
+fi
 
 COMPONENTS=${LOCALNET_COMPONENTS-price keeper bots checker}
 state() { node -e "console.log(require('$LOCALNET_DIR/state.json')['$1'])"; }

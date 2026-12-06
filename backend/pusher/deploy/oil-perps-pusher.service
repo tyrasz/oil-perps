@@ -1,0 +1,33 @@
+# systemd unit for the price pusher (docs/pusher.md#deploying).
+#   install -d -o pusher -m 0700 /etc/oil-perps
+#   /etc/oil-perps/pusher.env       (pusher.env.example; mode 0600: holds PYTH_API_KEY)
+#   /etc/oil-perps/pusher-key.json  (the fee payer's keypair; mode 0400, owner pusher)
+#   checkout at /opt/oil-perps with `npm ci --ignore-scripts` in backend/pusher
+[Unit]
+Description=oil-perps Pyth price pusher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pusher
+Group=pusher
+WorkingDirectory=/opt/oil-perps/backend/pusher
+EnvironmentFile=/etc/oil-perps/pusher.env
+Environment=PUSHER_KEYPAIR=/etc/oil-perps/pusher-key.json NODE_OPTIONS=--no-warnings
+ExecStart=/usr/bin/node --import tsx src/main.ts
+# SIGTERM: it finishes the pass in flight (confirmations included), then exits 0
+KillSignal=SIGTERM
+TimeoutStopSec=90
+Restart=always
+RestartSec=2
+# 2 = configuration, 3 = Hermes refused the API key: a restart will not fix
+# either, so stay down (and alert on the unit failing)
+RestartPreventExitStatus=2 3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/oil-perps
+
+[Install]
+WantedBy=multi-user.target

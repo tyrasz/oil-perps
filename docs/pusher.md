@@ -1,0 +1,277 @@
+# Price pusher
+
+`backend/pusher` keeps every market's Pyth feed account fresh, watches that it stays fresh, and pauses a market whose feed lags. Each market pins the push oracle's shard-0 `PriceUpdateV2` account for its feed id ([lp-pool.md](lp-pool.md) D47, D51). On mainnet, Pyth sponsors only XAU/USD among the market feeds, every 30–60 s; OIL (WTI1M), NATGAS (HHGAS1M) and COPPER have no account at all (D53, re-read 2026-12-05). So the protocol pushes every feed itself: §18 #19 and #21 make that a launch requirement. Decisions are D54 (first pusher), D55 (lag watcher) and D56 (this service).
+
+Contents: [architecture](#architecture), [configuration](#configuration), [triggers](#triggers), [market hours](#market-hours), [hermes](#hermes), [sending](#sending), [metrics](#metrics), [monitor](#monitor), [guardian lag watcher](#guardian-lag-watcher), [keys](#keys), [deploying](#deploying), [failure modes and runbook](#failure-modes-and-runbook), [costs](#costs), [the price-selection caveat](#the-price-selection-caveat), [tests](#tests), [Pyth programs on localnet](#pyth-programs-on-localnet), [going live](#going-live).
+
+## Architecture
+
+```
+ Hermes (one or more, bearer key) ──► pusher ──► RPC A ┐
+                                       │   └───► RPC B ┼─► Wormhole receiver: post + verify VAA
+                                       │   └─► (Jito)  ┘   push oracle → Receiver: update shard-0 PDA
+                                       └─ /health, /metrics
+ monitor (another host, other RPCs) ──► reads the PDAs ──► alarm when stale
+ lag watcher (guardian key) ─────────► reads markets + Hermes ──► pause_market
+```
+
+Three processes, one package:
+
+| | what | key | file |
+|---|---|---|---|
+| **pusher** | posts Hermes updates to the pinned accounts | a hot fee payer (SOL only) | `src/main.ts` |
+| **monitor** | alarms when a pinned account is stale, missing or unusable | none | `src/monitor.ts` |
+| **lag watcher** | pauses a market whose account lags Hermes | the guardian | `src/watcher.ts` (D55) |
+
+**Engine.** Two candidates were weighed:
+
+- Pyth's own `@pythnetwork/price-pusher` (13.2.0, Solana mode). It is a multi-chain service, and its Solana mode knows nothing of our markets, our feed table or §18 #21's bounds. It carries every chain's dependencies.
+- A lean in-repo service on `@pythnetwork/pyth-solana-receiver` 0.17.0. It uses `addUpdatePriceFeed`, which goes to the push oracle on shard 0.
+
+We chose the in-repo service. It takes the feed ids, the program pair and the address derivation from the same table as the deploy scripts (`frontend/src/config/pythFeeds.ts`). It checks its derivation against the SDK's, enforces §18 #21's bounds, refuses accounts perps-core would refuse, and exposes the metrics this runbook uses. The SDK still does the VAA posting and verification, which is the part a reimplementation would get wrong. The Hermes client is our own small one (`src/hermes.ts`, plain `fetch`): it handles several endpoints, the bearer key, and a fatal 401.
+
+One pass of the pusher (every `POLL_MS`):
+
+1. Read Hermes' latest parsed prices for every feed and the pinned accounts (`getMultipleAccounts`), in parallel.
+2. Per feed: classify the account (`missing`, or `bad`: wrong owner, not Full, another feed id, so never pushed over), the session (`closed`, `live`, `stalled`) and decide ([triggers](#triggers)).
+3. For the feeds due: fetch the signed update for just those feeds, build with the SDK (VAA post + verify, one `update_price_feed` per feed, close the encoded VAA), sign and [send](#sending).
+4. Read back each transaction's compute units and fee for the metrics.
+
+## Configuration
+
+Commodities come from the command line, else every one with a feed id in `frontend/src/config/pythFeeds.ts`.
+
+| Variable | Default | |
+|---|---|---|
+| `PYTH_PROGRAMS` | (required) | `pro` (`rec2HHDD…` / `pyt2F414…`) or `legacy` (`rec5EKMG…` / `pythWSns…`): the pair the markets pin. No default (§18 #18) |
+| `PYTH_API_KEY` | (required; optional with `--dry-run`) | sent as `Authorization: Bearer` |
+| `HERMES_URLS` | `https://hermes.pyth.network` | comma-separated, tried in order from the last good one (`HERMES_URL` also read) |
+| `RPC_URLS` | mainnet-beta | comma-separated: reads fail over; every one gets each transaction |
+| `JITO_URL`, `JITO_TIP_LAMPORTS` | none, 0 | an extra send-only endpoint, and a tip transfer in the first transaction of each push |
+| `PUSHER_KEYPAIR` | `ANCHOR_WALLET`, then `~/.config/solana/id.json` | the fee payer ([keys](#keys)) |
+| `HEARTBEAT_SECS` | 5 | push when the stored update is this old; at most 10 (§18 #21) |
+| `DEVIATION_BPS` | 10 | push when Hermes moved this far from the stored price; at most 10 |
+| `CONF_CHANGE_BPS` | 5 | push when conf/price moved this many bps |
+| `LAG_ALERT_BPS` | 10 | log `lag` (warn) past this (at least `DEVIATION_BPS`) |
+| `LAG_ALARM_SECS` | 10 | a lag lasting this long is `lagPersistent` (alarm): pushes are not landing |
+| `MARKET_HOURS` | `cme` | `cme`, `test-hourly` (localnet) or `always` |
+| `STALL_ALERT_SECS` | 30 | in session, Hermes not advancing this long is `hermesStalled` |
+| `POLL_MS` | 1000 | at most the heartbeat |
+| `PRIORITY_FEE` | dynamic | a fixed compute-unit price (micro-lamports) instead of the dynamic one |
+| `PRIORITY_FEE_MIN` / `_MAX` / `_PERCENTILE` | 1000 / 200000 / 75 | the dynamic price: this percentile of `getRecentPrioritizationFees` on the feed accounts, clamped |
+| `CU_MARGIN` | 1.3 | multiplier on the SDK's compute budgets (+1000 CU a transaction; [sending](#sending)) |
+| `MIN_BALANCE_SOL` | 0.5 | `lowBalance` alarm below this |
+| `METRICS_HOST`, `METRICS_PORT` | 127.0.0.1, 9464 | `/health`, `/metrics` (0 = off) |
+
+Flags: `--once` (one pass, exit 1 if it failed), `--dry-run` (read, decide and build transactions; no key is loaded, nothing is signed or sent).
+
+Exit codes: 0 stopped (SIGTERM/SIGINT, or `--once`), 1 fatal, 2 configuration, 3 Hermes refused the API key.
+
+## Triggers
+
+`src/policy.ts`, per feed, in this order:
+
+1. **missing** account: push. The first push creates it, and `initialize_market` needs it.
+2. Hermes **not newer** than the account: never push. Off hours Hermes repeats the last update, and the push oracle skips an update that is not newer anyway. The transaction would succeed, change nothing and cost the fee ([tests](#tests), step 5).
+3. **deviation** ≥ `DEVIATION_BPS` (integer bps of the stored price, rounded up, across exponents).
+4. **confidence**: conf/|price| differs from the stored ratio by ≥ `CONF_CHANGE_BPS`. perps-core refuses a price whose ratio is above the market's `max_confidence_bps`, so a widening band matters even on a flat price.
+5. **heartbeat**: the stored update is ≥ `HEARTBEAT_SECS` old.
+
+Every due feed goes into one push: one VAA serves them all ([costs](#costs)).
+
+## Market hours
+
+Every market feed trades on Pyth's CME Globex schedule, which is perps-core's `SCHEDULE_CME_GLOBEX`: Sun 18:00 to Fri 17:00 ET, with a daily 17:00–18:00 break. Outside the session Pyth publishes nothing new, so Hermes' publish time stops advancing. The pusher then pushes nothing (rule 2) and logs one `marketClosed`, not an alarm. In session, Hermes not advancing for `STALL_ALERT_SECS` is `hermesStalled`, which is an alarm. The pusher still pushes anything newer whatever the schedule says, for example on a holiday the schedule does not model, so the schedule only decides what counts as an incident.
+
+## Hermes
+
+Hermes requires a Pyth API key for `/v2/updates/price/*` since 2026-08-26 (D53). `src/hermes.ts` behaves as follows:
+
+- It sends the key as a bearer token.
+- A **401 or 403 is fatal.** The pusher logs `hermesAuth`, says which endpoint refused and why (no key sent, or the key was refused), and exits 3. systemd does not restart it (`RestartPreventExitStatus=2 3`), because a bad key does not fix itself.
+- Other failures fail over to the next endpoint: network errors, timeouts (5 s), 429 and 5xx. When every endpoint fails, the pass fails, and the loop backs off exponentially with jitter. The backoff starts at `POLL_MS` and is capped at the heartbeat, so even a Hermes outage is retried every few seconds, well inside the 60 s age limit.
+
+## Sending
+
+`src/rpc.ts` handles reads and sends:
+
+- **Reads** go to the first RPC that answers, starting from the last good one.
+- **Sends** go to every RPC (and `JITO_URL`). A preflight failure on the first RPC is final.
+- **Rebroadcast** is every 2 s, until one RPC reports the transaction confirmed or failed, or 60 s pass. The transactions of one push go in order, because the VAA must be posted before the updates that read it.
+- **Priority fee:** dynamic and capped ([configuration](#configuration)).
+- **Compute budget:** every transaction carries an explicit limit, the SDK's per-instruction budget × `CU_MARGIN` + 1000. The SDK's own tight budgets fail in practice. VAA verification is budgeted 85,000 CU and measured 83,600, and about 87k on mainnet (D54). A close-only transaction gets 1,500 for 1,265 CU of close plus the two compute-budget instructions. Both failed with `ComputationalBudgetExceeded` in the end-to-end run before the margin was added, and the second left the encoded VAA open (its rent not reclaimed).
+- **Encoded VAAs** are closed in the same push, so their rent (about 0.0032 SOL each) comes back. The end-to-end test checks that none is left open.
+
+## Metrics
+
+`GET /health` returns 200 while the last pass finished within max(15 s, 5 polls) and nothing is fatal, else 503. Its JSON body has each feed's state, on-chain age, last push and consecutive failures, plus the balance.
+
+`GET /metrics` (Prometheus):
+
+| metric | |
+|---|---|
+| `pusher_feed_onchain_age_seconds{feed}` | now − the account's publish time. **Alert** when it exceeds 20 s in session |
+| `pusher_feed_onchain_age_max_seconds{feed}` | the largest seen in session since start |
+| `pusher_feed_hermes_age_seconds{feed}` | now − Hermes' latest publish time |
+| `pusher_feed_state{feed,state}` | one-hot: live, closed, stalled, missing, bad, unknown. **Alert** on stalled, missing, bad |
+| `pusher_feed_last_push_timestamp_seconds{feed}` | |
+| `pusher_pushes_total{feed,reason}`, `pusher_push_failures_total{feed}` | **alert** on a rising failure rate |
+| `pusher_push_batches_total`, `pusher_transactions_total` | |
+| `pusher_compute_units_total`, `pusher_fee_lamports_total`, `pusher_transaction_bytes_total` | cost per push = these / batches |
+| `pusher_last_push_latency_ms`, `pusher_priority_fee_micro_lamports` | |
+| `pusher_balance_sol`, `pusher_balance_low` | **alert** on low |
+| `pusher_hermes_errors_total`, `pusher_rpc_errors_total`, `pusher_last_tick_timestamp_seconds` | |
+
+Logs are one JSON object per line, `{t, level, event, …}`. `level` is `info`, `warn` (degraded, retrying) or `alarm` (page someone): `fatal`, `hermesAuth`, `lowBalance`, `hermesStalled`, `badAccount`, `pushFailing` (3 failures in a row), `lagPersistent`, `stale`. Other events: `lag` (warn: Hermes newer and past `LAG_ALERT_BPS`, normal for a pass before a push), `start`, `pushed` (signatures, bytes, CU, fee, latency), `dryRun`, `marketClosed`, `marketLive`, `feedMissing`, `pushFailed`, `error`, `signal`, `stop`.
+
+## Monitor
+
+`src/monitor.ts` raises an alarm when a pinned account is older than `MONITOR_MAX_AGE_SECS` (30, under 60) in session, or is missing, or is unusable. It holds no key and does not use Hermes, so it keeps working when the pusher, its host, its key or its RPCs fail. Run it on another host with other RPC providers. Alarms go to the log (`stale`, level `alarm`), `/metrics` (`pyth_feed_alarm{feed}`, `pyth_feed_onchain_age_seconds{feed}`) and optionally `ALARM_WEBHOOK_URL`. `--once` exits 1 on any alarm, for cron. A closed market never raises an alarm: its feed is meant to be old.
+
+```sh
+PYTH_PROGRAMS=pro RPC_URLS=https://rpc-c,https://rpc-d npm run monitor
+PYTH_PROGRAMS=pro npm run monitor -- --once GOLD          # exit 1 if stale
+```
+
+## Guardian lag watcher
+
+`src/watcher.ts` pauses a market whose pinned feed has lagged Hermes for a few seconds in a row (D55). Run it apart from the pusher, on another host with other RPCs: the pusher failing is what it watches for. It shares the pusher's Hermes client (several endpoints; a 401 is fatal) and its multi-RPC sender.
+
+```sh
+PERPS_COLLATERAL_MINT=<mint> GUARDIAN_KEYPAIR=~/guardian.json PYTH_API_KEY=... \
+  RPC_URLS=https://rpc-c,https://rpc-d npm run watch            # every commodity with a feed id
+npm run watch -- --dry-run GOLD                                  # logs wouldPause, never signs
+```
+
+| Variable | Default | |
+|---|---|---|
+| `PERPS_COLLATERAL_MINT` | (required) | the markets' collateral mint, a seed of each market's address |
+| `GUARDIAN_KEYPAIR` | (required, except `--dry-run`) | the protocol guardian's key. The admin key also works, with an `adminKey` warning; any other key is refused at start |
+| `PYTH_API_KEY`, `HERMES_URLS`, `RPC_URLS` | as above | |
+| `LAG_BPS` | 10 | lagging = Hermes newer than the stored update and at least this far from it |
+| `PAUSE_AFTER_SECS` | 5 | pause after lagging this long in a row; at most 60 |
+| `POLL_MS` | 1000 | loop period |
+| `PERPS_PROGRAM_ID` | `Fg6Pa…` | |
+
+How it decides:
+
+1. Each pass reads each market and watches what the market pins: its feed account, feed id and oracle program, so a rotation is followed.
+2. For each feed, it compares the account with Hermes.
+3. One reading that is not lagging restarts the count. So does one that cannot be made: Hermes down, or the account missing or unusable. The watcher pauses on evidence, never on a missing reading. If Hermes is down, nobody can push a newer price either, and a stale account already fails closed in `read_price`.
+4. Paused and settled markets are skipped until the admin resumes them.
+
+What a pause does: `pause_market` stops new positions and LP deposits. Closes, liquidations, funding and LP withdrawals continue. The watcher cannot unpause. Resuming is the admin's `update_market_config`, once the pusher is healthy again.
+
+Events: `watchStart`, `watching`, `lagging` (each pass during a run), `paused` (with the prices, publish times, seconds lagged and the signature), `wouldPause` (dry run), `marketPaused`, `marketSettled`, `noMarket`, `unknown` (why a reading could not be made, when the reason changes), `hermesError`, `adminKey`, `error`, `fatal`.
+
+## Keys
+
+- **Pusher fee payer:** a dedicated hot key holding only SOL, a few days of fees (see [costs](#costs)), topped up by hand or by a separate funding job. It signs nothing but push transactions, holds no perps-core role and no USDC, and is never the admin, the guardian, the upgrade authority or a treasury. Leaked, it can spend its own SOL on pushes, nothing more. A thief cannot even push a false price, since every update must carry a guardian-signed VAA. Keep it in a file readable only by the service user (`0400`), outside the repository. Rotating it is a restart with a new file.
+- **Monitor:** no key.
+- **Lag watcher:** the guardian key, which can pause and do nothing else (D55). It lives on a different host from the pusher.
+- **Admin:** cold and never on these hosts.
+- **Pyth API key:** in the environment file (`0600`), never in the repository or a command line.
+
+## Deploying
+
+`backend/pusher/deploy/` contains:
+
+| file | |
+|---|---|
+| `Dockerfile`, `build-image.sh` | the image, built from the eight files and directories it needs, not the repository (`target/` is many GB). Entry: `node --import tsx src/main.ts`; `… src/monitor.ts` for the monitor. Not built here (no Docker daemon in the build environment); the same file set with `NODE_ENV=production npm ci` was run and both entry points started |
+| `oil-perps-pusher.service`, `oil-perps-feed-monitor.service` | systemd units: restart always, except on exit 2 or 3; SIGTERM with a 90 s stop timeout; read-only system, no home |
+| `pusher.env.example`, `monitor.env.example` | |
+
+Run at least two pushers: on different hosts, with different RPC sets, and with **different keys**, so neither can drain the other's balance. A push that loses the race is skipped by the push oracle, so a duplicate costs only its fee. Run the monitor and the lag watcher on a third host.
+
+## Failure modes and runbook
+
+| symptom | likely cause | action |
+|---|---|---|
+| exit 3, `hermesAuth` | API key missing, wrong, revoked or out of quota | fix `PYTH_API_KEY`, `systemctl restart`. Until then every market goes stale within 60 s and fails closed (`StaleOraclePrice`); the watcher pauses lagging markets |
+| `hermesStalled` in session | Pyth halted the feed, or Hermes is behind | check another Hermes endpoint and Pyth status. Nothing to push; perps-core fails closed after 60 s |
+| `error` / `pusher_hermes_errors_total` rising | Hermes outage | it fails over and backs off on its own; add an endpoint if one is persistently bad |
+| `pushFailing`, `pushFailed` with a program error | the transaction failed on chain | read the error. `ComputationalBudgetExceeded`: raise `CU_MARGIN`. `InsufficientFunds`: fund the key |
+| `pushFailed` "not confirmed in 60000 ms" | congestion or a bad RPC | raise `PRIORITY_FEE_MAX`, add an RPC or `JITO_URL` |
+| `lowBalance` | fee payer low | top it up (a day of fees is in [costs](#costs)) |
+| `badAccount` | the pinned address holds something perps-core would refuse | do not push over it; investigate the account and the program pair. A misconfigured `PYTH_PROGRAMS` shows as every feed `missing` instead |
+| monitor `stale` with the pusher healthy | the pusher pushes another pair, or its RPCs are partitioned | compare the pusher's `start` accounts with the markets' pinned ones |
+| `lagPersistent` | stored price ≥ `LAG_ALERT_BPS` from a newer Hermes for `LAG_ALARM_SECS` | pushes are not landing: see `pushFailed`. The lag watcher pauses the market after its own delay |
+
+Restart safety: the pusher holds no state. A restart reads the accounts and Hermes again; the worst case is one duplicate push, which the push oracle skips.
+
+## Costs
+
+The figures below were measured on localnet with Pyth's real programs and mainnet-shaped updates: a VAA with 3 signatures from a 5-key guardian set (as mainnet's are) and 12-node Merkle proofs (as mainnet's are). No address lookup table was used. Fees assume 5,000 lamports a signature, a priority price of `P` micro-lamports per CU, and the Receiver's update fee of 0 (read from both mainnet configs).
+
+| feeds in one push | transactions | bytes | CU used | signatures | base fee (lamports) | CU limit bid |
+|---|---|---|---|---|---|---|
+| 1 | 2 (VAA post + verify; update + close) | ~1,620 | ~120k | 3 | 15,000 | ~197k |
+| 2 | 3 | ~2,260 | ~151k | 4 | 20,000 | ~276k |
+| 5 | 4 | ~4,060 | ~249k | 5 | 25,000 | ~511k |
+
+- **Feeds per transaction:** 2 `update_price_feed`s with 12-node proofs fill a transaction (1,218 of 1,232 bytes). The VAA post and verify take a transaction of their own.
+- **Rent locked:** each feed account is 134 bytes, 0.00182352 SOL. It is paid by the first push and stays locked; push-oracle accounts are never closed.
+- **Rent reclaimed:** the encoded VAA (about 338 bytes, about 0.0032 SOL) is opened and closed within each push. A push in flight needs that much SOL above the fees.
+- **Per feed per day,** pushing on the heartbeat alone through a 23-hour CME session day, the feed pushed on its own:
+
+| heartbeat | pushes/day | P = 0 | P = 10,000 | P = 50,000 | P = 200,000 (the cap) |
+|---|---|---|---|---|---|
+| 5 s | 16,560 | 0.248 SOL | 0.281 | 0.411 | 0.901 |
+| 10 s | 8,280 | 0.124 | 0.141 | 0.206 | 0.451 |
+
+With all five feeds batched on one heartbeat, a push costs 25,000 lamports + 0.511·P, i.e. 5,000 + 0.102·P per feed: 0.083 SOL per feed per day at 5 s with P = 0, 0.10 at P = 10,000 and 0.42 at the cap. Deviation and confidence triggers add pushes on volatile days; they usually fall on the heartbeat anyway. A week is about 5 such days. Two pushers on separate keys double the spend, less the duplicates the push oracle skips.
+
+## The price-selection caveat
+
+Anyone can push a newer signed Hermes update into a market's pinned feed. A trader who knows a newer price than the stored one can trade at the stored price and then push the newer one. A liquidator can pick the update in (stored, now] that hurts a position most. perps-core bounds this only by `MAX_PRICE_AGE_SECS` (60 s, §18 #21).
+
+The pusher **narrows** the window: the stored price is at most one heartbeat (5 s) plus one confirmation behind, and within `DEVIATION_BPS` of Hermes. It does **not close** it: a move faster than the pusher's poll plus confirmation (about 1–2 s on localnet, more on mainnet) still leaves an edge, and anyone can still choose which signed update in the window to push. Closing it needs an on-chain change (a shorter age for trades, or delayed orders, §18 #21), which this work does not make.
+
+## Tests
+
+- **`npm run typecheck && npm run selftest`** (CI job `pusher`), 21 tests:
+  - the triggers (deviation, confidence, heartbeat, nothing newer);
+  - backoff, fee percentile and clamping;
+  - market hours, monitor verdicts, Prometheus rendering;
+  - configuration;
+  - the encoder against a real mainnet update. The VAA digest recovers mainnet guardian set 1's keys 1, 2 and 4, and the Merkle proof checks;
+  - a locally signed slot;
+  - Hermes 401, failover and older updates against an in-process mock;
+  - the lag watcher's cases.
+- **`e2e/pyth-e2e.sh`** (by hand; needs the Agave 4.4.1 CLI) runs the pusher on Pyth's real programs ([below](#pyth-programs-on-localnet)) for all five feeds, on either pair (`PYTH_PAIR=pro|legacy`). Results of 2026-12-05, both pairs the same:
+  1. a wrong key: Hermes 401, exit 3, nothing sent;
+  2. `--dry-run` built 4 transactions for 5 feeds and sent nothing (balance unchanged);
+  3. `--once` created the 5 shard-0 accounts (owner the pair's Receiver, Full, each feed id, 0.00182352 SOL each) in 4 transactions;
+  4. 60 s live, with 8 Hermes 503s injected: every account stayed under 15 s old and the outage was recovered. 0 pushes failed on chain, and no encoded VAA was left open;
+  5. an update 3 s older than the stored one was skipped by the push oracle: the transaction succeeded and the account was unchanged. Pyth's code says the same: "Pushing a stale price succeeds without changing the on-chain state";
+  6. SIGTERM: `stop`, exit 0;
+  7. the monitor passed fresh accounts, then raised an alarm on all 5 (exit 1) 12 s after the pusher stopped (`MONITOR_MAX_AGE_SECS=10`).
+- **The localnet harness** with `PRICE_SOURCE=pyth` ([localnet.md](localnet.md#price-sources)) trades the OIL market on the real push-oracle account for a whole run, through weekly closes, reopen gaps and the stale break. It ends with an open on the stale account after the pusher stops, which perps-core refuses with `StaleOraclePrice`. Results are in lp-pool.md D56.
+- `e2e/run.sh` and `e2e/watcher.sh` are D54's and D55's tests: the real XAU update rebuilt from mainnet, with the programs cloned from mainnet over RPC.
+
+## Pyth programs on localnet
+
+`e2e/pyth-mainnet/fetch.sh [pro|legacy|all]` makes one read-only pass over mainnet (`solana program dump`, `solana account`) for the Receiver, the push oracle, the Wormhole receiver, the Receiver config, treasury 0, the bridge config and the current guardian set. It writes them to `target/pyth-mainnet/` (gitignored) and checks them against `e2e/pyth-mainnet/pins.sha256`: the ELFs and the governed accounts' data, 12 pins over both pairs, taken 2026-12-05. A mismatch means mainnet changed. Review the change, then rerun with `UPDATE_PINS=1`.
+
+**Why not commit the binaries.** They are 4.3 MB for both pairs (the legacy Receiver and Wormhole are 1.3 MB each), and each upgrade would add as much to the history for good. The pins already make the test reproducible and make a mainnet change visible. The licence would allow committing them (pyth-crosschain and Wormhole are Apache-2.0). The cost is that a first run needs mainnet read access, and a program upgraded on mainnet can no longer be fetched at the pinned hash; at that point testing the new version is what you want anyway.
+
+`e2e/genesis.ts <pair> <dir>` writes the validator arguments:
+
+- **The programs**, as `--bpf-program`. They are sBPF **v0** (ELF `e_flags` 0). solana-test-validator 4.4.1 loads and runs them at genesis with no feature flag: SIMD-0500 stops deploying and upgrading v0–v2 programs, not running programs that are already loaded. So no `--deactivate-feature` is needed.
+- **The accounts**, with `rentEpoch` set to 0, because u64::MAX does not survive JSON.
+- **The guardian set, replaced.** Mainnet's (2026-12-05) is the same on both pairs: an Anchor account, index **1**, **5** keys, no expiry. Mainnet VAAs carry **3** signatures, the Receiver config's `minimum_signatures`. The local set keeps the index, the layout and the 5-key count, with keys generated at random into `<dir>/guardians.json`. They never leave `target/`, and only a local validator accepts them.
+
+**Mock Hermes** (`src/mock/hermes.ts`, localhost only) serves `/v2/updates/price/latest`, `/v2/updates/price/<publish_time>` and `/v2/price_feeds` in Hermes' shape. Each update is a `PNAU` accumulator update whose Merkle root VAA is signed by 3 of the local guardians, under Pythnet's emitter (chain 26, `PythnetPythnet…`: the cloned config's only data source). The Merkle tree is padded to 4,096 leaves, so proofs have mainnet's 12 nodes and transaction sizes and CU match mainnet's. It requires a bearer key when given `--api-key` (401 otherwise), can inject failures (`POST /mock/fail`), and takes prices from `POST /mock/price` (the localnet price driver) or its own random walk (`--drive`). The encoder (`src/mock/accumulator.ts`) follows pythnet-sdk's wire format. pythnet-sdk's own test utilities sign with 19 fixed guardians and 13 signatures, which does not match mainnet's 5-key set and 3 signatures, so they were not used. The self-test pins the encoder to a real mainnet update instead.
+
+## Going live
+
+What a real Pyth API key unlocks: Hermes' signed updates. Everything else has run on localnet against Pyth's real programs. Steps:
+
+1. **Key:** get a Pyth API key (Pyth's API access program) and put it in `/etc/oil-perps/pusher.env` (`PYTH_API_KEY`, mode 0600). Check it with `npm start -- --dry-run --once`: it must log `dryRun` with transaction sizes, not `hermesAuth`.
+2. **Pair:** choose `PYTH_PROGRAMS` (owner decision, §18 #18). `pro` is the pair our tests ran on. Both pairs carry XAU; neither has OIL, NATGAS or COPPER yet. The markets' `config.oracle_program` must be that pair's Receiver.
+3. **Funding key:** `solana-keygen new -o /etc/oil-perps/pusher-key.json` on the pusher host. Fund it with a few days of fees ([costs](#costs); 2–5 SOL covers five feeds for several days at moderate priority fees), and set `MIN_BALANCE_SOL` to about a day of fees.
+4. **RPCs:** at least two providers in `RPC_URLS`; optionally `JITO_URL`.
+5. **Create the PDAs:** run `npm start -- --once` before `initialize_market`. The first push creates each feed's shard-0 account, for 0.0018 SOL each. `scripts/initialize-market.ts` then finds the account and checks it.
+6. **Run:** the pusher under systemd; the monitor and the lag watcher on another host. Point alerting at `/metrics` (the alerts marked in [metrics](#metrics)) and at the `alarm`-level log lines.
+7. **Check:** `npm run monitor -- --once` from a third machine shows every feed `fresh` in session.

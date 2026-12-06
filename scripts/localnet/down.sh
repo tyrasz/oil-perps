@@ -9,6 +9,9 @@ touch "$LOCALNET_DIR/stop"
 stop bots TERM 20
 stop checker TERM 120
 stop price TERM 10
+stop pusher TERM 30
+stop monitor TERM 10
+stop hermes TERM 10
 stop keeper TERM 10
 stop validator TERM 20
 # Anything left from an earlier run on this ledger

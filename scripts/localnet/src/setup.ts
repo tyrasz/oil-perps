@@ -1,5 +1,7 @@
 // One-time setup of a fresh localnet validator (scripts/localnet/up.sh runs it):
-// USDC-like mint, the mock-pyth OIL feed, the protocol config with mock-pyth as
+// USDC-like mint, the OIL feed (PRICE_SOURCE=mock: a mock-pyth account;
+// PRICE_SOURCE=pyth: the push oracle's shard-0 account, created by the pusher
+// from the mock Hermes), the protocol config with that feed's owner as
 // oracle program, the OIL market on the test schedule with its LP pool seeded,
 // mm-registry and orderbook registered as venues, and funded bot wallets.
 // Writes target/localnet/state.json.
@@ -18,6 +20,13 @@ import {
   MM_REGISTRY_ID,
   MOCK_PYTH_ID,
   ORDERBOOK_ID,
+  PRICE_SOURCE,
+  PYTH_PUSH_ORACLE_ID,
+  PYTH_RECEIVER_ID,
+  decodeFeed,
+  hermesPublish,
+  oracleProgramId,
+  pushFeedAccount,
   PERPS_ID,
   PRICE_ACCOUNT_SIZE,
   PROP_AMM_ID,
@@ -67,7 +76,10 @@ async function main() {
   // records pin their ProgramData) with the admin as upgrade authority
   for (const [name, id] of [
     ["perps-core", PERPS_ID], ["mm-registry", MM_REGISTRY_ID], ["orderbook", ORDERBOOK_ID],
-    ["prop-amm", PROP_AMM_ID], ["vamm", VAMM_ID], ["mock-pyth", MOCK_PYTH_ID],
+    ["prop-amm", PROP_AMM_ID], ["vamm", VAMM_ID],
+    ...(PRICE_SOURCE === "pyth"
+      ? [["pyth-receiver", PYTH_RECEIVER_ID], ["pyth-push-oracle", PYTH_PUSH_ORACLE_ID]]
+      : [["mock-pyth", MOCK_PYTH_ID]]),
   ] as [string, PublicKey][]) {
     const info = await conn.getAccountInfo(id);
     if (!info?.executable) throw new Error(`${name} (${id.toBase58()}) is not deployed`);
@@ -79,7 +91,21 @@ async function main() {
   const mintKp = namedKey("usdc-mint");
   const feedKp = namedKey("oil-feed");
   const mint = mintKp.publicKey;
-  const feed = feedKp.publicKey;
+  const feed = PRICE_SOURCE === "pyth" ? pushFeedAccount(MARKET_PARAMS.pythFeedId) : feedKp.publicKey;
+  const ORACLE = oracleProgramId();
+  const feedHex = feedIdToHex(MARKET_PARAMS.pythFeedId);
+  // pyth mode: publish to the mock Hermes and wait until the pusher has
+  // pushed it (publish time at least `t`) into the push oracle's account
+  const pushedFresh = async (p8: bigint, c8: bigint) => {
+    const t = await chainTime(conn);
+    if (!(await hermesPublish(feedHex, p8, c8, t))) throw new Error("the mock Hermes refused the price (is it running?)");
+    for (let i = 0; i < 120; i++) {
+      const info = await conn.getAccountInfo(feed);
+      if (info && info.owner.equals(PYTH_RECEIVER_ID) && decodeFeed(info.data).publishTime >= t) return;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error(`the pusher did not push the price into ${feed.toBase58()} within 60 s (see logs/pusher.log)`);
+  };
   const market = pdas.market(mint);
   const vault = pdas.vault(market);
   const vaultToken = pdas.vaultToken(market);
@@ -102,19 +128,30 @@ async function main() {
   const rentFeed = await conn.getMinimumBalanceForRentExemption(PRICE_ACCOUNT_SIZE);
   const price = BigInt(Math.round(START_PRICE * 1e8));
   const conf = price / 3_000n; // 3.3 bps
-  await mustSend(conn, C, "create_mint_and_feed", [
+  const createMint = [
     SystemProgram.createAccount({ fromPubkey: admin.publicKey, newAccountPubkey: mint, lamports: rentMint, space: MINT_SIZE, programId: TOKEN_PROGRAM_ID }),
     createInitializeMintInstruction(mint, 6, admin.publicKey, null),
-    SystemProgram.createAccount({ fromPubkey: admin.publicKey, newAccountPubkey: feed, lamports: rentFeed, space: PRICE_ACCOUNT_SIZE, programId: MOCK_PYTH_ID }),
-    // A Full PriceUpdateV2 for the OIL feed id, owned by mock-pyth (D47)
-    mockPythInitializeIx(feed, oracle.publicKey, price, conf, MARKET_PARAMS.pythFeedId),
-  ], [admin, mintKp, feedKp, oracle]);
-  log(C, `mint ${mint.toBase58()}, mock-pyth feed ${feed.toBase58()} (feed id ${feedIdToHex(MARKET_PARAMS.pythFeedId)}) at $${START_PRICE}`);
+  ];
+  if (PRICE_SOURCE === "pyth") {
+    // The first push creates the account (the pusher, from the mock Hermes):
+    // initialize_market needs it to exist, as on mainnet (docs/pusher.md)
+    await mustSend(conn, C, "create_mint", createMint, [admin, mintKp]);
+    await pushedFresh(price, conf);
+    log(C, `mint ${mint.toBase58()}, Pyth push-oracle feed ${feed.toBase58()} (feed id ${feedHex}, owner ${PYTH_RECEIVER_ID.toBase58()}) at $${START_PRICE}, pushed by the pusher`);
+  } else {
+    await mustSend(conn, C, "create_mint_and_feed", [
+      ...createMint,
+      SystemProgram.createAccount({ fromPubkey: admin.publicKey, newAccountPubkey: feed, lamports: rentFeed, space: PRICE_ACCOUNT_SIZE, programId: MOCK_PYTH_ID }),
+      // A Full PriceUpdateV2 for the OIL feed id, owned by mock-pyth (D47)
+      mockPythInitializeIx(feed, oracle.publicKey, price, conf, MARKET_PARAMS.pythFeedId),
+    ], [admin, mintKp, feedKp, oracle]);
+    log(C, `mint ${mint.toBase58()}, mock-pyth feed ${feed.toBase58()} (feed id ${feedHex}) at $${START_PRICE}`);
+  }
 
-  // --- protocol config: mock-pyth is the oracle program (TEST ONLY) ---------
+  // --- protocol config: the feed's owner is the oracle program --------------
   await mustSend(conn, C, "initialize_config", [
     await perps.methods
-      .initializeConfig({ guardian: admin.publicKey, oracleProgram: MOCK_PYTH_ID })
+      .initializeConfig({ guardian: admin.publicKey, oracleProgram: ORACLE })
       .accounts({ upgradeAuthority: admin.publicKey, config, programData: pdas.programData(PERPS_ID), systemProgram: SystemProgram.programId })
       .instruction(),
   ], [admin]);
@@ -161,9 +198,9 @@ async function main() {
   ], [admin]);
   const m = (await perps.account.market.fetch(market)) as any;
   if (m.sessionSchedule !== MARKET_CONFIG.sessionSchedule) throw new Error("schedule not applied");
-  // The market pins the feed, its id and mock-pyth as the owner every read checks (D47)
-  if (!m.pythPriceFeed.equals(feed) || feedIdToHex(m.pythFeedId) !== feedIdToHex(MARKET_PARAMS.pythFeedId) || !m.oracleProgram.equals(MOCK_PYTH_ID)) {
-    throw new Error("the market does not pin the mock-pyth feed");
+  // The market pins the feed, its id and the oracle program every read checks (D47)
+  if (!m.pythPriceFeed.equals(feed) || feedIdToHex(m.pythFeedId) !== feedHex || !m.oracleProgram.equals(ORACLE)) {
+    throw new Error(`the market does not pin the ${PRICE_SOURCE} feed`);
   }
   log(C, `market ${market.toBase58()} on SCHEDULE_TEST_HOURLY; LP pool ${lpPool.toBase58()} (initialize_pool validated the scaled params on chain)`);
 
@@ -197,7 +234,9 @@ async function main() {
       Number(big(mk.fundingInterval)),
       t
     );
-    const ixs = [mockPythSetPriceIx(feed, oracle.publicKey, price, conf)];
+    // Republish first (pyth mode: through the mock Hermes and the pusher)
+    if (PRICE_SOURCE === "pyth") await pushedFresh(price, conf);
+    const ixs = PRICE_SOURCE === "pyth" ? [] : [mockPythSetPriceIx(feed, oracle.publicKey, price, conf)];
     if (!current) {
       ixs.push(await perps.methods.updateFunding().accounts({ keeper: admin.publicKey, market, pythPriceFeed: feed }).instruction());
     }
@@ -214,7 +253,7 @@ async function main() {
         })
         .instruction()
     );
-    const r = await send(conn, C, current ? "seed_lp_deposit" : "seed_lp_deposit+update_funding", ixs, [admin, oracle]);
+    const r = await send(conn, C, current ? "seed_lp_deposit" : "seed_lp_deposit+update_funding", ixs, PRICE_SOURCE === "pyth" ? [admin] : [admin, oracle]);
     if (r.ok) break;
     const raced = r.code === "perps_core:FundingStale" || r.code === "perps_core:FundingNotDue";
     if (!raced || attempt >= 3) throw new Error(`seed_lp_deposit failed: ${r.code}\n${(r.logs ?? []).join("\n")}`);
@@ -283,7 +322,8 @@ async function main() {
     createdAt: await chainTime(conn),
     mint: mint.toBase58(),
     feed: feed.toBase58(),
-    feedId: feedIdToHex(MARKET_PARAMS.pythFeedId),
+    feedId: feedHex,
+    priceSource: PRICE_SOURCE,
     market: market.toBase58(),
     vault: vault.toBase58(),
     vaultToken: vaultToken.toBase58(),

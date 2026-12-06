@@ -25,7 +25,7 @@ died=""
 while :; do
   sleep 10
   now=$(date +%s)
-  for c in validator price keeper bots checker; do
+  for c in $REQUIRED; do
     running "$c" || { died=$c; break 2; }
   done
   reopens=$(grep -c "weekly reopen at" "$LOGS/checker.log" 2>/dev/null || true)
@@ -42,6 +42,23 @@ stop price TERM 10
 # The checker's final pass, then its report (SIGTERM)
 stop checker TERM 180
 status=$(cat "$LOCALNET_DIR/checker.status" 2>/dev/null || echo 1)
+mkdir -p "$REPORT_DIR"
+if [ "$PRICE_SOURCE" = pyth ]; then
+  # The pusher's own account of the run, then the pusher stops (SIGTERM:
+  # graceful), and an open on the stale feed must be refused StaleOraclePrice
+  curl -sf "http://127.0.0.1:$PUSHER_METRICS_PORT/metrics" > "$REPORT_DIR/pusher-metrics.prom" || echo "localnet: no pusher metrics" >&2
+  curl -sf "http://127.0.0.1:$MONITOR_METRICS_PORT/metrics" > "$REPORT_DIR/monitor-metrics.prom" || true
+  stop pusher TERM 30
+  grep -q '"event":"stop"' "$LOGS/pusher.log" || { echo "localnet: the pusher did not stop gracefully" >&2; status=1; }
+  if [ "${STALECHECK:-1}" = 1 ]; then
+    if ts scripts/localnet/src/stalecheck.ts > "$LOGS/stalecheck.log" 2>&1; then
+      echo "localnet: stalecheck passed (StaleOraclePrice once the pusher stopped)"
+    else
+      echo "localnet: stalecheck FAILED; see $LOGS/stalecheck.log" >&2
+      status=1
+    fi
+  fi
+fi
 if [ -n "$died" ]; then
   echo "localnet: component $died died during the run; see $LOGS/$died.log" >&2
   status=1

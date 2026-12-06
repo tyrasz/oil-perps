@@ -9,7 +9,8 @@
 #      the update's price, owned by the Receiver, Full;
 #   2. a second run sends nothing (Hermes has nothing newer);
 #   3. a wrong API key gets no price (401) and sends nothing.
-# Needs the Agave 4.4.1 CLI on PATH and `npm ci` in scripts/price-pusher.
+# Needs the Agave 4.4.1 CLI on PATH and `npm ci` in backend/pusher.
+# (D54's test; e2e/pyth-e2e.sh is D56's, on fresh locally signed updates.)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -42,7 +43,8 @@ export RPC_URLS="$RPC,$RPC" PUSHER_KEYPAIR="$WORK/payer.json"
 cd "$PUSHER"
 npx tsx src/main.ts --once GOLD > "$WORK/run1.log"
 npx tsx src/main.ts --once GOLD > "$WORK/run2.log"
-PYTH_API_KEY=wrong npx tsx src/main.ts --once GOLD > "$WORK/run3.log"
+# A refused key is fatal: exit 3
+set +e; PYTH_API_KEY=wrong npx tsx src/main.ts --once GOLD > "$WORK/run3.log"; [ $? = 3 ] || exit 1; set -e
 
 solana -u "$RPC" account "$ACCOUNT" --output json -o "$WORK/account.json" > /dev/null
 python3 - "$WORK" "$HERE/hermes-xau-update.json" <<'PY'
@@ -51,7 +53,7 @@ w = sys.argv[1]
 events = lambda f: [json.loads(l)["event"] for l in open(f"{w}/{f}")]
 assert "pushed" in events("run1.log"), events("run1.log")
 assert not {"due", "pushed"} & set(events("run2.log")), events("run2.log")
-assert "error" in events("run3.log") and "pushed" not in events("run3.log"), events("run3.log")
+assert "hermesAuth" in events("run3.log") and "pushed" not in events("run3.log"), events("run3.log")
 a = json.load(open(f"{w}/account.json"))["account"]
 d = base64.b64decode(a["data"][0])
 want = json.load(open(sys.argv[2]))["parsed"][0]["price"]

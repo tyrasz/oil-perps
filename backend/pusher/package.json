@@ -1,0 +1,30 @@
+{
+  "name": "oil-perps-price-pusher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pushes the commodity markets' Pyth feeds, monitors their staleness, pauses a lagging market (docs/pusher.md; docs/lp-pool.md D54-D56)",
+  "scripts": {
+    "start": "node --import tsx src/main.ts",
+    "monitor": "node --import tsx src/monitor.ts",
+    "watch": "node --import tsx src/watcher.ts",
+    "mock-hermes": "node --import tsx src/mock/hermes.ts",
+    "selftest": "node --import tsx src/selftest.ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "e2e": "e2e/pyth-e2e.sh"
+  },
+  "dependencies": {
+    "@coral-xyz/anchor": "0.29.0",
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.0",
+    "@pythnetwork/pyth-solana-receiver": "0.17.0",
+    "@solana/web3.js": "1.98.4",
+    "tsx": "^4.23.15"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.3.0"
+  },
+  "overrides": {
+    "@solana/web3.js": "$@solana/web3.js"
+  }
+}

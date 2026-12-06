@@ -24,12 +24,14 @@
 // the admin's update_market_config, after the cause is fixed. Pause stops
 // new positions and LP deposits; closes, liquidations, funding and LP
 // withdrawals continue (pause_market.rs).
-import { HermesClient } from '@pythnetwork/hermes-client';
-import { Connection, Keypair, PublicKey, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
+import { Keypair, PublicKey, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { PYTH_FEED_IDS, feedIdToHex } from '../../../frontend/src/config/pythFeeds';
 import { parsePriceUpdateV2 } from '../../../frontend/src/utils/oracleAccount';
 import { DEFAULT_WATCH_POLICY, LagTracker, checkWatchPolicy, type Observation, type WatchPolicy } from './lag-watch';
-import { hermesQuotes, loadKeypair, log, sendInOrder } from './main';
+import { list, loadKeypair } from './config';
+import { HermesAuthError, HermesPool } from './hermes';
+import { log } from './log';
+import { Rpcs, sendInOrder } from './rpc';
 import { PERPS_CORE_PROGRAM_ID, configAddress, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, type MarketView } from './perps';
 import { lagging, type Quote } from './policy';
 
@@ -37,7 +39,7 @@ export interface WatchConfig {
   program: PublicKey;
   mint: PublicKey;
   commodities: string[];
-  hermesUrl: string;
+  hermesUrls: string[];
   apiKey: string;
   rpcUrls: string[];
   policy: WatchPolicy;
@@ -75,7 +77,7 @@ export function loadWatchConfig(argv: string[], env: NodeJS.ProcessEnv = process
     program: env.PERPS_PROGRAM_ID ? new PublicKey(env.PERPS_PROGRAM_ID) : PERPS_CORE_PROGRAM_ID,
     mint,
     commodities: named.length ? named : known.filter((c) => PYTH_FEED_IDS[c]),
-    hermesUrl: env.HERMES_URL ?? 'https://hermes.pyth.network',
+    hermesUrls: list(env.HERMES_URLS ?? env.HERMES_URL, ['https://hermes.pyth.network']),
     apiKey,
     rpcUrls,
     policy,
@@ -94,14 +96,14 @@ export function observe(m: MarketView, info: { owner: PublicKey; data: Uint8Arra
   if (!p.ok) return { obs: 'unknown', why: `pinned feed unusable (${p.reason})` };
   if (feedIdToHex(p.update.feedId) !== feedIdToHex(m.pythFeedId)) return { obs: 'unknown', why: 'pinned feed carries another feed id' };
   const stored: Quote = { price: p.update.price, exponent: p.update.exponent, publishTime: Number(p.update.publishTime) };
-  const isLagging = lagging(stored, hermes, { deviationBps: 0, heartbeatSecs: 0, lagAlertBps: policy.lagBps });
+  const isLagging = lagging(stored, hermes, { lagAlertBps: policy.lagBps });
   return { obs: isLagging ? 'lagging' : 'ok', stored };
 }
 
 export async function watch(cfg: WatchConfig): Promise<void> {
-  const connections = cfg.rpcUrls.map((u) => new Connection(u, 'confirmed'));
-  const primary = connections[0];
-  const signer = cfg.dryRun ? null : loadKeypair({ PUSHER_KEYPAIR: cfg.keypairFile });
+  const rpcs = new Rpcs(cfg.rpcUrls);
+  const primary = rpcs.primary;
+  const signer = cfg.dryRun ? null : loadKeypair(cfg.keypairFile!);
   const configInfo = await primary.getAccountInfo(configAddress(cfg.program));
   if (!configInfo) throw new Error(`no perps-core config at ${configAddress(cfg.program)}`);
   const roles = decodeConfig(configInfo.data);
@@ -115,7 +117,7 @@ export async function watch(cfg: WatchConfig): Promise<void> {
     }
   }
   const markets = cfg.commodities.map((commodity) => ({ commodity, address: marketAddress(cfg.mint, commodity, cfg.program) }));
-  const hermes = new HermesClient(cfg.hermesUrl, { accessToken: cfg.apiKey });
+  const hermes = new HermesPool(cfg.hermesUrls, cfg.apiKey);
   const tracker = new LagTracker(cfg.policy);
   const lastState = new Map<string, string>();
   const lastWhy = new Map<string, string | undefined>();
@@ -154,7 +156,9 @@ export async function watch(cfg: WatchConfig): Promise<void> {
         const ids = [...new Set(live.map((m) => feedIdToHex(m.view.pythFeedId)))];
         const [feeds, quotes] = await Promise.all([
           primary.getMultipleAccountsInfo(live.map((m) => m.view.pythPriceFeed)),
-          hermesQuotes(hermes, ids).catch((e) => {
+          hermes.latest(ids, false).then((h) => h.quotes).catch((e) => {
+            // A refused key is fatal here too: it will not fix itself
+            if (e instanceof HermesAuthError) throw e;
             log('hermesError', { message: e instanceof Error ? e.message : String(e) });
             return new Map<string, Quote>();
           }),
@@ -192,12 +196,13 @@ export async function watch(cfg: WatchConfig): Promise<void> {
           const msg = new TransactionMessage({ payerKey: signer.publicKey, recentBlockhash: blockhash, instructions: [pauseMarketIx(signer.publicKey, m.address, cfg.program)] }).compileToV0Message();
           const tx = new VersionedTransaction(msg);
           tx.sign([signer]);
-          const [signature] = await sendInOrder([tx], connections);
+          const [{ signature }] = await sendInOrder([tx], rpcs);
           tracker.reset(m.commodity);
           log('paused', { ...evidence, signature });
         }
       }
     } catch (e) {
+      if (e instanceof HermesAuthError) throw e;
       log('error', { message: e instanceof Error ? e.message : String(e) });
     }
     await new Promise((r) => setTimeout(r, Math.max(0, cfg.pollMs - (Date.now() - started))));
