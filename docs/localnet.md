@@ -684,7 +684,8 @@ At the end of the run, `run.sh`:
 
 Needs `npm ci` in `backend/pusher` as well. Ports: the mock Hermes on
 `HERMES_PORT` (8788), the pusher's metrics on `PUSHER_METRICS_PORT` (9464),
-the monitor's on `MONITOR_METRICS_PORT` (9465). Results of the 2026-12-05 run:
+the monitor's on `MONITOR_METRICS_PORT` (9465). Results of the 2026-12-05 run and the
+2026-12-06 run across the daily breaks, the stale break included:
 [lp-pool.md](lp-pool.md) D56.
 
 ## Localnet build
