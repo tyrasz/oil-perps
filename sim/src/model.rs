@@ -904,14 +904,18 @@ pub fn slice_close_fee(p: &Position, x: u64, taker_fee: u32) -> u64 {
 }
 
 /// §4.5 steps 2-7 at `mark` (valuation) and `exec` (the position's price).
-pub fn settle_close(st: &mut St, p: &mut Position, u: &mut UserAccount, mark: u64, exec: u64, now: i64) -> Result<CloseOut, Rej> {
+/// `rule_time` (an order's t*, D57) values the pool and judges the
+/// profit-close quiet time; `now` stamps the peak, the loss window, the
+/// pending age and the position. Every refusal comes before any write.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_close(st: &mut St, p: &mut Position, u: &mut UserAccount, mark: u64, exec: u64, rule_time: i64, now: i64) -> Result<CloseOut, Rej> {
     let is_settled = settled(&st.m);
     let (side, size, c) = (p.side, p.size, p.collateral);
-    let v = view_touch(st, mark, now)?;
+    let v = view(&st.pool, &st.m, mark, rule_time)?;
     let pnl_x = pnl(side, size, p.entry_price, exec);
     let fnd = funding(side, size, p.last_funding_payment, st.m.cumulative_funding);
     let total = pnl_x + fnd;
-    if total > 0 && in_profit_close_quiet(&st.m, &st.pool.params, now) {
+    if total > 0 && in_profit_close_quiet(&st.m, &st.pool.params, rule_time) {
         return Err(core("ProfitCloseQuiet"));
     }
     if !is_settled {
@@ -923,6 +927,7 @@ pub fn settle_close(st: &mut St, p: &mut Position, u: &mut UserAccount, mark: u6
     } else {
         (total, 0, 0)
     };
+    touch_peak(&mut st.pool, &v, now);
     let fee = slice_close_fee(p, size, st.m.taker_fee);
     let eq = c as i128 + p_eff;
     let fee_c = eq.clamp(0, fee as i128) as u64;
@@ -972,7 +977,7 @@ pub fn close_position(st: &mut St, p: &mut Position, u: &mut UserAccount, o: &Or
         return Err(core("SlippageExceeded"));
     }
     let ev = crank(&mut st.m, mark, now);
-    let mut out = settle_close(st, p, u, mark, exec, now)?;
+    let mut out = settle_close(st, p, u, mark, exec, now, now)?;
     out.funding = ev;
     Ok(out)
 }
@@ -986,7 +991,7 @@ pub fn close_settled(st: &mut St, p: &mut Position, u: &mut UserAccount, now: i6
         return Err(core("PositionAlreadyClosed"));
     }
     let price = st.m.settlement_price;
-    let out = settle_close(st, p, u, price, price, now)?;
+    let out = settle_close(st, p, u, price, price, now, now)?;
     u.collateral_balance = add(u.collateral_balance, out.payout)?;
     st.pool.free_collateral = add(st.pool.free_collateral, out.payout)?;
     Ok(out)
@@ -1946,8 +1951,8 @@ mod tests {
         let mut short = Position { side: Side::Short, ..long.clone() };
         let mut u = UserAccount::default();
         let cash0 = st.pool.cash;
-        let a = settle_close(&mut st, &mut short, &mut u, 70_000_000, 70_000_000, 0).unwrap();
-        let b = settle_close(&mut st, &mut long, &mut u, 70_000_000, 70_000_000, 0).unwrap();
+        let a = settle_close(&mut st, &mut short, &mut u, 70_000_000, 70_000_000, 0, 0).unwrap();
+        let b = settle_close(&mut st, &mut long, &mut u, 70_000_000, 70_000_000, 0, 0).unwrap();
         assert_eq!(a.p_eff, 50_000_000);
         assert_eq!(b.p_eff, -50_000_000);
         assert_eq!(st.pool.cash, cash0);

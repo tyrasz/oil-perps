@@ -10,7 +10,7 @@ use perps_core::instructions::{
     InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams, VenueApprovalParams, VenueParams,
 };
 use perps_core::state::{LpPool, LpPosition, Market, PoolParams, Position, PositionStatus, UserAccount, Venue};
-use perps_core::pyth_receiver::{set_publish_times, PriceUpdateV2View};
+use perps_core::pyth_receiver::{parse_price_update_v2, set_publish_times, set_publish_window, PriceUpdateV2View};
 pub use solana_program_test::{BanksClientError, ProgramTest, ProgramTestContext};
 #[allow(unused_imports)]
 pub use solana_sdk::{
@@ -733,6 +733,52 @@ pub async fn set_price_raw(base: &mut Base, price: i64, conf: u64, timestamp: i6
 /// Replace the market feed account's data and owner (negative oracle tests).
 pub async fn set_feed(base: &mut Base, data: Vec<u8>, owner: Pubkey) {
     base.ctx.set_account(&base.oracle, &AccountSharedData::from(feed_account(data, owner)));
+}
+
+// --- delayed-order price updates (docs/lp-pool.md D57) ------------------------
+//
+// An order fills at the update with prev_publish_time < t* <= publish_time
+// <= t* + window. `pyth_account`, `set_time` and `set_price*` write updates
+// with prev_publish_time == publish_time, which never qualify; these give an
+// update a window. Under the tests' `PYTH_PROGRAM` (not a Pyth Receiver)
+// only the pinned account is trusted, so restamp it with
+// `set_pinned_window`; under a Receiver market (`start_on_feed` with
+// `PYTH_RECEIVER_PRO` and the push PDA pinned) any account the Receiver owns
+// is, so `post_update` one as a keeper would.
+
+/// A Full update for `feed_id` at `price · 10^expo` ± `conf`, published at
+/// `publish` with `prev` the previous update's publish time.
+pub fn update_view(feed_id: [u8; 32], price: i64, conf: u64, expo: i32, publish: i64, prev: i64) -> PriceUpdateV2View {
+    PriceUpdateV2View::new(feed_id, price, conf, expo, publish).with_times(prev, publish)
+}
+
+/// Write `view` into a new account owned by `owner`, as a keeper posts the
+/// qualifying update into a short-lived account of its own (the Receiver's
+/// `post_update`); returns its address.
+pub fn post_update(base: &mut Base, view: &PriceUpdateV2View, owner: Pubkey) -> Pubkey {
+    let key = Pubkey::new_unique();
+    base.ctx.set_account(&key, &AccountSharedData::from(feed_account(view.to_bytes(), owner)));
+    key
+}
+
+/// The update that qualifies for target time `t_star`: the pinned account's
+/// price, confidence, exponent, EMA and write authority, for `feed_id`, with
+/// prev_publish_time = t* − 1 and publish_time = t*.
+pub async fn qualifying_view(base: &mut Base, feed_id: [u8; 32], t_star: i64) -> PriceUpdateV2View {
+    let oracle = base.oracle;
+    let pinned = raw(base, oracle).await.expect("pinned feed account");
+    let v = parse_price_update_v2(&pinned.data).expect("pinned feed holds a Full update");
+    PriceUpdateV2View { feed_id, ..v }.with_times(t_star - 1, t_star)
+}
+
+/// Restamp the pinned account's prev_publish_time and publish_time, leaving
+/// its price and the clock as they are: `(t* - 1, t*)` makes it the update
+/// for target time t*.
+pub async fn set_pinned_window(base: &mut Base, prev: i64, publish: i64) {
+    let oracle = base.oracle;
+    let mut acct = raw(base, oracle).await.expect("pinned feed account");
+    set_publish_window(&mut acct.data, prev, publish);
+    base.ctx.set_account(&oracle, &AccountSharedData::from(acct));
 }
 
 // --- accounts -----------------------------------------------------------------

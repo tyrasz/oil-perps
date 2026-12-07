@@ -201,6 +201,8 @@ fn write_fields(buf: &mut [u8], v: &PriceUpdateV2View, level: u8, num_signatures
 impl PriceUpdateV2View {
     /// A Full update of `price * 10^exponent` ± `conf`, published (and
     /// previously published) at `publish_time`, EMA equal to the price.
+    /// With `prev_publish_time == publish_time` it never qualifies for an
+    /// order (`order_window`); `with_times` gives it a window.
     pub fn new(feed_id: [u8; 32], price: i64, conf: u64, exponent: i32, publish_time: i64) -> Self {
         PriceUpdateV2View {
             write_authority: [0; 32],
@@ -214,6 +216,14 @@ impl PriceUpdateV2View {
             ema_conf: conf,
             posted_slot: 0,
         }
+    }
+
+    /// The same update with `prev_publish_time` and `publish_time` set, as
+    /// Pyth links consecutive updates: `with_times(t - 1, t)` is the first
+    /// update at or after `t` on a 1 Hz feed, so it qualifies for an order
+    /// with target time `t`.
+    pub fn with_times(self, prev_publish_time: i64, publish_time: i64) -> Self {
+        PriceUpdateV2View { prev_publish_time, publish_time, ..self }
     }
 
     /// The account's `PRICE_UPDATE_V2_LEN` bytes as a `Full` update.
@@ -235,10 +245,119 @@ impl PriceUpdateV2View {
 /// or Partial layout, by its tag), as the test harnesses do when they warp
 /// the clock. Other bytes are left as they are.
 pub fn set_publish_times(d: &mut [u8], unix_timestamp: i64) {
+    set_publish_window(d, unix_timestamp, unix_timestamp);
+}
+
+/// Restamp an update's `prev_publish_time` and `publish_time` in place to
+/// two values (Full or Partial layout, by its tag), so a test account can
+/// qualify for an order's target time: `(t* - 1, t*)` does. Other bytes are
+/// left as they are.
+pub fn set_publish_window(d: &mut [u8], prev_publish_time: i64, publish_time: i64) {
     use offsets as o;
     let s = if d[o::VERIFICATION_LEVEL] == VERIFICATION_PARTIAL { o::PARTIAL_SHIFT } else { 0 };
-    d[s + o::PUBLISH_TIME..s + o::PUBLISH_TIME + 8].copy_from_slice(&unix_timestamp.to_le_bytes());
-    d[s + o::PREV_PUBLISH_TIME..s + o::PREV_PUBLISH_TIME + 8].copy_from_slice(&unix_timestamp.to_le_bytes());
+    d[s + o::PUBLISH_TIME..s + o::PUBLISH_TIME + 8].copy_from_slice(&publish_time.to_le_bytes());
+    d[s + o::PREV_PUBLISH_TIME..s + o::PREV_PUBLISH_TIME + 8].copy_from_slice(&prev_publish_time.to_le_bytes());
+}
+
+// The delayed-order price rule (docs/lp-pool.md D57). An order committed at
+// cluster time t_c, when the market's pinned feed held publish time p_c,
+// gets a target time t* and fills at the one update whose
+// (prev_publish_time, publish_time] holds t*, published at most the
+// order's publish window after it. Pure, so the program, the keeper and the
+// tests apply the same rule to the second; backend/pusher/src/timing.ts
+// mirrors it (inOrderWindow, clockBehindFeed, targetTime, execDeadline) with
+// the same arguments in the same order and the same checks in the same
+// order.
+
+/// Seconds after the publish window during which an order can still be
+/// executed: `exec_deadline = t* + window + EXEC_GRACE_SECS`. A copy of
+/// perps-core's `state::EXEC_GRACE_SECS`, since this file has no program
+/// types; a perps-core test pins the two equal.
+pub const EXEC_GRACE_SECS: i64 = 15;
+
+/// Why an update does not qualify for an order's target time, in the order
+/// `order_window` checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRejection {
+    /// `publish_time < t*`: published before the target.
+    BeforeTarget,
+    /// `prev_publish_time >= t*`: a later update; the one before it was
+    /// already at or after t*.
+    NotFirst,
+    /// `publish_time > t* + window`: the first update at or after t* came
+    /// too late.
+    PastWindow,
+}
+
+/// Whether an update with `prev_publish_time` and `publish_time` is the one
+/// an order with target time `target_time` fills at:
+///
+///   prev_publish_time < t* <= publish_time <= t* + window_secs
+///
+/// Checked in i128, so no input overflows, in `WindowRejection`'s order
+/// (timing.ts's `inOrderWindow` uses the same). An update with
+/// `prev_publish_time >= publish_time` never qualifies, with no check of
+/// its own: a malformed `prev_publish_time > publish_time` (Pyth does not
+/// write one) is BeforeTarget when `publish_time < t*` and NotFirst
+/// otherwise, since then `prev_publish_time > publish_time >= t*`. The
+/// equal pair `new()` writes is refused the same way.
+pub fn order_window(prev_publish_time: i64, publish_time: i64, target_time: i64, window_secs: i64) -> Result<(), WindowRejection> {
+    let (prev, publish, t) = (prev_publish_time as i128, publish_time as i128, target_time as i128);
+    if publish < t {
+        return Err(WindowRejection::BeforeTarget);
+    }
+    if prev >= t {
+        return Err(WindowRejection::NotFirst);
+    }
+    if publish > t + window_secs as i128 {
+        return Err(WindowRejection::PastWindow);
+    }
+    Ok(())
+}
+
+/// Why commit cannot give an order a target time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetRejection {
+    /// `p_c - (t_c + lead) > min_delay` (`clock_behind_feed`): perps-core's
+    /// ClockBehindFeed.
+    ClockBehindFeed,
+    /// t* does not fit an i64.
+    Overflow,
+}
+
+/// commit's ClockBehindFeed test: the pinned feed's publish time `p_c` is
+/// ahead of the lead-corrected clock `t_c + lead_secs` by more than
+/// `min_delay_secs`, so the clock visibly lags. The lead moves the line as
+/// it moves t*'s clock term. In i128, so no input overflows.
+pub fn clock_behind_feed(t_c: i64, p_c: i64, min_delay_secs: i64, lead_secs: i64) -> bool {
+    p_c as i128 - (t_c as i128 + lead_secs as i128) > min_delay_secs as i128
+}
+
+/// `t* = max(t_c + lead_secs, p_c) + min_delay_secs`, in i128; `None` when
+/// it does not fit an i64. Taking the later of the clock and the pinned
+/// publish time means a lagging clock cannot pull t* into the past.
+/// `lead_secs` estimates how far the clock lags; 0 for now (D57 (3)). No
+/// ClockBehindFeed refusal: `target_time` adds it.
+pub fn anchored_target_time(t_c: i64, p_c: i64, min_delay_secs: i64, lead_secs: i64) -> Option<i64> {
+    let t = (t_c as i128 + lead_secs as i128).max(p_c as i128) + min_delay_secs as i128;
+    i64::try_from(t).ok()
+}
+
+/// An order's target time as commit sets it: ClockBehindFeed when
+/// `clock_behind_feed`, then `anchored_target_time` (Overflow if it does not
+/// fit an i64). The same order as timing.ts's `targetTime`.
+pub fn target_time(t_c: i64, p_c: i64, min_delay_secs: i64, lead_secs: i64) -> Result<i64, TargetRejection> {
+    if clock_behind_feed(t_c, p_c, min_delay_secs, lead_secs) {
+        return Err(TargetRejection::ClockBehindFeed);
+    }
+    anchored_target_time(t_c, p_c, min_delay_secs, lead_secs).ok_or(TargetRejection::Overflow)
+}
+
+/// `exec_deadline = t* + window_secs + EXEC_GRACE_SECS`: an order is
+/// executable while the clock is before it and cancellable at or after it.
+/// `None` when it does not fit an i64.
+pub fn exec_deadline(target_time: i64, window_secs: i64) -> Option<i64> {
+    i64::try_from(target_time as i128 + window_secs as i128 + EXEC_GRACE_SECS as i128).ok()
 }
 
 #[cfg(test)]
@@ -407,5 +526,173 @@ mod pyth_receiver_tests {
         let v = PriceUpdateV2View::new([7; 32], 5, 6, -3, 77);
         assert_eq!((v.prev_publish_time, v.ema_price, v.ema_conf, v.posted_slot), (77, 5, 6, 0));
         assert_eq!(parse_price_update_v2(&v.to_bytes()), Ok(v));
+    }
+
+    #[test]
+    fn with_times_and_set_publish_window_set_both_times() {
+        let v = PriceUpdateV2View::new([7; 32], 5, 6, -3, 77).with_times(99, 100);
+        assert_eq!((v.prev_publish_time, v.publish_time), (99, 100));
+        assert_eq!(PriceUpdateV2View { prev_publish_time: 77, publish_time: 77, ..v }, PriceUpdateV2View::new([7; 32], 5, 6, -3, 77));
+        // Full: in place, other bytes untouched
+        let mut d = expected().to_bytes();
+        set_publish_window(&mut d, 4_999, 5_000);
+        assert_eq!(parse_price_update_v2(&d), Ok(expected().with_times(4_999, 5_000)));
+        // Partial: the shifted offsets
+        let mut p = expected().to_partial_bytes(1);
+        set_publish_window(&mut p, 5_999, 6_000);
+        assert_eq!(&p[94..102], &6_000i64.to_le_bytes());
+        assert_eq!(&p[102..110], &5_999i64.to_le_bytes());
+        assert_eq!(&p[74..82], &7_512_345_678i64.to_le_bytes());
+        // set_publish_times is the equal pair
+        let (mut a, mut b) = (expected().to_bytes(), expected().to_bytes());
+        set_publish_times(&mut a, 7_000);
+        set_publish_window(&mut b, 7_000, 7_000);
+        assert_eq!(a, b);
+    }
+
+    use WindowRejection::*;
+
+    #[test]
+    fn order_window_boundaries() {
+        let w = |prev, publish| order_window(prev, publish, 1_000, 30);
+        // The first update at or after t* = 1_000, up to t* + 30
+        assert_eq!(w(999, 1_000), Ok(()));
+        assert_eq!(w(998, 1_001), Ok(()));
+        assert_eq!(w(999, 1_030), Ok(()));
+        assert_eq!(w(i64::MIN, 1_000), Ok(()));
+        // A later update (an earlier one already covered t*), an earlier one, a late one
+        assert_eq!(w(1_000, 1_001), Err(NotFirst));
+        assert_eq!(w(1_000, 1_000), Err(NotFirst));
+        assert_eq!(w(998, 999), Err(BeforeTarget));
+        assert_eq!(w(999, 1_031), Err(PastWindow));
+        // Order: BeforeTarget, then NotFirst, then PastWindow
+        assert_eq!(w(1_005, 999), Err(BeforeTarget));
+        assert_eq!(w(1_000, 1_031), Err(NotFirst));
+        // prev > publish never qualifies: BeforeTarget below t*, NotFirst from it on
+        assert_eq!(w(1_001, 1_000), Err(NotFirst));
+        assert_eq!(w(1_020, 1_010), Err(NotFirst));
+        assert_eq!(w(999, 998), Err(BeforeTarget));
+        // prev == publish (`new()`) never qualifies either
+        for t in [999, 1_000, 1_001, 1_030] {
+            assert!(w(t, t).is_err(), "{}", t);
+        }
+        // A zero window takes only publish == t*; a negative one nothing
+        assert_eq!(order_window(999, 1_000, 1_000, 0), Ok(()));
+        assert_eq!(order_window(999, 1_001, 1_000, 0), Err(PastWindow));
+        assert_eq!(order_window(999, 1_000, 1_000, -1), Err(PastWindow));
+    }
+
+    #[test]
+    fn order_window_extremes_do_not_overflow() {
+        let (min, max) = (i64::MIN, i64::MAX);
+        assert_eq!(order_window(max - 1, max, max, max), Ok(()));
+        assert_eq!(order_window(min, max, max, 0), Ok(()));
+        assert_eq!(order_window(min, 0, min + 1, max), Ok(()));
+        assert_eq!(order_window(min, max, min + 1, max), Err(PastWindow));
+        assert_eq!(order_window(min, max, min + 1, 0), Err(PastWindow));
+        assert_eq!(order_window(min, min, min, max), Err(NotFirst));
+        assert_eq!(order_window(max, min, max, max), Err(BeforeTarget));
+        assert_eq!(order_window(min, max, min, min), Err(NotFirst));
+        assert_eq!(order_window(min, 0, 0, min), Err(PastWindow));
+        assert_eq!(order_window(-1, 0, 0, max), Ok(()));
+    }
+
+    /// On a chain of linked updates (each prev is the one before's publish
+    /// time), every t* up to the last publish time has exactly one
+    /// qualifying update, whatever the spacing, and it is the first at or
+    /// after t*.
+    #[test]
+    fn exactly_one_linked_update_qualifies_for_each_target() {
+        let publish = [100i64, 101, 102, 105, 106, 140, 141, 141 + 31];
+        let prev: Vec<i64> = core::iter::once(90).chain(publish.iter().copied()).collect();
+        for t in 91..=publish[publish.len() - 1] {
+            let ok: Vec<usize> = (0..publish.len()).filter(|&i| order_window(prev[i], publish[i], t, 30).is_ok()).collect();
+            let first = (0..publish.len()).find(|&i| publish[i] >= t).unwrap();
+            // The first update at or after t* qualifies unless it is past the window
+            if publish[first] - t <= 30 {
+                assert_eq!(ok, vec![first], "t* {}", t);
+            } else {
+                assert!(ok.is_empty(), "t* {}", t);
+            }
+        }
+    }
+
+    use TargetRejection::*;
+
+    #[test]
+    fn target_time_anchors_on_the_later_of_clock_and_feed() {
+        let d = 3;
+        // Clock ahead of the feed: t_c + d
+        assert_eq!(target_time(1_000, 990, d, 0), Ok(1_003));
+        // Feed ahead by at most d: p_c + d
+        assert_eq!(target_time(1_000, 1_002, d, 0), Ok(1_005));
+        assert_eq!(target_time(1_000, 1_003, d, 0), Ok(1_006));
+        // Equal
+        assert_eq!(target_time(1_000, 1_000, d, 0), Ok(1_003));
+        // Feed ahead by d + 1: the clock visibly lags
+        assert_eq!(target_time(1_000, 1_004, d, 0), Err(ClockBehindFeed));
+        // A very stale feed: the clock sets it
+        assert_eq!(target_time(1_000, 0, d, 0), Ok(1_003));
+        assert_eq!(target_time(1_000, i64::MIN, d, 0), Ok(1_003));
+        // A lead moves the clock term and the refusal line with it
+        assert_eq!(target_time(1_000, 1_002, d, 4), Ok(1_007));
+        assert_eq!(target_time(1_000, 1_007, d, 4), Ok(1_010));
+        assert_eq!(target_time(1_000, 1_008, d, 4), Err(ClockBehindFeed));
+        // Overflow, after the refusal
+        assert_eq!(target_time(i64::MAX - 2, 0, d, 0), Err(Overflow));
+        assert_eq!(target_time(i64::MAX - 1, i64::MAX, d, 0), Err(Overflow));
+        assert_eq!(target_time(i64::MAX, 0, d, 1), Err(Overflow));
+        assert_eq!(target_time(0, i64::MAX, d, 0), Err(ClockBehindFeed));
+        assert_eq!(target_time(i64::MIN, i64::MAX, i64::MAX, 0), Err(ClockBehindFeed));
+        assert_eq!(target_time(i64::MAX - 3, i64::MAX - 3, d, 0), Ok(i64::MAX));
+        // The pieces
+        assert!(!clock_behind_feed(1_000, 1_003, d, 0) && clock_behind_feed(1_000, 1_004, d, 0));
+        assert!(clock_behind_feed(i64::MIN, i64::MAX, d, 0));
+        assert!(!clock_behind_feed(i64::MAX, i64::MIN, d, i64::MAX));
+        assert_eq!(anchored_target_time(1_000, 1_004, d, 0), Some(1_007));
+        assert_eq!(anchored_target_time(i64::MIN, i64::MIN, 0, -1), Some(i64::MIN));
+        assert_eq!(anchored_target_time(i64::MIN, i64::MIN, -1, 0), None);
+    }
+
+    /// Whenever commit accepts, t* is at least min_delay past both the
+    /// lead-corrected clock and the pinned publish time, and at most
+    /// 2·min_delay past the lead-corrected clock (state::MAX_ORDER_LIFETIME_SECS).
+    #[test]
+    fn accepted_targets_are_bounded() {
+        for d in [1i64, 3, 30] {
+            for lead in [0i64, 2] {
+                for p_c in 900..1_100 {
+                    let t_c = 1_000;
+                    match target_time(t_c, p_c, d, lead) {
+                        Ok(t) => {
+                            assert!(t >= t_c + lead + d && t >= p_c + d, "{} {} {}", d, lead, p_c);
+                            assert!(t <= t_c + lead + 2 * d, "{} {} {}", d, lead, p_c);
+                            // The pinned update itself never qualifies
+                            assert!(order_window(p_c - 1, p_c, t, 40).is_err());
+                        }
+                        Err(r) => assert_eq!((r, p_c - (t_c + lead) > d), (ClockBehindFeed, true)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exec_deadline_adds_the_window_and_grace() {
+        assert_eq!(EXEC_GRACE_SECS, 15);
+        assert_eq!(exec_deadline(1_000, 30), Some(1_045));
+        assert_eq!(exec_deadline(1_000, 0), Some(1_015));
+        assert_eq!(exec_deadline(i64::MAX - 45, 30), Some(i64::MAX));
+        assert_eq!(exec_deadline(i64::MAX - 44, 30), None);
+        assert_eq!(exec_deadline(i64::MAX, i64::MAX), None);
+        assert_eq!(exec_deadline(i64::MIN, -16), None);
+        // The latest qualifying publish time is before the deadline
+        for t in [0i64, 1_000, 1_794_607_200] {
+            for w in [5i64, 30, 40] {
+                let deadline = exec_deadline(t, w).unwrap();
+                assert_eq!(order_window(t - 1, t + w, t, w), Ok(()));
+                assert_eq!(deadline - (t + w), EXEC_GRACE_SECS);
+            }
+        }
     }
 }

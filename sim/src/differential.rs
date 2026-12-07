@@ -1,6 +1,7 @@
 //! Differential tests: the model against perps-core's own instruction bodies
-//! (`settle_close`, `liquidate_position`, `adl_plan` + `adl_apply`,
-//! `settle_pnl`, `write_off_stale`, `house_open_pool`), on thousands of
+//! (`close_plan` + `close_apply`, `liquidate_position`, `adl_plan` +
+//! `adl_apply`, `settle_pnl`, `write_off_stale`, `house_open_check` +
+//! `house_open_apply`), on thousands of
 //! random pool states, natively. The scenario runs check the model against
 //! the SBF binaries, but a two-day run rarely reaches the rarer paths (pending
 //! bad debt, both haircuts, mode-0 ADL slices, stage-1 fallbacks, the LP
@@ -115,29 +116,90 @@ fn same<T, U>(what: &str, i: usize, engine: &Result<T, anchor_lang::error::Error
 
 const N: usize = 3_000;
 
+/// Bytes of the market, the pool and a position, to show a refusal wrote
+/// nothing.
+fn snapshot(st: &St, p: &Position) -> Vec<u8> {
+    let mut out = Vec::new();
+    anchor_lang::AccountSerialize::try_serialize(&st.m, &mut out).unwrap();
+    anchor_lang::AccountSerialize::try_serialize(&st.pool, &mut out).unwrap();
+    anchor_lang::AccountSerialize::try_serialize(p, &mut out).unwrap();
+    out
+}
+
+/// Value still vesting on some books, so the rule time (which values the
+/// pool) and the clock (which stamps it) give different results.
+fn vesting(st: &mut St, rng: &mut StdRng, now: i64) {
+    if rng.gen_bool(0.5) {
+        st.pool.vest_amount = rng.gen_range(1..200_000) * C6;
+        st.pool.vest_start = now - rng.gen_range(0..3_600);
+        st.pool.vest_end = now + rng.gen_range(1..7_200);
+    }
+}
+
+/// The amounts a close hands back, which the accounts alone do not show:
+/// close_position transfers `payout` and close_settled_position credits it,
+/// so a wrong payout with every account byte-identical must still fail.
+/// With no referral the fee charged is the base fee and nothing is paid
+/// out of it.
+fn same_close_amounts(what: &str, i: usize, engine: &Result<perps_core::instructions::CloseOutcome, anchor_lang::error::Error>, model: &Result<model::CloseOut, Rej>) {
+    let (Ok(e), Ok(o)) = (engine, model) else { return };
+    assert_eq!(
+        (e.pnl as i128, e.funding as i128, e.p_eff as i128, e.solvency_hc, e.bad_debt_hc, e.fee, e.payout, e.deficit),
+        (o.pnl, o.funding_paid, o.p_eff, o.solvency_hc, o.bad_debt_hc, o.fee, o.payout, o.deficit.map_or(0, |d| d.d)),
+        "{} #{}: (pnl, funding, p_eff, solvency_hc, bad_debt_hc, fee, payout, deficit) differ",
+        what,
+        i
+    );
+    assert_eq!(e.referral_paid, 0, "{} #{}", what, i);
+    assert!(e.fee <= e.fee_charged, "{} #{}", what, i);
+}
+
 #[test]
 fn closes_match_the_engine() {
     let mut rng = StdRng::seed_from_u64(1);
     let mut outcomes = std::collections::BTreeMap::<String, u32>::new();
     for i in 0..N {
-        let (st, ps) = book(&mut rng);
+        let (mut st, ps) = book(&mut rng);
         let p = ps[rng.gen_range(0..ps.len())].clone();
         let u = user_for(&p, &mut rng);
         let mark = (p.entry_price as i64 + rng.gen_range(-15_000_000..15_000_000)) as u64;
         let exec = mark + rng.gen_range(0..100_000);
         let now = 100_000;
+        // An order's t*, up to the longest an order lives before the clock
+        let rule_time = now - rng.gen_range(0..=perps_core::state::MAX_ORDER_LIFETIME_SECS);
+        vesting(&mut st, &mut rng, now);
+        // Some books settled a few minutes ago, so winners can sit in the
+        // profit-close quiet time at the rule time but not at the clock
+        if rng.gen_bool(0.2) {
+            st.m.settlement_price = mark;
+            st.m.settled_at = now - rng.gen_range(0..400);
+            st.pool.params.profit_close_quiet_secs = 300;
+        }
         let (mut es, mut ep, mut eu) = (st.clone(), p.clone(), u.clone());
-        let er = perps_core::instructions::settle_close(&mut es.m, &mut es.pool, &mut ep, &mut eu, Pubkey::default(), mark, exec, now, None);
+        let before = snapshot(&es, &ep);
+        let er = perps_core::instructions::close_plan(&es.m, &es.pool, &ep, mark, exec, rule_time, None).and_then(|plan| match plan {
+            Ok(plan) => perps_core::instructions::close_apply(&mut es.m, &mut es.pool, &mut ep, &mut eu, Pubkey::default(), &plan, now),
+            Err(miss) => {
+                assert_eq!(snapshot(&es, &ep), before, "close #{}: the plan wrote state on {:?}", i, miss);
+                Err(miss.to_error().into())
+            }
+        });
         let (mut ms, mut mp, mut mu) = (st.clone(), p.clone(), u.clone());
-        let mr = model::settle_close(&mut ms, &mut mp, &mut mu, mark, exec, now);
+        let mr = model::settle_close(&mut ms, &mut mp, &mut mu, mark, exec, rule_time, now);
         same("settle_close", i, &er, &mr, (&es, &ep, &eu), (&ms, &mp, &mu));
+        same_close_amounts("settle_close", i, &er, &mr);
+        // The wrapper the immediate closes use is the same plan and apply
+        let (mut ws, mut wp, mut wu) = (st.clone(), p.clone(), u.clone());
+        let wr = perps_core::instructions::settle_close(&mut ws.m, &mut ws.pool, &mut wp, &mut wu, Pubkey::default(), mark, exec, rule_time, now, None);
+        same("settle_close wrapper", i, &wr, &mr, (&ws, &wp, &wu), (&ms, &mp, &mu));
+        same_close_amounts("settle_close wrapper", i, &wr, &mr);
         let k = match &mr {
             Err(r) => r.1.to_string(),
             Ok(o) => format!("{}{}{}", if o.deficit.is_some() { "deficit" } else { "ok" }, if o.bad_debt_hc > 0 { "+bdhc" } else { "" }, if o.solvency_hc > 0 { "+shc" } else { "" }),
         };
         *outcomes.entry(k).or_default() += 1;
     }
-    for k in ["ok", "deficit", "PoolCashInsufficient", "PoolExposureLimit"] {
+    for k in ["ok", "deficit", "PoolCashInsufficient", "PoolExposureLimit", "ProfitCloseQuiet"] {
         assert!(outcomes.contains_key(k), "closes never reached {}: {:?}", k, outcomes);
     }
     assert!(outcomes.keys().any(|k| k.contains("bdhc")) && outcomes.keys().any(|k| k.contains("shc")), "{:?}", outcomes);
@@ -248,30 +310,45 @@ fn settle_pnl_and_write_off_match_the_engine() {
 
 #[test]
 fn house_opens_match_the_engine() {
+    use perps_core::instructions::{house_open_apply, house_open_check, CollateralLimit, DebitFrom, OpenRequest};
     let mut rng = StdRng::seed_from_u64(5);
     let mut outcomes = std::collections::BTreeMap::<String, u32>::new();
     for i in 0..N {
-        let (st, ps) = book(&mut rng);
+        let (mut st, ps) = book(&mut rng);
         let mut u = user_for(&ps[0], &mut rng);
-        u.collateral_balance = 100_000_000 * C6;
+        u.collateral_balance = if rng.gen_bool(0.9) { 100_000_000 * C6 } else { rng.gen_range(0..20_000) * C6 };
         let side = if rng.gen_bool(0.5) { Side::Long } else { Side::Short };
         let size = rng.gen_range(1..20_000) * C6;
         let oracle = rng.gen_range(60_000_000..90_000_000);
+        let leverage = [1_000, 5_000, 10_000, 12_000][rng.gen_range(0..4)];
+        // Mostly no bound; otherwise one around the oracle
+        let acceptable_price = if rng.gen_bool(0.7) { 0 } else { (oracle as i64 + rng.gen_range(-1_000_000..1_000_000)) as u64 };
         let now = 100_000;
+        vesting(&mut st, &mut rng, now);
+        // The model's open also gates, cranks and counts; run it on an always-open market at a fresh oracle
+        st.m.last_funding_time = now;
         let mut es = st.clone();
         let mut eu = u.clone();
-        let er = (|| {
-            let q = perps_core::instructions::house_quote(&es.m, &es.pool, side, size, 5_000, oracle, 0, now)?;
-            perps_core::instructions::house_open_pool(&mut es.m, &mut es.pool, &mut eu, side, size, oracle, &q, now)?;
-            Ok::<_, anchor_lang::error::Error>(q)
-        })();
-        // The model's open also gates, cranks and counts; run it on an always-open market at a fresh oracle
+        let before = snapshot(&es, &Position::default());
+        let req = OpenRequest {
+            side, size, leverage, acceptable_price, limit: CollateralLimit::Balance(eu.collateral_balance),
+            open_fee_bps: es.pool.params.open_fee_bps, exposure_caps: true,
+        };
+        let er = house_open_check(&es.m, &es.pool, eu.house_entry_notional, &req, oracle, oracle, now, now, now).and_then(|c| match c {
+            Ok((q, v)) => {
+                perps_core::state::touch_peak(&mut es.pool, &v, now);
+                house_open_apply(&mut es.m, &mut es.pool, &mut eu, side, size, &q, DebitFrom::Balance)?;
+                Ok(q)
+            }
+            Err(miss) => {
+                assert_eq!(snapshot(&es, &Position::default()), before, "open #{}: the check wrote state on {:?}", i, miss);
+                Err(miss.to_error().into())
+            }
+        });
         let mut ms = st.clone();
-        ms.m.last_funding_time = now;
-        es.m.last_funding_time = now;
         let mut mu = u.clone();
         let o = crate::predict::OracleView { price: oracle, conf: 0, published_at: now };
-        let mr = model::open(&mut ms, &mut mu, &o, now, side, size, 5_000, 0);
+        let mr = model::open(&mut ms, &mut mu, &o, now, side, size, leverage, acceptable_price);
         if er.is_ok() {
             es.m.total_positions += 1;
             es.m.total_trades += 1;
@@ -285,7 +362,7 @@ fn house_opens_match_the_engine() {
         }
         *outcomes.entry(mr.map_or_else(|r| r.1.to_string(), |_| "ok".into())).or_default() += 1;
     }
-    for k in ["ok", "PoolExposureLimit", "PoolAdlPending", "AccountExposureLimit"] {
+    for k in ["ok", "PoolExposureLimit", "PoolAdlPending", "AccountExposureLimit", "SlippageExceeded", "InsufficientCollateral", "ExcessiveLeverage"] {
         assert!(outcomes.contains_key(k), "opens never reached {}: {:?}", k, outcomes);
     }
 }

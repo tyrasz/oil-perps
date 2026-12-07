@@ -480,7 +480,7 @@ pub fn write_off_stale(m: &Market, pool: &mut LpPool, now: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instructions::open_position::{house_open_pool, house_quote};
+    use crate::instructions::house_open::{house_open_pool, house_quote};
     use crate::state::{bucket_total, pool_add, quote_profit, ExecutionSource, PoolParams, ADL_FLOOR_DECAY_SECS};
 
     const C6: u64 = 1_000_000;

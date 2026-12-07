@@ -90,6 +90,17 @@ pub fn open_seconds_between(schedule: u8, a: i64, b: i64) -> i64 {
     }
 }
 
+/// Whether every second of `[a, b]`, both ends included, is in session:
+/// the open seconds in `[a, b + 1)` are all `b + 1 - a` of them, so O(1)
+/// and exact like `open_seconds_between`. `false` when `b < a`. A delayed
+/// order fills only from an update published in the same continuous
+/// session as its target time (docs/lp-pool.md D57), so a price from after
+/// a close or across a daily break never fills an order whose t* was
+/// before it.
+pub fn open_throughout(schedule: u8, a: i64, b: i64) -> bool {
+    b >= a && open_seconds_between(schedule, a, b.saturating_add(1)) as i128 == b as i128 + 1 - a as i128
+}
+
 /// Seconds since the current session opened (Sunday 18:00 or the daily
 /// 18:00 reopen; on the test schedule the week start or the end of a daily
 /// break), or `None` if the market is closed or never closes.
@@ -360,6 +371,67 @@ mod tests {
         }
     }
 
+    /// §17.1 #9's grid: every minute of 2026 as a start, against the first
+    /// closed minute at or after it found by brute force (session edges are
+    /// on the hour, so a minute is open or closed throughout). From an open
+    /// start, `[a, b]` is open throughout exactly while `b` is before that
+    /// minute; from a closed start, never.
+    #[test]
+    fn open_throughout_matches_brute_force_across_2026() {
+        let cme = SCHEDULE_CME_GLOBEX;
+        let mut next_closed = YEAR_2027;
+        while is_open(cme, next_closed) {
+            next_closed += 60;
+        }
+        let mut t = YEAR_2027;
+        let mut checked = 0;
+        while t > YEAR_2026 {
+            t -= 60;
+            if !is_open(cme, t) {
+                next_closed = t;
+                for b in [t, t + 59, t + 3_600, t + 7 * DAY] {
+                    assert!(!open_throughout(cme, t, b), "{} {}", t, b);
+                }
+                continue;
+            }
+            for a in [t, t + 37] {
+                for b in [a, t + 59, next_closed - 1] {
+                    assert!(open_throughout(cme, a, b), "{} {}", a, b);
+                }
+                for b in [next_closed, next_closed + 1, next_closed + 3_600, next_closed + 7 * DAY] {
+                    assert!(!open_throughout(cme, a, b), "{} {}", a, b);
+                }
+                assert!(!open_throughout(cme, a, a - 1));
+                checked += 1;
+            }
+        }
+        assert!(checked > 700_000);
+        // Always open: any non-empty span
+        assert!(open_throughout(SCHEDULE_ALWAYS_OPEN, YEAR_2026, YEAR_2027));
+        assert!(open_throughout(SCHEDULE_ALWAYS_OPEN, 5, 5));
+        assert!(!open_throughout(SCHEDULE_ALWAYS_OPEN, 6, 5));
+    }
+
+    #[test]
+    fn open_throughout_edges() {
+        let cme = SCHEDULE_CME_GLOBEX;
+        // Fri 2026-11-13 17:00 ET weekly close, Sun 15 18:00 ET reopen
+        let close = 1_794_607_200;
+        let reopen = close + 49 * HOUR;
+        assert!(open_throughout(cme, close - 30, close - 1));
+        assert!(!open_throughout(cme, close - 30, close));
+        assert!(!open_throughout(cme, close, close));
+        assert!(open_throughout(cme, reopen, reopen));
+        assert!(!open_throughout(cme, reopen - 1, reopen + 30));
+        // Across a weekend: open at both ends, closed between
+        assert!(!open_throughout(cme, close - 1, reopen));
+        // The Thursday 17:00 ET daily break, the day before
+        let thursday_break = close - DAY;
+        assert!(open_throughout(cme, thursday_break - 40, thursday_break - 1));
+        assert!(!open_throughout(cme, thursday_break - 40, thursday_break + HOUR + 10));
+        assert!(open_throughout(cme, thursday_break + HOUR, thursday_break + HOUR + 40));
+    }
+
     #[test]
     fn open_seconds_are_additive() {
         let mut x = 0x1234_5678_9abc_def0u64;
@@ -472,6 +544,30 @@ mod tests {
         // Four session opens a week (the week start and three break ends)
         assert_eq!(opens, 3 * 4);
         assert_eq!(acc, 3 * TEST_WEEK_OPEN);
+    }
+
+    /// Second by second over three test weeks, every span of up to 130 s
+    /// (longer than the widest publish window plus a daily break) against
+    /// "every second in it is open".
+    #[test]
+    fn test_open_throughout_matches_brute_force() {
+        let (a0, b0) = (TEST_WEEK0 - 1, TEST_WEEK0 + 3 * TEST_WEEK_SECS);
+        let mut spans = 0;
+        for a in a0..b0 {
+            let mut all_open = true;
+            for b in a..a + 130 {
+                all_open = all_open && is_open(TEST, b);
+                assert_eq!(open_throughout(TEST, a, b), all_open, "{} {}", a, b);
+                spans += 1;
+            }
+            assert!(!open_throughout(TEST, a, a - 1));
+        }
+        assert_eq!(spans, 130 * (b0 - a0));
+        // A 30 s window from 10 s before a test daily break crosses it
+        let brk = TEST_WEEK0 + TEST_BREAKS[0];
+        assert!(open_throughout(TEST, brk - 10, brk - 1));
+        assert!(!open_throughout(TEST, brk - 10, brk + 20));
+        assert!(open_throughout(TEST, brk + TEST_BREAK_SECS, brk + TEST_BREAK_SECS + 30));
     }
 
     #[test]

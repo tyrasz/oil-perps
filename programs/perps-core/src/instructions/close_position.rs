@@ -2,9 +2,8 @@ use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use crate::oracle::read_price;
 use crate::events::PositionClosed;
-use crate::instructions::open_position::check_acceptable;
-use crate::instructions::settle_close::settle_close;
-use crate::state::{assert_backed, skew_price, LpPool, Market, Position, Vault, UserAccount, Side, PositionStatus, ReferralCode, UserReferral};
+use crate::instructions::settle_close::{close_exec_price, close_gates, settle_close};
+use crate::state::{assert_backed, LpPool, Market, Position, Vault, UserAccount, PositionStatus, ReferralCode, UserReferral};
 use crate::errors::PerpsError;
 use crate::instructions::update_funding::crank_funding;
 
@@ -97,11 +96,21 @@ pub fn handler(ctx: Context<ClosePosition>, acceptable_price: u64) -> Result<()>
     let current_time = Clock::get()?.unix_timestamp;
     let position_key = ctx.accounts.position.key();
 
-    // 1. Price. A settled market closes at its settlement price. Otherwise the
-    // market must be in session: closing at a stale weekend price would let
-    // traders pick off the reopening gap. House closes pay skew impact (§2.4).
-    let (mark, exec) = close_prices(&ctx.accounts.market, &ctx.accounts.lp_pool, &ctx.accounts.position, &ctx.accounts.pyth_price_feed, current_time)?;
-    check_acceptable(ctx.accounts.position.side == Side::Short, exec, acceptable_price)?;
+    // 1. Price, with the rule time = the clock (docs/lp-pool.md D57). A
+    // settled market closes at its settlement price and reads no feed.
+    // Otherwise the market must be in session, checked before the read:
+    // closing at a stale weekend price would let traders pick off the
+    // reopening gap. House closes pay skew impact (§2.4).
+    let (mark, exec) = {
+        let a = &ctx.accounts;
+        close_gates(&a.market, current_time).map_err(|x| error!(x.to_error()))?;
+        let oracle = if a.market.is_settled() {
+            a.market.settlement_price
+        } else {
+            read_price(&a.pyth_price_feed, &a.market, current_time)?
+        };
+        close_exec_price(&a.market, &a.lp_pool, &a.position, oracle, acceptable_price)?.map_err(|x| error!(x.to_error()))?
+    };
 
     // Referral: the reward is paid straight to the referrer from this market's
     // vault, so it is always backed by a fee collected here. (Accruing rewards
@@ -131,7 +140,8 @@ pub fn handler(ctx: Context<ClosePosition>, acceptable_price: u64) -> Result<()>
     let a = &mut *ctx.accounts;
     crank_funding(&mut a.market, mark, current_time);
     let o = settle_close(
-        &mut a.market, &mut a.lp_pool, &mut a.position, &mut a.user_account, position_key, mark, exec, current_time, referral,
+        &mut a.market, &mut a.lp_pool, &mut a.position, &mut a.user_account, position_key, mark, exec, current_time, current_time,
+        referral,
     )?;
 
     if let (Some(user_referral), Some(referral_code)) = (&mut a.user_referral, &mut a.referral_code) {
@@ -196,72 +206,4 @@ pub fn handler(ctx: Context<ClosePosition>, acceptable_price: u64) -> Result<()>
     });
 
     Ok(())
-}
-
-/// §4.5 step 1: `(mark, exec)`. Settled: both the settlement price. Otherwise
-/// in session, the oracle, and the skew price of the closing trade (closing a
-/// long sells, closing a short buys).
-#[inline(never)]
-pub fn close_prices(m: &Market, pool: &LpPool, position: &Position, feed: &AccountInfo, now: i64) -> Result<(u64, u64)> {
-    if m.is_settled() {
-        return Ok((m.settlement_price, m.settlement_price));
-    }
-    require!(m.is_in_session(now), PerpsError::MarketClosed);
-    let mark = read_price(feed, m, now)?;
-    let skew = m.long_open_interest as i128 - m.short_open_interest as i128;
-    let delta = match position.side {
-        Side::Long => -(position.size as i128),
-        Side::Short => position.size as i128,
-    };
-    let exec = skew_price(mark, skew, delta, &pool.params)?;
-    Ok((mark, exec))
-}
-
-/// `(fee, referral_reward)` for a close: with a referral, the trader's fee is
-/// discounted and the referrer gets `reward_bps` of the discounted fee.
-pub fn referral_fees(base_fee: u64, referral: Option<(u16, u16)>) -> (u64, u64) {
-    match referral {
-        Some((discount_bps, reward_bps)) => {
-            let discount = (base_fee as u128 * discount_bps as u128 / 10_000) as u64;
-            let fee = base_fee.saturating_sub(discount);
-            (fee, (fee as u128 * reward_bps as u128 / 10_000) as u64)
-        }
-        None => (base_fee, 0),
-    }
-}
-
-/// Referral reward actually paid: scaled down to the part of the fee the
-/// position could cover (`equity_before_fee` = collateral + PnL + funding).
-pub fn referral_reward_paid(reward: u64, fee: u64, equity_before_fee: i64) -> u64 {
-    if fee == 0 || reward == 0 {
-        return 0;
-    }
-    let collected = equity_before_fee.clamp(0, fee as i64) as u128;
-    (reward as u128 * collected / fee as u128) as u64
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn referral_discounts_fee_and_rewards_referrer() {
-        // $10 base fee, 10% discount, 20% of the discounted fee to the referrer
-        assert_eq!(referral_fees(10_000_000, Some((1_000, 2_000))), (9_000_000, 1_800_000));
-        assert_eq!(referral_fees(10_000_000, None), (10_000_000, 0));
-        // Non-divisible: the discount is floored, so the trader pays the
-        // odd unit (rounding against the actor), and so is the reward
-        assert_eq!(referral_fees(333, Some((1_000, 2_000))), (300, 60));
-        assert_eq!(referral_fees(339, Some((1_000, 3_333))), (306, 101));
-    }
-
-    #[test]
-    fn reward_is_only_paid_from_collected_fee() {
-        assert_eq!(referral_reward_paid(1_800_000, 9_000_000, 100_000_000), 1_800_000);
-        // Position could cover only half the fee
-        assert_eq!(referral_reward_paid(1_800_000, 9_000_000, 4_500_000), 900_000);
-        // Underwater: nothing collected, nothing paid
-        assert_eq!(referral_reward_paid(1_800_000, 9_000_000, -50_000_000), 0);
-        assert_eq!(referral_reward_paid(0, 0, 100), 0);
-    }
 }

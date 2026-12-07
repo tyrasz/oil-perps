@@ -1,18 +1,29 @@
-//! The shared body of a full close (docs/lp-pool.md §4.5 steps 2–7), used by
-//! `close_settled_position` (§10.5) and by `close_position`.
+//! The shared body of a full close (docs/lp-pool.md §4.5 steps 1–7), used by
+//! `close_settled_position` (§10.5) and by `close_position`, as pure plans
+//! and an apply (D57).
 //!
-//! The caller picks the price (step 1: settlement price, or the oracle and
-//! the skew execution price), does the token transfers and the logging
-//! (steps 8–9). Everything here only moves value between buckets.
+//! `close_fill_price` (step 1: `close_gates` before the price is read,
+//! `close_exec_price` after it) and `close_plan` (steps 2–6) read `&` state
+//! only and return either what the close does or the typed reason it does
+//! not fill (`CloseMiss`); `close_apply` then moves the value and fails only
+//! on an invariant violation. `settle_close` runs plan and apply and turns a
+//! miss into today's error. The caller reads the price, cranks funding,
+//! does the token transfers or credits and the logging (steps 8–9).
+//!
+//! Two times: the rule time (an order's t*; the clock for an immediate
+//! close) decides the session, the profit-close quiet time and the vesting
+//! term of the valuation; the clock stamps the bookkeeping (the drawdown
+//! peak, the loss window, pending bad debt's weighted age,
+//! `last_updated_at`), so none of it moves backwards.
 
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
-use crate::instructions::close_position::{referral_fees, referral_reward_paid};
+use crate::instructions::house_open::acceptable_ok;
 use crate::pool_math;
 use crate::session;
 use crate::state::{
-    absorb_deficit, distribute_fee, pay_profit, pool_remove, pool_view, touch_peak, ExecutionSource, LpPool, Market,
-    PoolView, Position, PositionStatus, Side, UserAccount,
+    absorb_deficit, apply_payout, distribute_fee, pool_remove, pool_view, skew_price, touch_peak, ExecutionSource, LpPool, Market,
+    Payout, PoolView, Position, PositionStatus, Side, UserAccount,
 };
 
 /// What a close realized. `fee` is what was collected (`fee_c`), after any
@@ -34,40 +45,96 @@ pub struct CloseOutcome {
     pub deficit: u64,
 }
 
-/// Close-path caps (§3 "Net (close)" and "Weekend net", D14): a close that
-/// raises `|net|` must fit the net cap and, with the weekend bound on
-/// (`weekend_cap_window_secs > 0`, D43), the weekend cap, both against `B`;
-/// the weekend cap's `B` is net of the close's skew-premium shortfall at
-/// `exec` (`premium_shortfall`; mode-0 ADL closes at the mark, so all of
-/// its `Δx`). Not applied to settled markets or liquidations; mode-0 ADL
-/// uses it (D25).
+/// Why a close does not fill: each refusal of the close path after the
+/// price is read, as a value. An order's execution closes the order with
+/// one of these instead of reverting (D57); close_position and
+/// close_settled_position return `to_error()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseMiss {
+    /// A winner inside the profit-close quiet time at the rule time (D23,
+    /// D35).
+    ProfitCloseQuiet,
+    /// A net-raising close over the net cap against `B` (D14).
+    NetCap,
+    /// A net-raising close over the weekend cap (D43).
+    WeekendCap,
+    /// The pool's cash cannot pay the winner after both haircuts (§2.8).
+    PoolCash,
+    /// The execution price is past the acceptable price.
+    PriceBound,
+    /// Out of session at the rule time.
+    SessionClosed,
+    /// An order on a settled market: resolved before any price is read.
+    /// close_position and close_settled_position close at the settlement
+    /// price instead (`close_exec_price`).
+    Settled,
+}
+
+impl CloseMiss {
+    /// Whether the trader caused the miss, and so pays the keeper fee
+    /// (D57 (5)): only the price bound the trader chose.
+    pub fn charges_keeper_fee(self) -> bool {
+        matches!(self, CloseMiss::PriceBound)
+    }
+
+    /// The error close_position and close_settled_position return for this
+    /// miss.
+    pub fn to_error(self) -> PerpsError {
+        match self {
+            CloseMiss::ProfitCloseQuiet => PerpsError::ProfitCloseQuiet,
+            CloseMiss::NetCap => PerpsError::PoolExposureLimit,
+            CloseMiss::WeekendCap => PerpsError::PoolWeekendExposureLimit,
+            CloseMiss::PoolCash => PerpsError::PoolCashInsufficient,
+            CloseMiss::PriceBound => PerpsError::SlippageExceeded,
+            CloseMiss::SessionClosed => PerpsError::MarketClosed,
+            CloseMiss::Settled => PerpsError::MarketSettled,
+        }
+    }
+}
+
+/// Close-path caps (§3 "Net (close)" and "Weekend net", D14) as a typed
+/// outcome: a close that raises `|net|` must fit the net cap and, with the
+/// weekend bound on (`weekend_cap_window_secs > 0`, D43), the weekend cap,
+/// both against `B`; the weekend cap's `B` is net of the close's
+/// skew-premium shortfall at `exec` (`premium_shortfall`; mode-0 ADL closes
+/// at the mark, so all of its `Δx`). Not applied to settled markets or
+/// liquidations; mode-0 ADL uses it (D25). The outer error is arithmetic
+/// overflow only.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn check_close_caps(m: &Market, pool: &LpPool, v: &PoolView, side: Side, size: u64, mark: u64, exec: u64) -> Result<()> {
+pub fn close_caps(m: &Market, pool: &LpPool, v: &PoolView, side: Side, size: u64, mark: u64, exec: u64) -> Result<core::result::Result<(), CloseMiss>> {
     let s = size as i128;
     let after = match side {
         Side::Long => v.net - s,
         Side::Short => v.net + s,
     };
     if after.unsigned_abs() <= v.net.unsigned_abs() {
-        return Ok(());
+        return Ok(Ok(()));
     }
     let nn = pool_math::ceil_u(
         after.unsigned_abs().checked_mul(mark as u128).ok_or(PerpsError::MathOverflow)?,
         1_000_000,
     );
     let p = &pool.params;
-    require!(pool_math::net_cap_ok(nn, p.k_net_bps, v.b), PerpsError::PoolExposureLimit);
+    if !pool_math::net_cap_ok(nn, p.k_net_bps, v.b) {
+        return Ok(Err(CloseMiss::NetCap));
+    }
     // Always on with the weekend bound (D43), not only inside W
     if p.weekend_bound_on() {
         let short = pool_math::premium_shortfall(v.net, after, mark, exec, size, p.skew_scale, p.max_impact_bps)
             .ok_or(PerpsError::MathOverflow)?;
-        require!(
-            pool_math::weekend_cap_ok(nn, p.g_bps(m), p.weekend_lp_loss_bps, v.b.saturating_sub(short)),
-            PerpsError::PoolWeekendExposureLimit
-        );
+        if !pool_math::weekend_cap_ok(nn, p.g_bps(m), p.weekend_lp_loss_bps, v.b.saturating_sub(short)) {
+            return Ok(Err(CloseMiss::WeekendCap));
+        }
     }
-    Ok(())
+    Ok(Ok(()))
+}
+
+/// `close_caps` as an error.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn check_close_caps(m: &Market, pool: &LpPool, v: &PoolView, side: Side, size: u64, mark: u64, exec: u64) -> Result<()> {
+    close_caps(m, pool, v, side, size, mark, exec)?.map_err(|x| error!(x.to_error()))
 }
 
 /// `ceil(opened_notional(size)·taker_fee, 10_000)` (D21).
@@ -81,6 +148,29 @@ pub fn slice_close_fee(position: &Position, x: u64, taker_fee: u32) -> u64 {
     let n = position.opened_notional(x) as u128;
     let fee = pool_math::ceil_u(n * taker_fee as u128, 10_000);
     u64::try_from(fee).unwrap_or(u64::MAX)
+}
+
+/// `(fee, referral_reward)` for a close: with a referral, the trader's fee is
+/// discounted and the referrer gets `reward_bps` of the discounted fee.
+pub fn referral_fees(base_fee: u64, referral: Option<(u16, u16)>) -> (u64, u64) {
+    match referral {
+        Some((discount_bps, reward_bps)) => {
+            let discount = (base_fee as u128 * discount_bps as u128 / 10_000) as u64;
+            let fee = base_fee.saturating_sub(discount);
+            (fee, (fee as u128 * reward_bps as u128 / 10_000) as u64)
+        }
+        None => (base_fee, 0),
+    }
+}
+
+/// Referral reward actually paid: scaled down to the part of the fee the
+/// position could cover (`equity_before_fee` = collateral + PnL + funding).
+pub fn referral_reward_paid(reward: u64, fee: u64, equity_before_fee: i64) -> u64 {
+    if fee == 0 || reward == 0 {
+        return 0;
+    }
+    let collected = equity_before_fee.clamp(0, fee as i64) as u128;
+    (reward as u128 * collected / fee as u128) as u64
 }
 
 /// Profit-close quiet time (D23): within `profit_close_quiet_secs` of a
@@ -100,32 +190,107 @@ fn to_i64(x: i128) -> i64 {
     x.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
-/// §4.5 steps 2–7 at `mark` (valuation) and `exec` (the position's price).
-/// `referral` is `(discount_bps, reward_bps)` when a valid referral applies.
-/// On return the position is Closed, its collateral has left
-/// `position_collateral`, the aggregates and OI no longer hold it, and the
-/// fee has been split; the caller pays `payout` (and `referral_paid`) out.
+/// §4.5 step 1's gate at the rule time `t_rule`: unsettled, the market
+/// must be in session (closing at a stale weekend price would let traders
+/// pick off the reopening gap); a settled market closes at its settlement
+/// price at any time. Price-free, so an immediate close runs it before it
+/// reads the feed.
+pub fn close_gates(m: &Market, t_rule: i64) -> core::result::Result<(), CloseMiss> {
+    if !m.is_settled() && !m.is_in_session(t_rule) {
+        return Err(CloseMiss::SessionClosed);
+    }
+    Ok(())
+}
+
+/// §4.5 step 1 after `close_gates`: `(mark, exec)` from `oracle`, the price
+/// already read and validated. Settled: both the settlement price, `oracle`
+/// unused. Otherwise `oracle` as the mark, and the skew price of the
+/// closing trade (closing a long sells, closing a short buys) against the
+/// current skew as `exec`; the caps take this exec, with no confidence
+/// adjustment. Then the acceptable price (0 = none) on `exec`. The outer
+/// error is the skew price's own (overflow, or a price that is not
+/// positive).
+#[inline(never)]
+pub fn close_exec_price(
+    m: &Market,
+    pool: &LpPool,
+    position: &Position,
+    oracle: u64,
+    acceptable_price: u64,
+) -> Result<core::result::Result<(u64, u64), CloseMiss>> {
+    let (mark, exec) = if m.is_settled() {
+        (m.settlement_price, m.settlement_price)
+    } else {
+        let skew = m.long_open_interest as i128 - m.short_open_interest as i128;
+        let delta = match position.side {
+            Side::Long => -(position.size as i128),
+            Side::Short => position.size as i128,
+        };
+        (oracle, skew_price(oracle, skew, delta, &pool.params)?)
+    };
+    if !acceptable_ok(position.side == Side::Short, exec, acceptable_price) {
+        return Ok(Err(CloseMiss::PriceBound));
+    }
+    Ok(Ok((mark, exec)))
+}
+
+/// §4.5 step 1 at the rule time `t_rule`: `close_gates`, then
+/// `close_exec_price` from `oracle`, the price already read and validated
+/// (an order's qualifying update).
+pub fn close_fill_price(
+    m: &Market,
+    pool: &LpPool,
+    position: &Position,
+    oracle: u64,
+    t_rule: i64,
+    acceptable_price: u64,
+) -> Result<core::result::Result<(u64, u64), CloseMiss>> {
+    if let Err(x) = close_gates(m, t_rule) {
+        return Ok(Err(x));
+    }
+    close_exec_price(m, pool, position, oracle, acceptable_price)
+}
+
+/// Everything a full close decided before it applied anything
+/// (`close_plan`), for `close_apply` on the same accounts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClosePlan {
+    /// The valuation at the rule time the plan was decided on; the apply
+    /// touches the peak and books a deficit against it.
+    pub v: PoolView,
+    /// A winner's payout of its profit after both haircuts (§2.8).
+    pub payout_quote: Option<Payout>,
+    /// Realized PnL incl. funding after the haircuts, unclamped.
+    pub p_eff: i128,
+    /// What the close realizes.
+    pub outcome: CloseOutcome,
+}
+
+/// §4.5 steps 2–6 at `mark` (valuation) and `exec` (the position's price),
+/// from `&` state: the valuation at `rule_time`, the profit-close quiet time
+/// at `rule_time`, the caps (unsettled), the profit's payout quote, then the
+/// fee, referral, equity and the split into payout or deficit. `referral` is
+/// `(discount_bps, reward_bps)` when a valid referral applies. Every check
+/// runs in settle_close's order: the misses, then the arithmetic the apply
+/// relies on. The outer error is arithmetic only (MathOverflow,
+/// BucketUnderflow).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn settle_close(
-    m: &mut Market,
-    pool: &mut LpPool,
-    position: &mut Position,
-    user: &mut UserAccount,
-    position_key: Pubkey,
+pub fn close_plan(
+    m: &Market,
+    pool: &LpPool,
+    position: &Position,
     mark: u64,
     exec: u64,
-    now: i64,
+    rule_time: i64,
     referral: Option<(u16, u16)>,
-) -> Result<CloseOutcome> {
-    let settled = m.is_settled();
+) -> Result<core::result::Result<ClosePlan, CloseMiss>> {
     let side = position.side;
     let size = position.size;
     let c = position.collateral;
 
     // 2. Value and caps
-    let v = pool_view(pool, m, mark, now, pool.params.redeem_loss_haircut_bps)?;
-    touch_peak(pool, &v, now);
+    let v = pool_view(pool, m, mark, rule_time, pool.params.redeem_loss_haircut_bps)?;
     let pnl = position.unrealized_pnl(exec);
     let fnd = position.accrued_funding(m.cumulative_funding);
     let p = pnl as i128 + fnd as i128;
@@ -133,18 +298,24 @@ pub fn settle_close(
     // settlement), so the keeper can liquidate or close its bankrupt matched
     // counterparty first and the deficit reaches the bad-debt haircut (D23,
     // D35)
-    require!(!(p > 0 && in_profit_close_quiet(m, pool, now)), PerpsError::ProfitCloseQuiet);
-    if !settled {
-        check_close_caps(m, pool, &v, side, size, mark, exec)?;
+    if p > 0 && in_profit_close_quiet(m, pool, rule_time) {
+        return Ok(Err(CloseMiss::ProfitCloseQuiet));
+    }
+    if !m.is_settled() {
+        if let Err(x) = close_caps(m, pool, &v, side, size, mark, exec)? {
+            return Ok(Err(x));
+        }
     }
 
     // 3. Profit (paid out of cash, after the haircuts) or loss
-    let (p_eff, solvency_hc, bad_debt_hc) = if p > 0 {
+    let (payout_quote, p_eff, solvency_hc, bad_debt_hc) = if p > 0 {
         let amount = u64::try_from(p).map_err(|_| error!(PerpsError::MathOverflow))?;
-        let po = pay_profit(pool, &v, side, amount, false)?;
-        (po.paid as i128, po.solvency_hc, po.bad_debt_hc)
+        let Some(po) = pool_math::quote_profit_raw(v.u, pool.cash, pool.opposite_pending(side), amount, false) else {
+            return Ok(Err(CloseMiss::PoolCash));
+        };
+        (Some(po), po.paid as i128, po.solvency_hc, po.bad_debt_hc)
     } else {
-        (p, 0, 0)
+        (None, p, 0, 0)
     };
 
     // 4. Fee and referral
@@ -157,21 +328,80 @@ pub fn settle_close(
     // 5. Equity
     let e = eq_before_fee - fee_c as i128;
 
-    // 6. Pool
+    // 6. Payout or deficit; the checks close_apply's moves rely on, where
+    // settle_close made them
     let (payout, deficit) = if e >= 0 {
         if p_eff <= 0 {
+            // A loser's loss into cash (a winner's p_eff is ≥ 0, so this
+            // cash is the one the payout quote leaves)
             let loss = u64::try_from(-p_eff).map_err(|_| error!(PerpsError::MathOverflow))?;
-            pool.cash = pool.cash.checked_add(loss).ok_or(PerpsError::MathOverflow)?;
+            pool.cash.checked_add(loss).ok_or(PerpsError::MathOverflow)?;
         }
-        distribute_fee(m, pool, fee_c.checked_sub(referral_paid).ok_or(PerpsError::BucketUnderflow)?)?;
+        fee_c.checked_sub(referral_paid).ok_or(PerpsError::BucketUnderflow)?;
         (u64::try_from(e).map_err(|_| error!(PerpsError::MathOverflow))?, 0u64)
     } else {
         // Only when p_eff < 0, so fee_c == referral_paid == 0
-        let d = u64::try_from(-e).map_err(|_| error!(PerpsError::MathOverflow))?;
-        pool.cash = pool.cash.checked_add(c).ok_or(PerpsError::MathOverflow)?;
-        absorb_deficit(m, pool, position_key, d, side, v.nav_redeem, now)?;
-        (0u64, d)
+        (0u64, u64::try_from(-e).map_err(|_| error!(PerpsError::MathOverflow))?)
     };
+
+    Ok(Ok(ClosePlan {
+        v,
+        payout_quote,
+        p_eff,
+        outcome: CloseOutcome {
+            pnl,
+            funding: fnd,
+            p_eff: to_i64(p_eff),
+            solvency_hc,
+            bad_debt_hc,
+            fee_charged: fee,
+            fee: fee_c,
+            referral_paid,
+            payout,
+            deficit,
+        },
+    }))
+}
+
+/// §4.5 steps 2–7's writes for a plan `close_plan` made from these same
+/// accounts: touch the drawdown peak at `clock`, pay the winner, put a
+/// loser's loss in cash and split the fee, or book the deficit; then the
+/// collateral leaves `position_collateral`, the aggregates, OI and the house
+/// notional drop the position, and it is Closed. `clock` stamps every time
+/// written. Its errors are invariant violations only. Returns the plan's
+/// outcome; the caller pays `payout` (and `referral_paid`) out.
+#[inline(never)]
+pub fn close_apply(
+    m: &mut Market,
+    pool: &mut LpPool,
+    position: &mut Position,
+    user: &mut UserAccount,
+    position_key: Pubkey,
+    plan: &ClosePlan,
+    clock: i64,
+) -> Result<CloseOutcome> {
+    let o = plan.outcome;
+    let side = position.side;
+    let size = position.size;
+    let c = position.collateral;
+
+    // 2–3.
+    touch_peak(pool, &plan.v, clock);
+    if let Some(po) = &plan.payout_quote {
+        apply_payout(pool, side, po)?;
+    }
+
+    // 6. Pool
+    if o.deficit == 0 {
+        if plan.p_eff <= 0 {
+            let loss = u64::try_from(-plan.p_eff).map_err(|_| error!(PerpsError::MathOverflow))?;
+            pool.cash = pool.cash.checked_add(loss).ok_or(PerpsError::MathOverflow)?;
+        }
+        distribute_fee(m, pool, o.fee.checked_sub(o.referral_paid).ok_or(PerpsError::BucketUnderflow)?)?;
+    } else {
+        pool.cash = pool.cash.checked_add(c).ok_or(PerpsError::MathOverflow)?;
+        absorb_deficit(m, pool, position_key, o.deficit, side, plan.v.nav_redeem, clock)?;
+    }
     pool.position_collateral = pool.position_collateral.checked_sub(c).ok_or(PerpsError::BucketUnderflow)?;
     pool_remove(pool, side, size, position.entry_price, position.last_funding_payment)?;
     match side {
@@ -191,23 +421,35 @@ pub fn settle_close(
 
     // 7. Position and user
     position.status = PositionStatus::Closed;
-    position.realized_pnl = position.realized_pnl.saturating_add(to_i64(p_eff - fee_c as i128));
-    position.last_updated_at = now;
+    position.realized_pnl = position.realized_pnl.saturating_add(to_i64(plan.p_eff - o.fee as i128));
+    position.last_updated_at = clock;
     user.realized_pnl = user.realized_pnl.saturating_add(position.realized_pnl);
     user.total_trades = user.total_trades.saturating_add(1);
+    Ok(o)
+}
 
-    Ok(CloseOutcome {
-        pnl,
-        funding: fnd,
-        p_eff: to_i64(p_eff),
-        solvency_hc,
-        bad_debt_hc,
-        fee_charged: fee,
-        fee: fee_c,
-        referral_paid,
-        payout,
-        deficit,
-    })
+/// §4.5 steps 2–7: `close_plan` at `rule_time`, a miss as its error, then
+/// `close_apply` at `now`. close_position and close_settled_position pass
+/// the clock for both. On return the position is Closed, its collateral has
+/// left `position_collateral`, the aggregates and OI no longer hold it, and
+/// the fee has been split; the caller pays `payout` (and `referral_paid`)
+/// out.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn settle_close(
+    m: &mut Market,
+    pool: &mut LpPool,
+    position: &mut Position,
+    user: &mut UserAccount,
+    position_key: Pubkey,
+    mark: u64,
+    exec: u64,
+    rule_time: i64,
+    now: i64,
+    referral: Option<(u16, u16)>,
+) -> Result<CloseOutcome> {
+    let plan = close_plan(m, pool, position, mark, exec, rule_time, referral)?.map_err(|x| error!(x.to_error()))?;
+    close_apply(m, pool, position, user, position_key, &plan, now)
 }
 
 #[cfg(test)]
@@ -250,10 +492,31 @@ mod tests {
     /// by exactly what leaves (`payout + referral_paid`), §11.
     fn close(m: &mut Market, pool: &mut LpPool, user: &mut UserAccount, p: &mut Position, mark: u64, referral: Option<(u16, u16)>) -> CloseOutcome {
         let before = bucket_total(pool, m);
-        let o = settle_close(m, pool, p, user, Pubkey::new_unique(), mark * C6, mark * C6, 1, referral).unwrap();
+        let o = settle_close(m, pool, p, user, Pubkey::new_unique(), mark * C6, mark * C6, 1, 1, referral).unwrap();
         assert_eq!(bucket_total(pool, m), before - o.payout as u128 - o.referral_paid as u128);
         assert!(p.status == PositionStatus::Closed);
         o
+    }
+
+    #[test]
+    fn referral_discounts_fee_and_rewards_referrer() {
+        // $10 base fee, 10% discount, 20% of the discounted fee to the referrer
+        assert_eq!(referral_fees(10_000_000, Some((1_000, 2_000))), (9_000_000, 1_800_000));
+        assert_eq!(referral_fees(10_000_000, None), (10_000_000, 0));
+        // Non-divisible: the discount is floored, so the trader pays the
+        // odd unit (rounding against the actor), and so is the reward
+        assert_eq!(referral_fees(333, Some((1_000, 2_000))), (300, 60));
+        assert_eq!(referral_fees(339, Some((1_000, 3_333))), (306, 101));
+    }
+
+    #[test]
+    fn reward_is_only_paid_from_collected_fee() {
+        assert_eq!(referral_reward_paid(1_800_000, 9_000_000, 100_000_000), 1_800_000);
+        // Position could cover only half the fee
+        assert_eq!(referral_reward_paid(1_800_000, 9_000_000, 4_500_000), 900_000);
+        // Underwater: nothing collected, nothing paid
+        assert_eq!(referral_reward_paid(1_800_000, 9_000_000, -50_000_000), 0);
+        assert_eq!(referral_reward_paid(0, 0, 100), 0);
     }
 
     #[test]
@@ -319,7 +582,7 @@ mod tests {
         let mut long = open(&mut m, &mut pool, &mut user, Side::Long, 10, 75, 150);
         m.settlement_price = 70 * C6; // settled: no close-path caps
         // U = 0 (matched), so no solvency haircut, and $50 > $10 of cash
-        let e = settle_close(&mut m, &mut pool, &mut short, &mut user, Pubkey::default(), 70 * C6, 70 * C6, 1, None).unwrap_err();
+        let e = settle_close(&mut m, &mut pool, &mut short, &mut user, Pubkey::default(), 70 * C6, 70 * C6, 1, 1, None).unwrap_err();
         assert_eq!(e, PerpsError::PoolCashInsufficient.into());
         // The loser settles in first, then the winner is paid
         close(&mut m, &mut pool, &mut user, &mut long, 70, None);
@@ -359,7 +622,7 @@ mod tests {
         let mut long = open(&mut m, &mut pool, &mut user, Side::Long, 10, 75, 150);
         let mut short = open(&mut m, &mut pool, &mut user, Side::Short, 10, 75, 150);
         let at = |m: &mut Market, pool: &mut LpPool, user: &mut UserAccount, p: &mut Position, t: i64| {
-            settle_close(m, pool, p, user, Pubkey::default(), 70 * C6, 70 * C6, t, None)
+            settle_close(m, pool, p, user, Pubkey::default(), 70 * C6, 70 * C6, t, t, None)
         };
         let e = at(&mut m, &mut pool, &mut user, &mut short, sunday_open + 299).unwrap_err();
         assert_eq!(e, PerpsError::ProfitCloseQuiet.into());
@@ -492,7 +755,7 @@ mod tests {
         let (cash0, ins0, trades0) = (pool.cash, m.insurance_fund, user.total_trades);
         pool.nps_peak = 1;
         let before = bucket_total(&pool, &m);
-        let o = settle_close(&mut m, &mut pool, &mut p, &mut user, Pubkey::new_unique(), 74_037_500, 74_037_500, 1, None).unwrap();
+        let o = settle_close(&mut m, &mut pool, &mut p, &mut user, Pubkey::new_unique(), 74_037_500, 74_037_500, 1, 1, None).unwrap();
         assert_eq!(bucket_total(&pool, &m), before);
         assert_eq!((o.payout, o.deficit, o.fee, o.p_eff), (0, 0, 375_000, -9_625_000));
         assert_eq!((pool.cash, m.insurance_fund), (cash0 + 9_625_000, ins0 + 375_000));
@@ -518,4 +781,160 @@ mod tests {
         let v = PoolView { net: 0, b: 226, ..Default::default() };
         check_close_caps(&m, &pool, &v, Side::Short, 3, 75_000_001, 75_000_001).unwrap();
     }
+
+    fn bytes<T: anchor_lang::AccountSerialize>(account: &T) -> Vec<u8> {
+        let mut out = Vec::new();
+        account.try_serialize(&mut out).unwrap();
+        out
+    }
+
+    /// Sun 2026-11-15 18:00 ET.
+    const SUNDAY_OPEN: i64 = 1_794_783_600;
+    /// Sat 2026-11-14 12:00 ET, closed.
+    const SATURDAY: i64 = SUNDAY_OPEN - 30 * 3_600;
+
+    /// close_fill_price then close_plan at `rule_time`, asserting that they
+    /// left the market, the pool and the position byte-identical.
+    fn plan_at(m: &Market, pool: &LpPool, p: &Position, oracle: u64, acceptable: u64, rule_time: i64) -> core::result::Result<ClosePlan, CloseMiss> {
+        let (mb, pb, qb) = (bytes(m), bytes(pool), bytes(p));
+        let out = close_fill_price(m, pool, p, oracle, rule_time, acceptable)
+            .unwrap()
+            .and_then(|(mark, exec)| close_plan(m, pool, p, mark, exec, rule_time, None).unwrap());
+        assert_eq!((bytes(m), bytes(pool), bytes(p)), (mb, pb, qb), "a close plan wrote state");
+        out
+    }
+
+    /// Every close miss comes from its trigger and leaves the market, the
+    /// pool and the position byte-identical; only the price bound is the
+    /// trader's to pay for; each miss is today's error.
+    #[test]
+    fn close_plan_is_pure_and_classifies_misses() {
+        let o = 75 * C6;
+        // A matched pair on a 24/7 market: closing either fills
+        let (mut m, mut pool, mut user) = (market(), mk_pool(1_000_000 * C6), UserAccount::default());
+        let long = open(&mut m, &mut pool, &mut user, Side::Long, 10, 75, 150);
+        let short = open(&mut m, &mut pool, &mut user, Side::Short, 10, 75, 150);
+        let t = SUNDAY_OPEN + 3_600;
+        assert!(plan_at(&m, &pool, &long, o, 0, t).is_ok());
+        assert!(plan_at(&m, &pool, &short, 70 * C6, 0, t).is_ok());
+
+        // PriceBound: closing a long sells, so a floor above the exec misses
+        assert_eq!(plan_at(&m, &pool, &long, o, o + 1, t).map(|_| ()), Err(CloseMiss::PriceBound));
+        assert!(plan_at(&m, &pool, &long, o, o, t).is_ok());
+        assert_eq!(plan_at(&m, &pool, &short, o, o - 1, t).map(|_| ()), Err(CloseMiss::PriceBound));
+        // SessionClosed at the rule time
+        let cme = Market { session_schedule: session::SCHEDULE_CME_GLOBEX, ..m.clone() };
+        assert_eq!(plan_at(&cme, &pool, &long, o, 0, SATURDAY).map(|_| ()), Err(CloseMiss::SessionClosed));
+        // ProfitCloseQuiet: the short wins $50 within 300 s of the open
+        let quiet = LpPool { params: PoolParams { profit_close_quiet_secs: 300, ..pool.params }, ..pool.clone() };
+        assert_eq!(plan_at(&cme, &quiet, &short, 70 * C6, 0, SUNDAY_OPEN + 299).map(|_| ()), Err(CloseMiss::ProfitCloseQuiet));
+        assert!(plan_at(&cme, &quiet, &short, 70 * C6, 0, SUNDAY_OPEN + 300).is_ok());
+        // NetCap: with an extra long open, closing the short raises net to
+        // 20 contracts, $1,500 over 0.01% of B ($100)
+        let mut m2 = m.clone();
+        let mut netted = pool.clone();
+        let _extra = open(&mut m2, &mut netted, &mut user, Side::Long, 10, 75, 150);
+        netted.params.k_net_bps = 1;
+        assert_eq!(plan_at(&m2, &netted, &short, o, 0, t).map(|_| ()), Err(CloseMiss::NetCap));
+        // WeekendCap: 8k matched, closing the short leaves $600k of net over
+        // α/G·B = 10%/20% of $1M
+        let (mut m3, mut big, mut u3) = (Market { weekend_initial_margin_ratio: 2_000, ..market() }, mk_pool(1_000_000 * C6), UserAccount::default());
+        let _l3 = open(&mut m3, &mut big, &mut u3, Side::Long, 8_000, 75, 150_000);
+        let s3 = open(&mut m3, &mut big, &mut u3, Side::Short, 8_000, 75, 150_000);
+        big.params.weekend_cap_window_secs = 86_400;
+        big.params.weekend_lp_loss_bps = 1_000;
+        assert_eq!(plan_at(&m3, &big, &s3, o, 0, t).map(|_| ()), Err(CloseMiss::WeekendCap));
+        // PoolCash: settled (no caps), the short wins $50 with $10 of cash
+        let (mut m4, mut poor, mut u4) = (market(), mk_pool(10 * C6), UserAccount::default());
+        let s4 = open(&mut m4, &mut poor, &mut u4, Side::Short, 10, 75, 150);
+        let _l4 = open(&mut m4, &mut poor, &mut u4, Side::Long, 10, 75, 150);
+        m4.settlement_price = 70 * C6;
+        assert_eq!(plan_at(&m4, &poor, &s4, 0, 0, t).map(|_| ()), Err(CloseMiss::PoolCash));
+        // A settled market closes at its settlement price, whatever `oracle` is
+        let (mark, exec) = close_fill_price(&m4, &poor, &s4, 1, t, 0).unwrap().unwrap();
+        assert_eq!((mark, exec), (70 * C6, 70 * C6));
+
+        let all = [
+            CloseMiss::ProfitCloseQuiet, CloseMiss::NetCap, CloseMiss::WeekendCap, CloseMiss::PoolCash, CloseMiss::PriceBound,
+            CloseMiss::SessionClosed, CloseMiss::Settled,
+        ];
+        for x in all {
+            assert_eq!(x.charges_keeper_fee(), x == CloseMiss::PriceBound, "{:?}", x);
+        }
+        let code = |e: PerpsError| u32::from(e);
+        let errors: Vec<u32> = all.iter().map(|x| code(x.to_error())).collect();
+        let today: Vec<u32> = [
+            PerpsError::ProfitCloseQuiet, PerpsError::PoolExposureLimit, PerpsError::PoolWeekendExposureLimit,
+            PerpsError::PoolCashInsufficient, PerpsError::SlippageExceeded, PerpsError::MarketClosed, PerpsError::MarketSettled,
+        ]
+        .into_iter()
+        .map(code)
+        .collect();
+        assert_eq!(errors, today);
+    }
+
+    /// The profit-close quiet time is judged at the rule time (an order's
+    /// t*), not at the clock; the drawdown peak and `last_updated_at` take
+    /// the clock.
+    #[test]
+    fn quiet_is_evaluated_at_rule_time_not_clock() {
+        let mut m = market();
+        m.session_schedule = session::SCHEDULE_CME_GLOBEX;
+        let mut pool = mk_pool(1_000_000 * C6);
+        pool.params.profit_close_quiet_secs = 300;
+        let mut user = UserAccount::default();
+        let _long = open(&mut m, &mut pool, &mut user, Side::Long, 10, 75, 150);
+        let short = open(&mut m, &mut pool, &mut user, Side::Short, 10, 75, 150);
+        pool.nps_peak = 1;
+        let clock = SUNDAY_OPEN + 310;
+        let at = |rule: i64| {
+            let (mut m, mut pool, mut user, mut p) = (m.clone(), pool.clone(), user.clone(), short.clone());
+            settle_close(&mut m, &mut pool, &mut p, &mut user, Pubkey::default(), 70 * C6, 70 * C6, rule, clock, None).map(|_| (pool, p))
+        };
+        // Quiet at the rule time, though the clock is past it
+        let Err(e) = at(SUNDAY_OPEN + 299) else { panic!("a winner closed in the quiet time") };
+        assert_eq!(e, PerpsError::ProfitCloseQuiet.into());
+        let plan = close_plan(&m, &pool, &short, 70 * C6, 70 * C6, SUNDAY_OPEN + 299, None).unwrap();
+        assert_eq!(plan, Err(CloseMiss::ProfitCloseQuiet));
+        // Past it at the rule time: fills, and the writes carry the clock
+        let Ok((pool2, p2)) = at(SUNDAY_OPEN + 300) else { panic!("refused past the quiet time") };
+        assert!(p2.status == PositionStatus::Closed);
+        assert_eq!((p2.last_updated_at, pool2.nps_peak_at), (clock, clock));
+    }
+
+    /// A fill at a rule time t* earlier than state already written at T
+    /// leaves the peak time, the loss window and the debt-weighted pending
+    /// age where they were or later: they are stamped with the clock.
+    #[test]
+    fn bookkeeping_never_moves_backwards() {
+        let big_t = SUNDAY_OPEN + 7_200;
+        let (t_star, clock) = (big_t - 40, big_t + 5);
+        for peak in [1u64, u64::MAX] {
+            let (mut m, mut pool, mut user) = (market(), mk_pool(1_000_000 * C6), UserAccount::default());
+            pool.params.lp_loss_cap_window_bps = 0; // every deficit goes pending
+            let mut long = open(&mut m, &mut pool, &mut user, Side::Long, 10, 75, 75);
+            let _short = open(&mut m, &mut pool, &mut user, Side::Short, 10, 75, 150);
+            // Peak raised (1) or held (MAX) at T; a loss window and long
+            // pending bad debt booked at T
+            pool.nps_peak = peak;
+            pool.nps_peak_at = big_t;
+            pool.loss_window_start = big_t;
+            pool.loss_window_nav = 1_000_000 * C6;
+            pool.pending_bad_debt_long = 50 * C6;
+            pool.pending_since_long = big_t;
+            let before = (pool.nps_peak_at, pool.loss_window_start, pool.pending_since_long);
+            // $150 loss on $75: a $75 deficit at the rule time t* < T
+            let o = settle_close(&mut m, &mut pool, &mut long, &mut user, Pubkey::new_unique(), 60 * C6, 60 * C6, t_star, clock, None).unwrap();
+            assert_eq!(o.deficit, 75 * C6);
+            assert_eq!(pool.pending_bad_debt_long, 125 * C6);
+            assert!(pool.nps_peak_at >= before.0, "peak time moved back: {} < {}", pool.nps_peak_at, before.0);
+            assert!(pool.loss_window_start >= before.1);
+            assert!(pool.pending_since_long >= before.2 && pool.pending_since_long <= clock);
+            assert_eq!(long.last_updated_at, clock);
+            if peak == 1 {
+                assert_eq!(pool.nps_peak_at, clock);
+            }
+        }
+    }
 }
+

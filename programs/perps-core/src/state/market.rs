@@ -1,5 +1,5 @@
 use anchor_lang::prelude::*;
-use crate::session;
+use crate::{pyth_receiver, session};
 
 #[account]
 #[derive(Default)]
@@ -334,12 +334,11 @@ impl Market {
     /// the pinned feed's publish time then (p_c), so a lagging clock cannot
     /// pull t* into the past. `lead_secs` is an estimate of how far the
     /// clock lags; 0 for now (D57 (3)), a parameter so a sticky estimate can
-    /// be added without changing callers. `None` on overflow.
+    /// be added without changing callers. `None` on overflow. The rule is
+    /// `pyth_receiver::anchored_target_time`; commit refuses first with
+    /// `clock_behind_feed`, as `pyth_receiver::target_time` does.
     pub fn order_target_time(&self, committed_at: i64, anchor_publish_time: i64, lead_secs: i64) -> Option<i64> {
-        committed_at
-            .checked_add(lead_secs)?
-            .max(anchor_publish_time)
-            .checked_add(self.min_delay())
+        pyth_receiver::anchored_target_time(committed_at, anchor_publish_time, self.min_delay(), lead_secs)
     }
 
     /// commit's ClockBehindFeed refusal: the pinned feed is ahead of the
@@ -347,17 +346,17 @@ impl Market {
     /// `p_c - (t_c + lead) > min_delay()`. The lead moves the refusal as it
     /// moves t*'s clock term, so an estimate that already covers the lag
     /// does not refuse. With the lead at 0 (D57 (3)) this is
-    /// `p_c - t_c > min_delay`. In i128, so no input overflows.
+    /// `p_c - t_c > min_delay`. In i128, so no input overflows
+    /// (`pyth_receiver::clock_behind_feed`).
     pub fn clock_behind_feed(&self, committed_at: i64, anchor_publish_time: i64, lead_secs: i64) -> bool {
-        anchor_publish_time as i128 - (committed_at as i128 + lead_secs as i128) > self.min_delay() as i128
+        pyth_receiver::clock_behind_feed(committed_at, anchor_publish_time, self.min_delay(), lead_secs)
     }
 
     /// `exec_deadline = t* + publish_window() + EXEC_GRACE_SECS`, written
-    /// to the order at commit. `None` on overflow.
+    /// to the order at commit. `None` on overflow
+    /// (`pyth_receiver::exec_deadline`).
     pub fn order_exec_deadline(&self, target_time: i64) -> Option<i64> {
-        target_time
-            .checked_add(self.publish_window())?
-            .checked_add(crate::state::EXEC_GRACE_SECS)
+        pyth_receiver::exec_deadline(target_time, self.publish_window())
     }
 }
 
@@ -646,6 +645,35 @@ mod tests {
         // No overflow at the extremes
         assert!(m.clock_behind_feed(i64::MIN, i64::MAX, 0));
         assert!(!m.clock_behind_feed(i64::MAX, i64::MIN, i64::MAX));
+    }
+
+    /// The order-time helpers are pyth_receiver's rule (shared with the
+    /// keeper), whose copy of the grace must stay `EXEC_GRACE_SECS`.
+    #[test]
+    fn order_times_follow_the_shared_rule() {
+        assert_eq!(pyth_receiver::EXEC_GRACE_SECS, crate::state::EXEC_GRACE_SECS);
+        let markets = [
+            Market::default(),
+            Market { min_delay_secs: 1, publish_window_secs: 5, ..Default::default() },
+            Market { min_delay_secs: 30, publish_window_secs: 40, ..Default::default() },
+        ];
+        for m in markets {
+            let d = m.min_delay();
+            for (t_c, p_c, lead) in [(1_000, 990, 0), (1_000, 1_002, 0), (1_000, 1_000 + d, 0), (1_000, 1_001 + d, 0), (1_000, 1_010, 4), (i64::MAX - 1, 0, 0)] {
+                let rule = pyth_receiver::target_time(t_c, p_c, d, lead);
+                if m.clock_behind_feed(t_c, p_c, lead) {
+                    assert_eq!(rule, Err(pyth_receiver::TargetRejection::ClockBehindFeed));
+                } else {
+                    assert_eq!(rule.ok(), m.order_target_time(t_c, p_c, lead), "{} {} {}", t_c, p_c, lead);
+                }
+            }
+            let t = m.order_target_time(1_000, 990, 0).unwrap();
+            let deadline = m.order_exec_deadline(t).unwrap();
+            assert_eq!(deadline, t + m.publish_window() + crate::state::EXEC_GRACE_SECS);
+            // A PendingOrder carrying these times gives the window back
+            let o = crate::state::PendingOrder { target_time: t, exec_deadline: deadline, ..Default::default() };
+            assert_eq!(o.publish_deadline() - o.target_time, m.publish_window());
+        }
     }
 
     #[test]

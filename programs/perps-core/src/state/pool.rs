@@ -407,6 +407,15 @@ pub fn drawdown_now(pool: &LpPool, v: &PoolView) -> u64 {
     pool_math::drawdown_bps(v.nps, pool.nps_peak)
 }
 
+/// `drawdown_now` as it would read after `touch_peak(pool, v, now)`, with
+/// nothing written: a pure check (house_open_check, D57) sees the drawdown
+/// the instruction that touches the peak at `now` sees. Equal whether or not
+/// that touch has already happened.
+pub fn drawdown_at(pool: &LpPool, v: &PoolView, now: i64) -> u64 {
+    let peak = if pool_math::peak_resets(v.nps, pool.nps_peak, pool.nps_peak_at, now) { v.nps } else { pool.nps_peak };
+    pool_math::drawdown_bps(v.nps, peak)
+}
+
 // ---------------------------------------------------------------------------
 // §2.4 Skew price
 // ---------------------------------------------------------------------------
@@ -1740,6 +1749,26 @@ mod tests {
         q.nps_peak = 1_000_000;
         let dd = pool_view(&q, &oil(), 1, 0, 0).unwrap().dd_bps;
         assert_eq!(dd, 1_000);
+    }
+
+    /// drawdown_at is drawdown_now after touch_peak, without the write, and
+    /// a second touch at the same time changes nothing it reads.
+    #[test]
+    fn drawdown_at_matches_a_touch() {
+        let mut rng = Rng(0x5eed_d0d0);
+        for _ in 0..2_000 {
+            let mut pool = seeded(0, PoolParams::neutral());
+            pool.nps_peak = rng.below(3) * 500_000 + rng.below(1_000);
+            pool.nps_peak_at = rng.below(4 * DD_WINDOW_SECS as u64) as i64;
+            let v = PoolView { nps: rng.below(2_000_000), ..Default::default() };
+            let now = rng.below(4 * DD_WINDOW_SECS as u64) as i64;
+            let before = (pool.nps_peak, pool.nps_peak_at);
+            let dd = drawdown_at(&pool, &v, now);
+            assert_eq!((pool.nps_peak, pool.nps_peak_at), before);
+            touch_peak(&mut pool, &v, now);
+            assert_eq!(dd, drawdown_now(&pool, &v));
+            assert_eq!(dd, drawdown_at(&pool, &v, now));
+        }
     }
 
     // ---------------- §17.1 #12 bucket steps (helper level) ----------------

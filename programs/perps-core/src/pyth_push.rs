@@ -13,6 +13,14 @@
 // account pinned for a feed id must be that PDA for shard 0; for any other
 // owner (the localnet mock, the tests' fake program) there is no push
 // oracle to derive from and the account is not constrained here.
+//
+// Delayed orders (docs/lp-pool.md D57) fill from an update in any account,
+// since the pinned one may already have moved past the order's window.
+// That is only safe under Pyth's Receivers (`is_pyth_receiver`), where an
+// account the Receiver owns proves a Wormhole-verified message. Under any
+// other owner anyone can write any price into an account of their own (the
+// mock's Initialize is open to every signer), so only the pinned account is
+// trusted there (`oracle::read_order_update`).
 
 use anchor_lang::prelude::*;
 
@@ -37,6 +45,13 @@ pub fn push_oracle_for(receiver: &Pubkey) -> Option<Pubkey> {
     } else {
         None
     }
+}
+
+/// Whether `program` is one of Pyth's two Receivers, whose accounts hold
+/// only verified updates: the owner under which a delayed order may fill
+/// from an update account other than the pinned one (D57).
+pub fn is_pyth_receiver(program: &Pubkey) -> bool {
+    push_oracle_for(program).is_some()
 }
 
 /// The push oracle's shard-0 feed account for `feed_id`.
@@ -98,5 +113,15 @@ mod pyth_push_tests {
         // Any other owner: not constrained
         assert!(is_pinnable_feed(&Pubkey::new_unique(), &Pubkey::new_unique(), &oil));
         assert_eq!(push_oracle_for(&PYTH_PUSH_ORACLE_PRO), None);
+    }
+
+    #[test]
+    fn only_the_two_receivers_are_receivers() {
+        assert!(is_pyth_receiver(&PYTH_RECEIVER_PRO));
+        assert!(is_pyth_receiver(&PYTH_RECEIVER_LEGACY));
+        // Not the push oracles, the mock or any other program
+        for p in [PYTH_PUSH_ORACLE_PRO, PYTH_PUSH_ORACLE_LEGACY, pubkey!("MockPyth11111111111111111111111111111111111"), Pubkey::new_unique(), Pubkey::default()] {
+            assert!(!is_pyth_receiver(&p), "{}", p);
+        }
     }
 }

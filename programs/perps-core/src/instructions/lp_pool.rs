@@ -39,23 +39,102 @@ fn request_mark(feed: &AccountInfo, m: &Market, now: i64) -> Result<u64> {
     Ok(mark)
 }
 
-/// Mark for `lp_withdraw` (§9.4 step 3): settled → settlement price, once
-/// the settled quiet time has passed (D41); otherwise in session, a fresh
-/// oracle, outside `W` and `Q`, funding current.
-#[inline(never)]
-fn withdraw_mark(feed: &AccountInfo, m: &Market, p: &PoolParams, now: i64) -> Result<u64> {
-    if m.is_settled() {
-        require!(
-            !pool_math::settled_withdraw_quiet(m.settled_at, now, p.profit_close_quiet_secs, p.lp_reopen_quiet_secs),
-            PerpsError::LpFlowWindowClosed
-        );
-        return Ok(m.settlement_price);
+/// Why an LP flow's time gates refuse at a time `t` (§9.5). An LP order's
+/// execution evaluates them at its t* and closes the order with the reason
+/// (D57); the immediate flows return `to_error()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LpGate {
+    /// Out of session.
+    SessionClosed,
+    /// In the pre-close window `W` (exits only).
+    PreCloseWindow,
+    /// In the reopen quiet time `Q` (D17).
+    ReopenQuiet,
+    /// Funding has not been cranked within an interval (§8).
+    FundingStale,
+    /// Settled, and the settled quiet time has not passed (D41; exits only).
+    SettledQuiet,
+}
+
+impl LpGate {
+    /// The error the immediate flow (lp_deposit, lp_withdraw) returns.
+    pub fn to_error(self) -> PerpsError {
+        match self {
+            LpGate::SessionClosed => PerpsError::MarketClosed,
+            LpGate::PreCloseWindow | LpGate::ReopenQuiet | LpGate::SettledQuiet => PerpsError::LpFlowWindowClosed,
+            LpGate::FundingStale => PerpsError::FundingStale,
+        }
     }
-    require!(m.is_in_session(now), PerpsError::MarketClosed);
-    let mark = read_price(feed, m, now)?;
-    require!(!in_window(m, p, now) && !in_quiet(m, p, now), PerpsError::LpFlowWindowClosed);
-    require!(m.funding_current(now), PerpsError::FundingStale);
+}
+
+/// A deposit's time gates at `t` (§9.1 step 2), in lp_deposit's order: in
+/// session, outside `Q`, funding current.
+pub fn lp_deposit_gates(m: &Market, p: &PoolParams, t: i64) -> core::result::Result<(), LpGate> {
+    if !m.is_in_session(t) {
+        return Err(LpGate::SessionClosed);
+    }
+    if in_quiet(m, p, t) {
+        return Err(LpGate::ReopenQuiet);
+    }
+    if !m.funding_current(t) {
+        return Err(LpGate::FundingStale);
+    }
+    Ok(())
+}
+
+/// A withdrawal's time gates at `t` (§9.4 step 3), in lp_withdraw's order:
+/// settled, only the settled quiet time (D41); otherwise in session, outside
+/// `W` and `Q`, funding current.
+pub fn lp_exit_gates(m: &Market, p: &PoolParams, t: i64) -> core::result::Result<(), LpGate> {
+    if m.is_settled() {
+        if pool_math::settled_withdraw_quiet(m.settled_at, t, p.profit_close_quiet_secs, p.lp_reopen_quiet_secs) {
+            return Err(LpGate::SettledQuiet);
+        }
+        return Ok(());
+    }
+    if !m.is_in_session(t) {
+        return Err(LpGate::SessionClosed);
+    }
+    if in_window(m, p, t) {
+        return Err(LpGate::PreCloseWindow);
+    }
+    if in_quiet(m, p, t) {
+        return Err(LpGate::ReopenQuiet);
+    }
+    if !m.funding_current(t) {
+        return Err(LpGate::FundingStale);
+    }
+    Ok(())
+}
+
+/// The price an immediate LP flow values at, after its time gates at `now`
+/// (`gates`): the settlement price once settled, reading no feed;
+/// otherwise the pinned oracle. A closed session refuses before the read,
+/// any other gate after it, so the errors keep the order they had when the
+/// gates were checked around the read.
+#[inline(never)]
+fn lp_mark(feed: &AccountInfo, m: &Market, gates: core::result::Result<(), LpGate>, now: i64) -> Result<u64> {
+    let mark = if m.is_settled() {
+        m.settlement_price
+    } else {
+        if gates == Err(LpGate::SessionClosed) {
+            return Err(error!(PerpsError::MarketClosed));
+        }
+        read_price(feed, m, now)?
+    };
+    gates.map_err(|g| error!(g.to_error()))?;
     Ok(mark)
+}
+
+/// Credit `x` to a user's free collateral: `collateral_balance` and the
+/// pool's `free_collateral` (which sums the balances) rise together, so the
+/// bucket step is zero-sum. Payouts settle this way, never to a token
+/// account (§10.5, D57).
+#[inline(never)]
+pub fn credit_free(user: &mut UserAccount, pool: &mut LpPool, x: u64) -> Result<()> {
+    user.collateral_balance = user.collateral_balance.checked_add(x).ok_or(PerpsError::MathOverflow)?;
+    pool.free_collateral = pool.free_collateral.checked_add(x).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
 }
 
 /// Transfer `amount` from `from` (signed by `authority`) into the vault.
@@ -152,12 +231,16 @@ pub fn lp_deposit(ctx: Context<LpDeposit>, amount: u64, min_shares_out: u64) -> 
     let now = Clock::get()?.unix_timestamp;
     let m = &ctx.accounts.market;
     require!(!m.is_paused, PerpsError::MarketPaused);
-    require!(m.is_in_session(now), PerpsError::MarketClosed);
+    // Session, Q and funding at now; a closed session refuses before the
+    // price is read, the others after it
+    let gates = lp_deposit_gates(m, &ctx.accounts.lp_pool.params, now);
+    if gates == Err(LpGate::SessionClosed) {
+        return Err(error!(PerpsError::MarketClosed));
+    }
     let mark = read_price(&ctx.accounts.pyth_price_feed, m, now)?;
+    gates.map_err(|g| error!(g.to_error()))?;
 
     let pool = &mut ctx.accounts.lp_pool;
-    require!(!in_quiet(m, &pool.params, now), PerpsError::LpFlowWindowClosed);
-    require!(m.funding_current(now), PerpsError::FundingStale);
     require!(!pool.adl_required(), PerpsError::PoolAdlPending);
 
     let v = pool_view(pool, m, mark, now, pool.params.redeem_loss_haircut_bps)?;
@@ -373,7 +456,7 @@ pub fn lp_withdraw(ctx: Context<LpWithdraw>) -> Result<()> {
 
     // 3–5. Mark, gates, valuation
     let pool = &mut ctx.accounts.lp_pool;
-    let mark = withdraw_mark(&ctx.accounts.pyth_price_feed, m, &pool.params, now)?;
+    let mark = lp_mark(&ctx.accounts.pyth_price_feed, m, lp_exit_gates(m, &pool.params, now), now)?;
     require!(!pool.adl_required(), PerpsError::PoolAdlPending);
     let v = pool_view(pool, m, mark, now, pool.params.redeem_loss_haircut_bps)?;
     touch_peak(pool, &v, now);
@@ -580,10 +663,8 @@ pub fn close_settled_position(ctx: Context<CloseSettledPosition>) -> Result<()> 
     let position_key = ctx.accounts.position.key();
     let a = ctx.accounts;
     let price = a.market.settlement_price;
-    let o = settle_close(&mut a.market, &mut a.lp_pool, &mut a.position, &mut a.user_account, position_key, price, price, now, None)?;
-
-    a.user_account.collateral_balance = a.user_account.collateral_balance.checked_add(o.payout).ok_or(PerpsError::MathOverflow)?;
-    a.lp_pool.free_collateral = a.lp_pool.free_collateral.checked_add(o.payout).ok_or(PerpsError::MathOverflow)?;
+    let o = settle_close(&mut a.market, &mut a.lp_pool, &mut a.position, &mut a.user_account, position_key, price, price, now, now, None)?;
+    credit_free(&mut a.user_account, &mut a.lp_pool, o.payout)?;
 
     msg!("Position closed: PnL={}, Funding={}, Fee={}, Settlement={}", o.pnl, o.funding, o.fee, o.payout);
     emit_event!(PositionClosed {
@@ -602,4 +683,81 @@ pub fn close_settled_position(ctx: Context<CloseSettledPosition>) -> Result<()> 
         settled_close: true,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: i64 = 3_600;
+    /// Sun 2026-11-15 18:00 ET.
+    const SUNDAY_OPEN: i64 = 1_794_783_600;
+    /// Fri 2026-11-13 17:00 ET.
+    const FRIDAY_CLOSE: i64 = 1_794_607_200;
+
+    fn market() -> Market {
+        Market { session_schedule: session::SCHEDULE_CME_GLOBEX, funding_interval: HOUR, ..Default::default() }
+    }
+
+    fn params() -> PoolParams {
+        PoolParams { lp_reopen_quiet_secs: 1_800, weekend_cap_window_secs: 7_200, profit_close_quiet_secs: 300, ..PoolParams::neutral() }
+    }
+
+    /// The gates at `t` with funding cranked at `t` (`fresh`) or an
+    /// interval of open time before it.
+    fn gates(f: fn(&Market, &PoolParams, i64) -> core::result::Result<(), LpGate>, m: &Market, t: i64, fresh: bool) -> core::result::Result<(), LpGate> {
+        let m = Market { last_funding_time: if fresh { t } else { t - HOUR }, ..m.clone() };
+        f(&m, &params(), t)
+    }
+
+    /// Each LP time gate refuses from its own trigger at `t`, at its edge,
+    /// as today's error; an order's execution evaluates them at its t*.
+    #[test]
+    fn lp_gates_give_their_reason_at_t() {
+        let m = market();
+        for f in [lp_deposit_gates, lp_exit_gates] {
+            // Q: the reopen quiet time, on Sunday and after the daily break
+            assert_eq!(gates(f, &m, SUNDAY_OPEN + 1_799, true), Err(LpGate::ReopenQuiet));
+            assert_eq!(gates(f, &m, SUNDAY_OPEN + 1_800, true), Ok(()));
+            assert_eq!(gates(f, &m, SUNDAY_OPEN + 24 * HOUR + 1_799, true), Err(LpGate::ReopenQuiet));
+            // Closed in the weekend and in the daily break
+            assert_eq!(gates(f, &m, FRIDAY_CLOSE + HOUR, true), Err(LpGate::SessionClosed));
+            assert_eq!(gates(f, &m, SUNDAY_OPEN + 23 * HOUR + 1, true), Err(LpGate::SessionClosed));
+            // Funding a full interval behind; a crank after t counts as current
+            assert_eq!(gates(f, &m, SUNDAY_OPEN + 3 * HOUR, false), Err(LpGate::FundingStale));
+            let cranked_later = Market { last_funding_time: SUNDAY_OPEN + 3 * HOUR + 30, ..m.clone() };
+            assert_eq!(f(&cranked_later, &params(), SUNDAY_OPEN + 3 * HOUR), Ok(()));
+        }
+        // W, exits only: the two hours before the weekly close
+        let w = FRIDAY_CLOSE - 7_200;
+        assert_eq!(gates(lp_exit_gates, &m, w, true), Err(LpGate::PreCloseWindow));
+        assert_eq!(gates(lp_exit_gates, &m, w - 1, true), Ok(()));
+        assert_eq!(gates(lp_deposit_gates, &m, w, true), Ok(()));
+        // Settled: only the settled quiet time (D41), max(300, 1_800) s
+        let settled = Market { settlement_price: 1, settled_at: FRIDAY_CLOSE + HOUR, ..m.clone() };
+        assert_eq!(lp_exit_gates(&settled, &params(), FRIDAY_CLOSE + HOUR + 1_799), Err(LpGate::SettledQuiet));
+        assert_eq!(lp_exit_gates(&settled, &params(), FRIDAY_CLOSE + HOUR + 1_800), Ok(()));
+
+        let code = |e: PerpsError| u32::from(e);
+        for (g, e) in [
+            (LpGate::SessionClosed, PerpsError::MarketClosed),
+            (LpGate::PreCloseWindow, PerpsError::LpFlowWindowClosed),
+            (LpGate::ReopenQuiet, PerpsError::LpFlowWindowClosed),
+            (LpGate::FundingStale, PerpsError::FundingStale),
+            (LpGate::SettledQuiet, PerpsError::LpFlowWindowClosed),
+        ] {
+            assert_eq!(code(g.to_error()), code(e), "{:?}", g);
+        }
+    }
+
+    /// credit_free moves a payout into free collateral on both sides of
+    /// the ledger.
+    #[test]
+    fn credit_free_keeps_the_ledger() {
+        let mut user = UserAccount { collateral_balance: 5, ..Default::default() };
+        let mut pool = LpPool { free_collateral: 12, ..Default::default() };
+        credit_free(&mut user, &mut pool, 30).unwrap();
+        assert_eq!((user.collateral_balance, pool.free_collateral), (35, 42));
+        assert!(credit_free(&mut user, &mut pool, u64::MAX).is_err());
+    }
 }

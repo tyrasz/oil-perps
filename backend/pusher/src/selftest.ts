@@ -423,7 +423,9 @@ test('target time: t* = max(t_c + lead, p_c) + min_delay with the clock ahead of
   assert.deepStrictEqual(targetTime(T, T + 3, d), { ok: true, tStar: T + 6 });
   // Behind by more: refused
   assert.deepStrictEqual(targetTime(T, T + 4, d), { ok: false, reason: 'ClockBehindFeed', aheadSecs: 4 });
-  assert.deepStrictEqual([clockBehindFeed(T + 3, T, d), clockBehindFeed(T + 4, T, d)], [false, true]);
+  assert.deepStrictEqual([clockBehindFeed(T, T + 3, d), clockBehindFeed(T, T + 4, d)], [false, true]);
+  // (t_c, p_c) as in Rust: a stale feed behind the clock is never refused
+  assert.deepStrictEqual([clockBehindFeed(T, T - 10, d), clockBehindFeed(1_000, 1_004, d), clockBehindFeed(1_000, 990, d)], [false, true, false]);
   // The lead estimate (0 for now, D57 (3)) corrects the clock term only, as
   // Market::order_target_time (market.rs target_time_anchors_on_the_later_of_clock_and_feed)
   assert.deepStrictEqual(targetTime(T, T - 5, d, 2), { ok: true, tStar: T + 5 });
@@ -431,7 +433,7 @@ test('target time: t* = max(t_c + lead, p_c) + min_delay with the clock ahead of
   // and moves the refusal with it (market.rs clock_behind_feed_refuses_past_the_delay).
   // order_target_time(1_000, 1_010, 4) is 1_013, but commit refuses that pair first
   assert.deepStrictEqual(targetTime(1_000, 1_010, d, 4), { ok: false, reason: 'ClockBehindFeed', aheadSecs: 10 });
-  assert.deepStrictEqual([clockBehindFeed(1_007, 1_000, d, 4), clockBehindFeed(1_008, 1_000, d, 4)], [false, true]);
+  assert.deepStrictEqual([clockBehindFeed(1_000, 1_007, d, 4), clockBehindFeed(1_000, 1_008, d, 4)], [false, true]);
   assert.deepStrictEqual(targetTime(1_000, 1_007, d, 4), { ok: true, tStar: 1_010 });
   assert.deepStrictEqual(targetTime(1_000, 1_008, d, 4), { ok: false, reason: 'ClockBehindFeed', aheadSecs: 8 });
 });

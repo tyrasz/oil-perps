@@ -50,8 +50,9 @@ export function inOrderWindow(prev: number, publish: number, tStar: number, wind
  * the lead-corrected clock by more than min_delay, p_c - (t_c + lead) >
  * min_delay, so the clock visibly lags. The lead moves the line as it moves
  * t*'s clock term; with the lead at 0 (D57 (3)) it is p_c - t_c > min_delay.
+ * Arguments in the Rust order, (t_c, p_c, ...), as targetTime takes them.
  */
-export function clockBehindFeed(pc: number, tc: number, minDelay: number, leadEst = 0): boolean {
+export function clockBehindFeed(tc: number, pc: number, minDelay: number, leadEst = 0): boolean {
   return pc - (tc + leadEst) > minDelay;
 }
 
@@ -67,7 +68,7 @@ export type TargetTime = { ok: true; tStar: number } | { ok: false; reason: 'Clo
  */
 export function targetTime(tc: number, pc: number, minDelay: number, leadEst = 0): TargetTime {
   for (const [n, v] of [['tc', tc], ['pc', pc], ['minDelay', minDelay], ['leadEst', leadEst]] as const) secs(n, v);
-  if (clockBehindFeed(pc, tc, minDelay, leadEst)) return { ok: false, reason: 'ClockBehindFeed', aheadSecs: pc - tc };
+  if (clockBehindFeed(tc, pc, minDelay, leadEst)) return { ok: false, reason: 'ClockBehindFeed', aheadSecs: pc - tc };
   return { ok: true, tStar: Math.max(tc + leadEst, pc) + minDelay };
 }
 

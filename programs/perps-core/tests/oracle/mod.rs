@@ -13,6 +13,8 @@ use perps_core::state::PoolParams;
 
 // Real mainnet PriceUpdateV2 accounts as fixtures (D53)
 mod mainnet;
+// The delayed-order reads (D57): read_order_update, read_pinned_publish_time, read_liq_price
+mod order_reads;
 
 fn perr(e: PerpsError) -> u32 {
     perps_err(e)
