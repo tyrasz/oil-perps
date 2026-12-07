@@ -39,3 +39,6 @@ backend/target
 # Claude
 .claude/plans
 coverage/
+
+# Simulation reports (CI writes sim-<scenario>-<seed>.json at the root)
+/sim-*.json
