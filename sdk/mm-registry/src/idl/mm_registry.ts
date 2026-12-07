@@ -931,6 +931,46 @@ export type MmRegistry = {
           {
             "name": "pendingOracleAt",
             "type": "i64"
+          },
+          {
+            "name": "minDelaySecs",
+            "type": "u32"
+          },
+          {
+            "name": "publishWindowSecs",
+            "type": "u32"
+          },
+          {
+            "name": "keeperFee",
+            "type": "u64"
+          },
+          {
+            "name": "liqMaxAgeSecs",
+            "type": "u32"
+          },
+          {
+            "name": "pausedAt",
+            "type": "i64"
+          },
+          {
+            "name": "pendingLongOi",
+            "type": "u64"
+          },
+          {
+            "name": "pendingShortOi",
+            "type": "u64"
+          },
+          {
+            "name": "pendingBuySize",
+            "type": "u64"
+          },
+          {
+            "name": "pendingSellSize",
+            "type": "u64"
+          },
+          {
+            "name": "confAdverseFill",
+            "type": "bool"
           }
         ]
       }

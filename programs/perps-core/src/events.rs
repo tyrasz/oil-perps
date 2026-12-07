@@ -1,9 +1,11 @@
-//! LP-pool events (docs/lp-pool.md §13). Emitted alongside the four `msg!`
-//! lines the indexer parses, which stay byte-identical (D9). `VenueFilled`
-//! lives with venue_fill and is unchanged.
+//! LP-pool events (docs/lp-pool.md §13) and delayed-order events (D57).
+//! Emitted alongside the four `msg!` lines the indexer parses, which stay
+//! byte-identical (D9). `VenueFilled` lives with venue_fill and is unchanged.
 //!
-//! Sides are `0` long / `1` short, as in `OpenPositionParams`. NAV and net
-//! values are i128 / u128, the types `pool_view` computes them in.
+//! Sides are `0` long / `1` short, as in `OpenPositionParams`; order kinds
+//! are `OrderKind`'s tags (0 open, 1 close, 2 LP deposit, 3 LP withdraw).
+//! NAV and net values are i128 / u128, the types `pool_view` computes them
+//! in.
 
 use anchor_lang::prelude::*;
 use crate::state::PoolParams;
@@ -219,4 +221,121 @@ pub struct OracleFeedCancelled {
     pub price_feed: Pubkey,
     pub feed_id: [u8; 32],
     pub effective_at: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Delayed orders (docs/lp-pool.md D57). An order ends in exactly one of
+// OrderExecuted, OrderNotFilled or OrderCancelled; the order account is
+// closed with it, so these carry what an indexer needs. A fill also emits
+// the existing PositionOpened / PositionClosed / LpDeposited / LpWithdrawn.
+// ---------------------------------------------------------------------------
+
+/// A `PendingOrder` was created. `position` is the Position the order opens
+/// or closes, or the LpPosition for LP kinds.
+#[event]
+pub struct OrderCommitted {
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub position: Pubkey,
+    pub nonce: u64,
+    pub kind: u8,
+    pub side: u8,
+    pub size: u64,
+    pub leverage: u32,
+    pub acceptable_price: u64,
+    pub max_collateral: u64,
+    pub min_shares_out: u64,
+    pub reserved: u64,
+    pub keeper_fee: u64,
+    /// p_c: the pinned feed's publish_time at commit
+    pub anchor_publish_time: i64,
+    pub committed_at: i64,
+    pub target_time: i64,
+    pub exec_deadline: i64,
+}
+
+/// The order filled at the qualifying update (`prev_publish_time < t* <=
+/// publish_time`). `fill_price` is the update's price after the
+/// confidence-adverse adjustment when the market has it on (else the
+/// price); `exec_price` adds the skew premium (the mark for LP kinds).
+/// `keeper_fee` was paid to `executor`; `refund` is the unused reserve
+/// returned to the owner's collateral balance.
+#[event]
+pub struct OrderExecuted {
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub position: Pubkey,
+    pub nonce: u64,
+    pub kind: u8,
+    pub executor: Pubkey,
+    pub target_time: i64,
+    pub publish_time: i64,
+    pub prev_publish_time: i64,
+    pub oracle_price: u64,
+    pub conf: u64,
+    pub fill_price: u64,
+    pub exec_price: u64,
+    pub keeper_fee: u64,
+    pub refund: u64,
+}
+
+/// The qualifying update was found but the order did not fill. `reason` is
+/// the `PerpsError` code of the failed check (6000 + its index in
+/// errors.rs, e.g. SlippageExceeded, MaxCollateralExceeded, MarketClosed),
+/// so every existing error table names it. `trader_caused` misses (the
+/// price bound, the collateral bound, dust) pay `keeper_fee` to the
+/// executor; any other miss pays nothing. `exec_price` is the would-be
+/// execution price, 0 if not reached. `refund` is what went back to the
+/// owner's collateral balance.
+#[event]
+pub struct OrderNotFilled {
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub position: Pubkey,
+    pub nonce: u64,
+    pub kind: u8,
+    pub executor: Pubkey,
+    pub reason: u32,
+    pub trader_caused: bool,
+    pub target_time: i64,
+    pub publish_time: i64,
+    pub oracle_price: u64,
+    pub exec_price: u64,
+    pub keeper_fee: u64,
+    pub refund: u64,
+}
+
+/// The order was closed without reading a price: the whole reserve went
+/// back (`refund`), no keeper fee. `by` signed the cancelling transaction.
+/// `cause` is one of the `OrderCancelled::CAUSE_*` values.
+#[event]
+pub struct OrderCancelled {
+    pub order: Pubkey,
+    pub owner: Pubkey,
+    pub market: Pubkey,
+    pub position: Pubkey,
+    pub nonce: u64,
+    pub kind: u8,
+    pub by: Pubkey,
+    pub cause: u8,
+    pub refund: u64,
+}
+
+impl OrderCancelled {
+    /// cancel_expired at or after `exec_deadline`.
+    pub const CAUSE_EXPIRED: u8 = 0;
+    /// An open or LP deposit with `Market::pause_cancels(committed_at)`.
+    pub const CAUSE_PAUSED: u8 = 1;
+    /// The market was settled (any kind).
+    pub const CAUSE_SETTLED: u8 = 2;
+    /// A close whose position is no longer Open, or whose
+    /// `close_order_nonce` names another order (liquidated, ADL'd in full,
+    /// closed).
+    pub const CAUSE_POSITION_GONE: u8 = 3;
+    /// An LP withdraw claim whose request is gone or whose
+    /// `LpPosition.claim_nonce` names another order.
+    pub const CAUSE_CLAIM_GONE: u8 = 4;
 }

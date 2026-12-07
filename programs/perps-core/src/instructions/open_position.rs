@@ -221,6 +221,9 @@ pub fn handler(ctx: Context<OpenPosition>, params: OpenPositionParams) -> Result
         params.leverage,
         a.market.cumulative_funding,
         current_time,
+        // read_price does not return the publish time; 0 = not recorded
+        // (docs/lp-pool.md D57)
+        0,
         ExecutionSource::OrderBook,
         bump,
     );

@@ -45,6 +45,11 @@ pub fn handler(ctx: Context<SettleMarket>, settlement_price: u64) -> Result<()> 
 
     market.settlement_price = settlement_price;
     market.settled_at = now;
+    // A false -> true change of is_paused stamps paused_at (D57), as in
+    // pause_market and update_market_config
+    if !market.is_paused {
+        market.paused_at = now;
+    }
     market.is_paused = true;
 
     msg!("Market settled at {}", settlement_price);

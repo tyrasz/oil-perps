@@ -151,6 +151,12 @@ fn weekend_config() -> MarketConfigParams {
         max_confidence_bps: 100,
         min_oracle_price: 0,
         max_open_interest: 0,
+        // 0 keeps the delayed-order params (docs/lp-pool.md D57)
+        min_delay_secs: 0,
+        publish_window_secs: 0,
+        keeper_fee: 0,
+        liq_max_age_secs: 0,
+        conf_adverse_fill: false,
     }
 }
 
@@ -1134,6 +1140,64 @@ async fn max_open_interest_is_editable_and_zero_keeps_it() {
     // Below the current OI it only blocks increases
     env.configure("OIL", MarketConfigParams { max_open_interest: CONTRACT, ..unpaused() }).await.unwrap();
     assert_eq!(custom_error(env.open("OIL", 0, 1, 5).await.map(|_| ())), code(PerpsError::OpenInterestCapExceeded));
+}
+
+/// docs/lp-pool.md D57: a fresh market has the delayed-order defaults, and
+/// update_market_config keeps them on 0, sets them within bounds and
+/// overwrites conf_adverse_fill. Every false -> true change of is_paused
+/// (pause_market, update_market_config, settle_market) stamps paused_at,
+/// and an unpause keeps it.
+#[tokio::test]
+async fn delayed_order_params_and_paused_at() {
+    let mut env = Env::new().await.funded("OIL", 1_000 * USDC).await;
+    let order_params = |m: &Market| (m.min_delay_secs, m.publish_window_secs, m.keeper_fee, m.liq_max_age_secs, m.conf_adverse_fill);
+    let m = env.market("OIL").await;
+    assert_eq!(order_params(&m), (3, 30, 100_000, 15, false));
+    assert_eq!((m.paused_at, m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size), (0, 0, 0, 0, 0));
+
+    env.configure("OIL", unpaused()).await.unwrap();
+    assert_eq!(order_params(&env.market("OIL").await), (3, 30, 100_000, 15, false));
+    let set = MarketConfigParams {
+        min_delay_secs: 5, publish_window_secs: 20, keeper_fee: 250_000, liq_max_age_secs: 10, conf_adverse_fill: true,
+        ..unpaused()
+    };
+    env.configure("OIL", set).await.unwrap();
+    assert_eq!(order_params(&env.market("OIL").await), (5, 20, 250_000, 10, true));
+    env.configure("OIL", unpaused()).await.unwrap();
+    assert_eq!(order_params(&env.market("OIL").await), (5, 20, 250_000, 10, false));
+    for bad in [
+        MarketConfigParams { min_delay_secs: 31, ..unpaused() },
+        MarketConfigParams { publish_window_secs: 4, ..unpaused() },
+        MarketConfigParams { publish_window_secs: 41, ..unpaused() },
+        MarketConfigParams { keeper_fee: perps_core::state::MAX_KEEPER_FEE + 1, ..unpaused() },
+        MarketConfigParams { liq_max_age_secs: 61, ..unpaused() },
+    ] {
+        assert_eq!(custom_error(env.configure("OIL", bad).await), code(PerpsError::InvalidMarketConfig));
+    }
+
+    // pause_market stamps the first pause only; an unpause keeps the stamp
+    let guardian = env.guardian.insecure_clone();
+    let t0 = env.now().await;
+    env.pause("OIL", &guardian).await.unwrap();
+    assert_eq!(env.market("OIL").await.paused_at, t0);
+    env.set_time(t0 + 100).await;
+    env.pause("OIL", &guardian).await.unwrap();
+    env.configure("OIL", MarketConfigParams { is_paused: true, ..unpaused() }).await.unwrap();
+    assert_eq!(env.market("OIL").await.paused_at, t0);
+    env.configure("OIL", unpaused()).await.unwrap();
+    let m = env.market("OIL").await;
+    assert_eq!((m.is_paused, m.paused_at), (false, t0));
+    // update_market_config pausing an unpaused market stamps it
+    env.set_time(t0 + 200).await;
+    env.configure("OIL", MarketConfigParams { is_paused: true, ..unpaused() }).await.unwrap();
+    assert_eq!(env.market("OIL").await.paused_at, t0 + 200);
+    // settle_market too
+    env.configure("OIL", unpaused()).await.unwrap();
+    env.set_time(t0 + 300).await;
+    let admin = env.authority.insecure_clone();
+    env.settle("OIL", &admin, 70 * USDC).await.unwrap();
+    let m = env.market("OIL").await;
+    assert_eq!((m.is_paused, m.paused_at), (true, t0 + 300));
 }
 
 /// The localnet-only test schedule (D46, docs/localnet.md): a default build

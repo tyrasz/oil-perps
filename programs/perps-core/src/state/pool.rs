@@ -193,7 +193,7 @@ pub struct LpPool {                          // offset
     pub market: Pubkey,                      //   8
     pub adl_keeper: Pubkey,                  //  40  signs exposure-mode adl (§7)
     // Buckets (USDC). insurance = Market.insurance_fund (D1)
-    pub free_collateral: u64,                //  72  Σ UserAccount.collateral_balance
+    pub free_collateral: u64,                //  72  Σ (UserAccount.collateral_balance + reserved_collateral)
     pub position_collateral: u64,            //  80  Σ open Position.collateral
     pub cash: u64,                           //  88  LP-owned
     pub treasury: u64,                       //  96  protocol revenue
@@ -202,7 +202,7 @@ pub struct LpPool {                          // offset
     pub short_entry_sum: u128,               // 120
     pub long_funding_sum: i128,              // 136  Σ size·last_funding_payment
     pub short_funding_sum: i128,             // 152
-    pub open_positions: u64,                 // 168  real count (≠ Market.total_positions nonce)
+    pub open_positions: u64,                 // 168  real count (≠ Market.total_positions, a fill count)
     // LP shares (one class)
     pub lp_shares: u64,                      // 176  includes LP_DEAD_SHARES once seeded
     pub pending_withdraw_shares: u64,        // 184
@@ -303,11 +303,15 @@ pub struct LpPosition {
     pub claim_window_secs: u32,    // 128  the claim window in force at request time
     pub class: u8,                 // 132  0 only (§9.6)
     pub bump: u8,                  // 133
-}                                  // 134..166 padding (32)
+    pub claim_nonce: u64,          // 134  nonce of the pending LpWithdraw order; 0 = none (D57 (8))
+}                                  // 142..166 padding (24)
 
 impl LpPosition {
     pub const SEED: &'static [u8] = b"lp_position";
-    pub const LEN: usize = 8 + 32 * 2 + 8 * 7 + 4 + 1 + 1 + 32; // 166
+    /// Reserved tail; `claim_nonce` took 8 bytes of it, so `LEN` and the
+    /// rent did not change.
+    pub const PADDING: usize = 24;
+    pub const LEN: usize = 8 + 32 * 2 + 8 * 7 + 4 + 1 + 1 + 8 + LpPosition::PADDING; // 166
 }
 
 pub fn side_u8(side: Side) -> u8 {
@@ -675,7 +679,8 @@ mod tests {
         assert_eq!(8 + anchor_lang::prelude::borsh::to_vec(&LpPool::default()).unwrap().len() + LpPool::PADDING, LpPool::LEN);
         assert_eq!(LpPool::PADDING, 48);
         assert_eq!(LpPosition::LEN, 166);
-        assert_eq!(8 + anchor_lang::prelude::borsh::to_vec(&LpPosition::default()).unwrap().len() + 32, LpPosition::LEN);
+        assert_eq!(8 + anchor_lang::prelude::borsh::to_vec(&LpPosition::default()).unwrap().len() + LpPosition::PADDING, LpPosition::LEN);
+        assert_eq!(LpPosition::PADDING, 24);
     }
 
     fn bytes<T: anchor_lang::AccountSerialize>(account: &T) -> Vec<u8> {
@@ -772,6 +777,7 @@ mod tests {
             claim_window_secs: 0x0900_0008,
             class: 0x0a,
             bump: 0xfd,
+            claim_nonce: 0x0800_0000_0000_0009,
         }
     }
 
@@ -851,7 +857,7 @@ mod tests {
 
         let lp = sample_lp_position();
         let b = bytes(&lp);
-        assert_eq!(b.len(), LpPosition::LEN - 32);
+        assert_eq!(b.len(), LpPosition::LEN - LpPosition::PADDING);
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         assert_eq!(&b[8..40], lp.owner.as_ref());
         assert_eq!(&b[40..72], lp.pool.as_ref());
@@ -864,6 +870,7 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(b[128..132].try_into().unwrap()), lp.claim_window_secs);
         assert_eq!((b[132], b[133]), (lp.class, lp.bump));
+        assert_eq!(u64_at(134), lp.claim_nonce);
     }
 
     /// The keeper's `keeper_pool_layout_is_pinned` decodes these same files

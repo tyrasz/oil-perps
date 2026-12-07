@@ -288,18 +288,35 @@ pub fn update_funding(m: &mut Market, o: &OracleView, now: i64) -> Result<Fundin
 
 // --- admin transitions (§4.9, §4.11, §4.12, §5; D32, D42) ----------------------
 
-/// pause_market (§4.11): sets `is_paused`, nothing else.
-pub fn pause_market(m: &mut Market) {
-    m.is_paused = true;
+/// A false -> true change of `is_paused` stamps `paused_at` (D57); an
+/// unpause keeps it.
+fn set_paused(m: &mut Market, paused: bool, now: i64) {
+    if paused && !m.is_paused {
+        m.paused_at = now;
+    }
+    m.is_paused = paused;
 }
 
-/// update_market_config (§4.12): writes the session and margin fields and
-/// `is_paused`; `max_open_interest == 0` keeps the current cap (red-team F19).
-pub fn update_market_config(m: &mut Market, p: &perps_core::instructions::MarketConfigParams) -> Result<(), Rej> {
+/// pause_market (§4.11): sets `is_paused` and, on an unpaused market,
+/// `paused_at = now` (D57); nothing else.
+pub fn pause_market(m: &mut Market, now: i64) {
+    set_paused(m, true, now);
+}
+
+/// update_market_config (§4.12): writes the session and margin fields,
+/// `conf_adverse_fill` and `is_paused` (stamping `paused_at` on a pause);
+/// `max_open_interest == 0` keeps the current cap (red-team F19), and 0
+/// keeps each of the four delayed-order params (D57). The params' bounds
+/// (`MarketConfigParams::validate`) are the engine's: an invalid set is
+/// refused with InvalidMarketConfig.
+pub fn update_market_config(m: &mut Market, p: &perps_core::instructions::MarketConfigParams, now: i64) -> Result<(), Rej> {
     if settled(m) {
         return Err(core("MarketSettled"));
     }
-    m.is_paused = p.is_paused;
+    if !p.validate(m) {
+        return Err(core("InvalidMarketConfig"));
+    }
+    set_paused(m, p.is_paused, now);
     m.session_schedule = p.session_schedule;
     m.pre_close_window_secs = p.pre_close_window_secs;
     m.weekend_initial_margin_ratio = p.weekend_initial_margin_ratio;
@@ -309,13 +326,27 @@ pub fn update_market_config(m: &mut Market, p: &perps_core::instructions::Market
     if p.max_open_interest != 0 {
         m.max_open_interest = p.max_open_interest;
     }
+    if p.min_delay_secs != 0 {
+        m.min_delay_secs = p.min_delay_secs;
+    }
+    if p.publish_window_secs != 0 {
+        m.publish_window_secs = p.publish_window_secs;
+    }
+    if p.keeper_fee != 0 {
+        m.keeper_fee = p.keeper_fee;
+    }
+    if p.liq_max_age_secs != 0 {
+        m.liq_max_age_secs = p.liq_max_age_secs;
+    }
+    m.conf_adverse_fill = p.conf_adverse_fill;
     Ok(())
 }
 
 /// settle_market (§4.9): first charges the funding due since the last crank
 /// at the settlement price (D42), then sets `settlement_price`,
-/// `settled_at = now` and `is_paused`. Insurance, the aggregates, the peak
-/// and the vesting are untouched (the pool account is not even passed).
+/// `settled_at = now` and `is_paused` (stamping `paused_at` if it was
+/// unpaused, D57). Insurance, the aggregates, the peak and the vesting are
+/// untouched (the pool account is not even passed).
 pub fn settle_market(m: &mut Market, price: u64, now: i64) -> Result<Option<FundingEv>, Rej> {
     if settled(m) {
         return Err(core("MarketSettled"));
@@ -326,7 +357,7 @@ pub fn settle_market(m: &mut Market, price: u64, now: i64) -> Result<Option<Fund
     let ev = apply_funding(m, price, now);
     m.settlement_price = price;
     m.settled_at = now;
-    m.is_paused = true;
+    set_paused(m, true, now);
     Ok(ev)
 }
 
@@ -794,6 +825,8 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
         owner: u.owner, market: Default::default(), side, size, collateral: margin, entry_price: exec, leverage,
         realized_pnl: 0, last_funding_payment: f, opened_at: now, last_updated_at: now, status: PositionStatus::Open,
         execution_source: ExecutionSource::OrderBook, bump: 0, opened_price: exec,
+        // open_position records no fill publish time yet (D57)
+        close_order_nonce: 0, last_fill_publish_time: 0,
     };
     Ok(OpenOut { position, exec, notional: notional_exec, fee, funding: ev })
 }
@@ -1733,6 +1766,8 @@ pub fn diff_market(engine: &Market, model: &Market) -> Vec<String> {
         long_open_interest, short_open_interest, max_open_interest, cumulative_funding, last_funding_time, funding_interval,
         insurance_fund, total_positions, total_trades, is_paused, settlement_price, settled_at, funding_rate, funding_carry_secs,
         session_schedule, pre_close_window_secs,
+        min_delay_secs, publish_window_secs, keeper_fee, liq_max_age_secs, paused_at,
+        pending_long_oi, pending_short_oi, pending_buy_size, pending_sell_size, conf_adverse_fill,
     );
     out
 }
@@ -1741,6 +1776,7 @@ pub fn diff_position(engine: &Position, model: &Position) -> Vec<String> {
     let mut out = Vec::new();
     diff_fields!(out, engine, model,
         owner, size, collateral, entry_price, leverage, realized_pnl, last_funding_payment, opened_at, last_updated_at, opened_price,
+        close_order_nonce, last_fill_publish_time,
     );
     if engine.side != model.side {
         out.push(format!("side: engine {}, model {}", engine.side as u8, model.side as u8));
@@ -1756,13 +1792,19 @@ pub fn diff_position(engine: &Position, model: &Position) -> Vec<String> {
 
 pub fn diff_user(engine: &UserAccount, model: &UserAccount) -> Vec<String> {
     let mut out = Vec::new();
-    diff_fields!(out, engine, model, collateral_balance, total_positions, total_trades, realized_pnl, house_entry_notional);
+    diff_fields!(
+        out, engine, model, collateral_balance, total_positions, total_trades, realized_pnl, house_entry_notional,
+        order_nonce, reserved_collateral, pending_house_notional,
+    );
     out
 }
 
 pub fn diff_lp(engine: &LpPosition, model: &LpPosition) -> Vec<String> {
     let mut out = Vec::new();
-    diff_fields!(out, engine, model, shares, pending_shares, requested_value, requested_at, unlock_at, deposited_cum, withdrawn_cum, claim_window_secs);
+    diff_fields!(
+        out, engine, model, shares, pending_shares, requested_value, requested_at, unlock_at, deposited_cum, withdrawn_cum,
+        claim_window_secs, claim_nonce,
+    );
     out
 }
 
@@ -1785,26 +1827,48 @@ mod tests {
     fn admin_transitions_touch_only_their_fields() {
         let m0 = Market { max_open_interest: 7_000_000, insurance_fund: 123, funding_interval: 3_600, long_open_interest: 5, ..oil() };
         let mut m = m0.clone();
-        pause_market(&mut m);
-        assert_eq!(diff_market(&m, &Market { is_paused: true, ..m0.clone() }), Vec::<String>::new());
-        // max_open_interest 0 keeps the cap (§4.12, F19)
+        pause_market(&mut m, 500);
+        assert_eq!(diff_market(&m, &Market { is_paused: true, paused_at: 500, ..m0.clone() }), Vec::<String>::new());
+        // A second pause keeps the first stamp (D57)
+        pause_market(&mut m, 600);
+        assert_eq!(m.paused_at, 500);
+        // max_open_interest 0 keeps the cap (§4.12, F19), and 0 keeps each
+        // delayed-order param (D57); an unpause keeps paused_at
         let cfg = perps_core::instructions::MarketConfigParams {
             is_paused: false, session_schedule: 1, pre_close_window_secs: 7_200, weekend_initial_margin_ratio: 2_000,
             weekend_maintenance_margin_ratio: 1_000, max_confidence_bps: 100, min_oracle_price: 0, max_open_interest: 0,
+            min_delay_secs: 0, publish_window_secs: 0, keeper_fee: 0, liq_max_age_secs: 0, conf_adverse_fill: false,
         };
-        update_market_config(&mut m, &cfg).unwrap();
-        assert_eq!((m.is_paused, m.max_open_interest, m.session_schedule, m.insurance_fund), (false, 7_000_000, 1, 123));
-        update_market_config(&mut m, &perps_core::instructions::MarketConfigParams { max_open_interest: 9, ..cfg }).unwrap();
+        update_market_config(&mut m, &cfg, 700).unwrap();
+        assert_eq!((m.is_paused, m.paused_at, m.max_open_interest, m.session_schedule, m.insurance_fund), (false, 500, 7_000_000, 1, 123));
+        update_market_config(&mut m, &perps_core::instructions::MarketConfigParams { max_open_interest: 9, ..cfg }, 800).unwrap();
         assert_eq!(m.max_open_interest, 9);
+        let set = perps_core::instructions::MarketConfigParams {
+            is_paused: true, min_delay_secs: 5, publish_window_secs: 20, keeper_fee: 7, liq_max_age_secs: 10, conf_adverse_fill: true, ..cfg
+        };
+        let before = m.clone();
+        update_market_config(&mut m, &set, 900).unwrap();
+        assert_eq!(
+            diff_market(&m, &Market {
+                is_paused: true, paused_at: 900, min_delay_secs: 5, publish_window_secs: 20, keeper_fee: 7, liq_max_age_secs: 10,
+                conf_adverse_fill: true, ..before
+            }),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            update_market_config(&mut m, &perps_core::instructions::MarketConfigParams { min_delay_secs: 31, ..cfg }, 1_000),
+            Err(core("InvalidMarketConfig"))
+        );
         // settle_market: the funding due (D42), then the three settlement fields
         let mut m = Market { last_funding_time: 1_000, ..m0.clone() };
         let ev = settle_market(&mut m, 60_000_000, 1_000 + 2 * 3_600 + 5).unwrap().unwrap();
         assert_eq!((ev.n, ev.carry), (2, 5));
         let mut want = Market { last_funding_time: 1_000, ..m0.clone() };
         apply_funding(&mut want, 60_000_000, 1_000 + 2 * 3_600 + 5).unwrap();
-        assert_eq!(diff_market(&m, &Market { settlement_price: 60_000_000, settled_at: 1_000 + 2 * 3_600 + 5, is_paused: true, ..want }), Vec::<String>::new());
+        let at = 1_000 + 2 * 3_600 + 5;
+        assert_eq!(diff_market(&m, &Market { settlement_price: 60_000_000, settled_at: at, is_paused: true, paused_at: at, ..want }), Vec::<String>::new());
         assert_eq!(settle_market(&mut m, 1, 99_999), Err(core("MarketSettled")));
-        assert_eq!(update_market_config(&mut m, &cfg), Err(core("MarketSettled")));
+        assert_eq!(update_market_config(&mut m, &cfg, 99_999), Err(core("MarketSettled")));
         // Pool params: only the proposal fields (D32)
         let p0 = pool(PoolParams::production(), 1_000);
         let mut p = p0.clone();

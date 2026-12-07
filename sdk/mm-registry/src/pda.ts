@@ -27,6 +27,12 @@ export const PERPS_SEEDS = {
   VMAKER: Buffer.from("vmaker"),
   LP_POOL: Buffer.from("lp_pool"),
   LP_POSITION: Buffer.from("lp_position"),
+  /** open_position's Position, `[b"position", owner, market, Market.total_positions]`, until it is removed (D57 (12)) */
+  POSITION: Buffer.from("position"),
+  /** A PendingOrder, `[b"order", owner, market, nonce]` (docs/lp-pool.md D57) */
+  ORDER: Buffer.from("order"),
+  /** The Position an open order creates, `[b"oposition", owner, market, nonce]` (D57 (12)) */
+  ORDER_POSITION: Buffer.from("oposition"),
 } as const;
 
 /** Which side of a venue fill a VenueApproval lets the venue put its owner on */
@@ -224,6 +230,40 @@ export function findLpPoolPda(
 ): [PublicKey, number] {
   return PublicKey.findProgramAddressSync(
     [PERPS_SEEDS.LP_POOL, market.toBuffer()],
+    perpsProgramId
+  );
+}
+
+/**
+ * A committed order (docs/lp-pool.md D57): `[b"order", owner, market, nonce
+ * (u64 LE)]`, where `nonce` is the owner's UserAccount.order_nonce + 1 at
+ * commit. Closed on execute or cancel.
+ */
+export function findPendingOrderPda(
+  owner: PublicKey,
+  market: PublicKey,
+  nonce: number | bigint | BN,
+  perpsProgramId: PublicKey = PERPS_CORE_PROGRAM_ID
+): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [PERPS_SEEDS.ORDER, owner.toBuffer(), market.toBuffer(), u64Le(nonce)],
+    perpsProgramId
+  );
+}
+
+/**
+ * The Position an open order creates at commit, seeded by the order's own
+ * nonce: `[b"oposition", owner, market, nonce (u64 LE)]` (D57 (12)). Never
+ * open_position's `[b"position", .., total_positions]` address.
+ */
+export function findOrderPositionPda(
+  owner: PublicKey,
+  market: PublicKey,
+  nonce: number | bigint | BN,
+  perpsProgramId: PublicKey = PERPS_CORE_PROGRAM_ID
+): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [PERPS_SEEDS.ORDER_POSITION, owner.toBuffer(), market.toBuffer(), u64Le(nonce)],
     perpsProgramId
   );
 }

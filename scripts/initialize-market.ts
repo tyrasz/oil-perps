@@ -434,7 +434,8 @@ async function applyRiskConfig(
   program: Program<PerpsCore>,
   authority: Keypair,
   commodity: string,
-  isPaused: boolean
+  isPaused: boolean,
+  confAdverseFill: boolean
 ): Promise<string> {
   const risk = RISK_CONFIGS[commodity];
   if (!risk) {
@@ -453,8 +454,23 @@ async function applyRiskConfig(
     minOraclePrice: new anchor.BN(risk.minOraclePrice),
     // Per-side contracts cap (D6); 0 keeps the current value (§4.12)
     maxOpenInterest: new anchor.BN(0),
+    // Delayed orders (docs/lp-pool.md D57): 0 keeps the current value, so a
+    // new market keeps initialize_market's defaults (min delay 3 s, publish
+    // window 30 s, keeper fee 0.10 USDC, liquidation max age 15 s) and an
+    // existing one whatever the operator set
+    minDelaySecs: 0,
+    publishWindowSecs: 0,
+    keeperFee: new anchor.BN(0),
+    liqMaxAgeSecs: 0,
+    // Written on every call: keep whatever it is now
+    confAdverseFill,
   };
-  console.log(`Applying risk config for ${commodity}:`, { ...params, minOraclePrice: risk.minOraclePrice });
+  console.log(`Applying risk config for ${commodity}:`, {
+    ...params,
+    minOraclePrice: risk.minOraclePrice,
+    maxOpenInterest: '0 (keep)',
+    keeperFee: '0 (keep)',
+  });
 
   const tx = await program.methods
     .updateMarketConfig(params)
@@ -591,10 +607,15 @@ async function main() {
   // markets created before those existed pick them up too.
   try {
     let isPaused = false;
+    let confAdverseFill = false;
     if (await checkMarketExists(connection, commodity)) {
       const [marketPda] = getMarketPDA(USDC_MINT, commodity);
-      const market = (await program.account.market.fetch(marketPda)) as Record<string, unknown> & { isPaused: boolean };
+      const market = (await program.account.market.fetch(marketPda)) as Record<string, unknown> & {
+        isPaused: boolean;
+        confAdverseFill: boolean;
+      };
       isPaused = market.isPaused;
+      confAdverseFill = market.confAdverseFill;
       console.log(`Market already exists: ${marketPda.toString()} (paused: ${isPaused})`);
       // Never adopt a market pointing at a different price feed (e.g. one
       // created before admin-only market creation existed). A deliberate
@@ -612,7 +633,8 @@ async function main() {
       // Don't silently overwrite settings an operator may have tightened
       if (!updateConfig) {
         const current = ['sessionSchedule', 'preCloseWindowSecs', 'weekendInitialMarginRatio',
-          'weekendMaintenanceMarginRatio', 'maxConfidenceBps', 'minOraclePrice']
+          'weekendMaintenanceMarginRatio', 'maxConfidenceBps', 'minOraclePrice',
+          'minDelaySecs', 'publishWindowSecs', 'keeperFee', 'liqMaxAgeSecs', 'confAdverseFill']
           .map((k) => `  ${k}: ${String(market[k])}`).join('\n');
         console.log(`Current risk settings:\n${current}`);
         console.log(`Not changing them. Re-run with --update-config to apply this script's values:`, RISK_CONFIGS[commodity]);
@@ -626,7 +648,7 @@ async function main() {
       console.log(`https://explorer.solana.com/tx/${signature}?cluster=testnet`);
     }
 
-    const signature = await applyRiskConfig(program, authority, commodity, isPaused);
+    const signature = await applyRiskConfig(program, authority, commodity, isPaused, confAdverseFill);
     console.log(`\nSuccess! View transaction:`);
     console.log(`https://explorer.solana.com/tx/${signature}?cluster=testnet`);
   } catch (error) {

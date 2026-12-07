@@ -447,7 +447,7 @@ mod tests {
     /// `size` (6 dp) at `entry` (6 dp) with `collateral` (6 dp), in the pool and OI.
     fn open(m: &mut Market, pool: &mut LpPool, user: &mut UserAccount, side: Side, size: u64, entry: u64, collateral: u64) -> Position {
         let mut p = Position::default();
-        p.init_open(Pubkey::default(), Pubkey::default(), side, size, collateral, entry, 10_000, m.cumulative_funding, 0, ExecutionSource::OrderBook, 0);
+        p.init_open(Pubkey::default(), Pubkey::default(), side, size, collateral, entry, 10_000, m.cumulative_funding, 0, 0, ExecutionSource::OrderBook, 0);
         pool_add(pool, side, size, entry, p.last_funding_payment).unwrap();
         pool.position_collateral += collateral;
         match side {

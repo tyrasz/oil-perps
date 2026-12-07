@@ -151,6 +151,39 @@ mod tests {
         assert_eq!(&b[283..287], &0x1112_1314u32.to_le_bytes());
         assert_eq!(&b[287..295], &0x1516_1718_191a_1b1ci64.to_le_bytes());
 
+        // Delayed orders (docs/lp-pool.md D57): MARKET_LEN and
+        // MARKET_ORDER_OFFSETS (decodeMarketOrderFields)
+        assert_eq!(Market::LEN, 524);
+        let m = Market {
+            min_delay_secs: 0x2122_2324, publish_window_secs: 0x2526_2728, keeper_fee: 0x292a_2b2c_2d2e_2f30,
+            liq_max_age_secs: 0x3132_3334, paused_at: -0x3536_3738_393a_3b3c, pending_long_oi: 0x4142_4344_4546_4748,
+            pending_short_oi: 0x494a_4b4c_4d4e_4f50, pending_buy_size: 0x5152_5354_5556_5758,
+            pending_sell_size: 0x595a_5b5c_5d5e_5f60, conf_adverse_fill: true, ..Default::default()
+        };
+        let b = bytes(&m);
+        assert_eq!(&b[431..435], &0x2122_2324u32.to_le_bytes());
+        assert_eq!(&b[435..439], &0x2526_2728u32.to_le_bytes());
+        assert_eq!(&b[439..447], &0x292a_2b2c_2d2e_2f30u64.to_le_bytes());
+        assert_eq!(&b[447..451], &0x3132_3334u32.to_le_bytes());
+        assert_eq!(&b[451..459], &(-0x3536_3738_393a_3b3ci64).to_le_bytes());
+        assert_eq!(&b[459..467], &0x4142_4344_4546_4748u64.to_le_bytes());
+        assert_eq!(&b[467..475], &0x494a_4b4c_4d4e_4f50u64.to_le_bytes());
+        assert_eq!(&b[475..483], &0x5152_5354_5556_5758u64.to_le_bytes());
+        assert_eq!(&b[483..491], &0x595a_5b5c_5d5e_5f60u64.to_le_bytes());
+        assert_eq!(b[491], 1);
+        // USER_ACCOUNT_LEN, USER_ACCOUNT_DISCRIMINATOR and
+        // USER_ACCOUNT_ORDER_OFFSETS (decodeUserOrderFields)
+        use crate::state::{PendingOrder, UserAccount};
+        let u = UserAccount { order_nonce: 0x6162_6364_6566_6768, reserved_collateral: 0x696a_6b6c_6d6e_6f70, pending_house_notional: 0x7172_7374_7576_7778, ..Default::default() };
+        let b = bytes(&u);
+        assert_eq!((UserAccount::LEN, UserAccount::DISCRIMINATOR), (109, &[211, 33, 136, 16, 186, 110, 242, 127][..]));
+        assert_eq!(&b[77..85], &0x6162_6364_6566_6768u64.to_le_bytes());
+        assert_eq!(&b[85..93], &0x696a_6b6c_6d6e_6f70u64.to_le_bytes());
+        assert_eq!(&b[93..101], &0x7172_7374_7576_7778u64.to_le_bytes());
+        // PENDING_ORDER_LEN and PENDING_ORDER_DISCRIMINATOR; its offsets
+        // (PENDING_ORDER_OFFSETS) are pending_order_layout_is_pinned's
+        assert_eq!((PendingOrder::LEN, PendingOrder::DISCRIMINATOR), (365, &[37, 33, 135, 93, 153, 120, 206, 95][..]));
+
         let v = Venue { max_price_deviation_bps: 0x0d0e, max_oracle_age_secs: 0x0f10, min_signers: 2, enabled: true, ..Default::default() };
         let b = bytes(&v);
         assert_eq!(&b[160..162], &0x0d0eu16.to_le_bytes());

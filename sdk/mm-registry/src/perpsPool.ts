@@ -1,9 +1,10 @@
 /**
  * perps-core LP pool (docs/lp-pool.md §1.2, §1.3): PoolParams Borsh codec,
  * LpPool / LpPosition decoders by byte offset, and hand-encoded pool
- * instructions, so the SDK needs no perps-core IDL. Offsets include the
- * 8-byte Anchor discriminator; tests/oil-perps.ts checks them against the
- * deployed program.
+ * instructions, so the SDK needs no perps-core IDL. Also the Market,
+ * UserAccount and PendingOrder fields of delayed orders (D57). Offsets
+ * include the 8-byte Anchor discriminator; tests/oil-perps.ts checks them
+ * against the deployed program.
  */
 import { PublicKey, SystemProgram, TransactionInstruction } from "@solana/web3.js";
 import BN from "bn.js";
@@ -80,6 +81,8 @@ export const LP_POSITION_OFFSETS = {
   claimWindowSecs: 128,
   class: 132,
   bump: 133,
+  /** Nonce of the pending LpWithdraw order; 0 = none (D57 (8)). 142..166 padding. */
+  claimNonce: 134,
 } as const;
 
 /**
@@ -344,6 +347,8 @@ export interface LpPositionInfo {
   claimWindowSecs: number;
   class: number;
   bump: number;
+  /** Nonce of the pending LpWithdraw order; 0 = none */
+  claimNonce: BN;
 }
 
 /** Decode a perps-core LpPosition account by byte offset */
@@ -363,6 +368,7 @@ export function decodeLpPosition(data: Buffer): LpPositionInfo {
     claimWindowSecs: data.readUInt32LE(o.claimWindowSecs),
     class: data.readUInt8(o.class),
     bump: data.readUInt8(o.bump),
+    claimNonce: u64At(data, o.claimNonce),
   };
 }
 
@@ -379,9 +385,11 @@ export function decodeMarketPoolFields(data: Buffer): { fundingCarrySecs: number
  * account (offset 104, unchanged), and appended after `settled_at` the Pyth
  * feed id, the oracle program snapshotted from ProtocolConfig when the feed
  * was set (the owner every price read checks), and a pending feed rotation
- * (propose_oracle_feed; `pendingOracleAt` 0 = none). Market is 434 bytes.
+ * (propose_oracle_feed; `pendingOracleAt` 0 = none). The delayed-order
+ * fields (D57) follow at 431..492 (MARKET_ORDER_OFFSETS), then 32 bytes of
+ * padding: Market is 524 bytes.
  */
-export const MARKET_LEN = 434;
+export const MARKET_LEN = 524;
 export const MARKET_ORACLE_OFFSETS = {
   pythPriceFeed: 104,
   pythFeedId: 295,
@@ -413,6 +421,220 @@ export function decodeMarketOracleFields(data: Buffer): MarketOracleInfo {
     pendingPriceFeed: keyAt(data, o.pendingPriceFeed),
     pendingFeedId: Buffer.from(data.subarray(o.pendingFeedId, o.pendingFeedId + 32)),
     pendingOracleAt: i64At(data, o.pendingOracleAt),
+  };
+}
+
+/**
+ * Market fields of delayed orders (docs/lp-pool.md D57), appended after
+ * `pending_oracle_at`; every earlier offset is unchanged. initialize_market
+ * writes min delay 3 s, publish window 30 s, keeper fee 100_000 (0.10 USDC)
+ * and liquidation max age 15 s; update_market_config keeps each of the four
+ * on 0. The pending_* fields are the open interest and net-cap headroom
+ * pending orders reserve at commit (cap option A, D57 (1)).
+ */
+export const MARKET_ORDER_OFFSETS = {
+  minDelaySecs: 431,
+  publishWindowSecs: 435,
+  keeperFee: 439,
+  liqMaxAgeSecs: 447,
+  pausedAt: 451,
+  pendingLongOi: 459,
+  pendingShortOi: 467,
+  pendingBuySize: 475,
+  pendingSellSize: 483,
+  confAdverseFill: 491,
+} as const;
+
+/** Seconds after the publish window during which an order can still execute: exec_deadline = t* + publish window + this */
+export const EXEC_GRACE_SECS = 15;
+/** Upper bound on exec_deadline - committed_at at the parameter bounds: 2·30 + 40 + 15 */
+export const MAX_ORDER_LIFETIME_SECS = 115;
+
+export interface MarketOrderInfo {
+  /** t* = max(clock, pinned publish_time) + this */
+  minDelaySecs: number;
+  /** A qualifying update has publish_time <= t* + this */
+  publishWindowSecs: number;
+  /** Collateral base units; each order snapshots it at commit */
+  keeperFee: BN;
+  /** Oldest pinned price liquidate and adl accept */
+  liqMaxAgeSecs: number;
+  /** Unix seconds of the last unpaused -> paused change; 0 = never */
+  pausedAt: BN;
+  pendingLongOi: BN;
+  pendingShortOi: BN;
+  pendingBuySize: BN;
+  pendingSellSize: BN;
+  /** Fill at price ± conf against the trader (D57 (6)) */
+  confAdverseFill: boolean;
+}
+
+/** The Market's delayed-order fields. Throws on a pre-D57 (shorter) account. */
+export function decodeMarketOrderFields(data: Buffer): MarketOrderInfo {
+  const o = MARKET_ORDER_OFFSETS;
+  if (data.length < o.confAdverseFill + 1) throw new Error(`Market: ${data.length} bytes, expected ${MARKET_LEN} (pre-D57 layout?)`);
+  return {
+    minDelaySecs: data.readUInt32LE(o.minDelaySecs),
+    publishWindowSecs: data.readUInt32LE(o.publishWindowSecs),
+    keeperFee: u64At(data, o.keeperFee),
+    liqMaxAgeSecs: data.readUInt32LE(o.liqMaxAgeSecs),
+    pausedAt: i64At(data, o.pausedAt),
+    pendingLongOi: u64At(data, o.pendingLongOi),
+    pendingShortOi: u64At(data, o.pendingShortOi),
+    pendingBuySize: u64At(data, o.pendingBuySize),
+    pendingSellSize: u64At(data, o.pendingSellSize),
+    confAdverseFill: data.readUInt8(o.confAdverseFill) !== 0,
+  };
+}
+
+/** UserAccount (state/position.rs): 8 + 93 serialized + 8 padding */
+export const USER_ACCOUNT_LEN = 109;
+export const USER_ACCOUNT_DISCRIMINATOR = Buffer.from([211, 33, 136, 16, 186, 110, 242, 127]);
+/** UserAccount fields of delayed orders (D57), appended after house_entry_notional (69) */
+export const USER_ACCOUNT_ORDER_OFFSETS = {
+  /** Orders committed in this market; the next one's nonce is this + 1 */
+  orderNonce: 77,
+  /** Σ PendingOrder.reserved of the user's live orders, out of collateral_balance */
+  reservedCollateral: 85,
+  /** Σ open-notional bounds of the user's live open orders (per-account cap, D57 (1)) */
+  pendingHouseNotional: 93,
+} as const;
+
+export interface UserOrderInfo {
+  orderNonce: BN;
+  reservedCollateral: BN;
+  pendingHouseNotional: BN;
+}
+
+/** Decode a perps-core UserAccount's delayed-order fields by byte offset */
+export function decodeUserOrderFields(data: Buffer): UserOrderInfo {
+  checkAccount(data, USER_ACCOUNT_DISCRIMINATOR, USER_ACCOUNT_LEN, "UserAccount");
+  const o = USER_ACCOUNT_ORDER_OFFSETS;
+  return {
+    orderNonce: u64At(data, o.orderNonce),
+    reservedCollateral: u64At(data, o.reservedCollateral),
+    pendingHouseNotional: u64At(data, o.pendingHouseNotional),
+  };
+}
+
+/** What a PendingOrder does when executed (state/order.rs; byte 72). Tags are pinned. */
+export enum OrderKind {
+  Open = 0,
+  Close = 1,
+  LpDeposit = 2,
+  LpWithdraw = 3,
+}
+
+/** PendingOrder (state/order.rs): 8 + 293 serialized + 64 padding (D57 (13)) */
+export const PENDING_ORDER_LEN = 365;
+/** sha256("account:PendingOrder")[..8] */
+export const PENDING_ORDER_DISCRIMINATOR = Buffer.from([37, 33, 135, 93, 153, 120, 206, 95]);
+
+/**
+ * PendingOrder byte offsets, pinned by perps-core's
+ * pending_order_layout_is_pinned. `owner` and `market` sit at Position's
+ * offsets, so the same memcmp filters find both.
+ */
+export const PENDING_ORDER_OFFSETS = {
+  owner: 8,
+  market: 40,
+  kind: 72,
+  side: 73,
+  bump: 74,
+  leverage: 75,
+  nonce: 79,
+  size: 87,
+  position: 95,
+  acceptablePrice: 127,
+  maxCollateral: 135,
+  reserved: 143,
+  keeperFee: 151,
+  feedId: 159,
+  oracleProgram: 191,
+  anchorPublishTime: 223,
+  committedAt: 231,
+  targetTime: 239,
+  execDeadline: 247,
+  referrer: 255,
+  referralDiscountBps: 287,
+  referralRewardBps: 289,
+  openFeeBps: 291,
+  minSharesOut: 293,
+} as const;
+
+export interface PendingOrderInfo {
+  owner: PublicKey;
+  market: PublicKey;
+  kind: OrderKind;
+  /** 0 Long, 1 Short; for closes, the position's side */
+  side: number;
+  bump: number;
+  /** Opens: 3 decimals (10x = 10_000) */
+  leverage: number;
+  /** UserAccount.order_nonce after the commit; >= 1 */
+  nonce: BN;
+  /** Opens and closes: contracts; LpDeposit: amount; LpWithdraw: shares */
+  size: BN;
+  /** The Position the order opens or closes, or the LpPosition */
+  position: PublicKey;
+  /** Worst fill (6 decimals); required for opens, 0 = none for closes */
+  acceptablePrice: BN;
+  /** Opens: the most margin the trader will post */
+  maxCollateral: BN;
+  /** Moved from collateral_balance into reserved_collateral at commit */
+  reserved: BN;
+  /** Market.keeper_fee at commit */
+  keeperFee: BN;
+  /** Market.pyth_feed_id at commit, 32 bytes */
+  feedId: Buffer;
+  oracleProgram: PublicKey;
+  /** p_c: the pinned feed's publish_time at commit */
+  anchorPublishTime: BN;
+  /** t_c: the clock at commit */
+  committedAt: BN;
+  /** t* = max(t_c, p_c) + min_delay_secs */
+  targetTime: BN;
+  /** t* + publish_window_secs + EXEC_GRACE_SECS: executable before it, cancellable at or after it */
+  execDeadline: BN;
+  /** Referrer's wallet snapshotted at commit_close; PublicKey.default = none (D57 (9)) */
+  referrer: PublicKey;
+  referralDiscountBps: number;
+  referralRewardBps: number;
+  /** PoolParams.open_fee_bps at commit */
+  openFeeBps: number;
+  /** LpDeposit: fewest shares to accept; 0 = none */
+  minSharesOut: BN;
+}
+
+/** Decode a perps-core PendingOrder account by byte offset */
+export function decodePendingOrder(data: Buffer): PendingOrderInfo {
+  checkAccount(data, PENDING_ORDER_DISCRIMINATOR, PENDING_ORDER_LEN, "PendingOrder");
+  const o = PENDING_ORDER_OFFSETS;
+  return {
+    owner: keyAt(data, o.owner),
+    market: keyAt(data, o.market),
+    kind: data.readUInt8(o.kind) as OrderKind,
+    side: data.readUInt8(o.side),
+    bump: data.readUInt8(o.bump),
+    leverage: data.readUInt32LE(o.leverage),
+    nonce: u64At(data, o.nonce),
+    size: u64At(data, o.size),
+    position: keyAt(data, o.position),
+    acceptablePrice: u64At(data, o.acceptablePrice),
+    maxCollateral: u64At(data, o.maxCollateral),
+    reserved: u64At(data, o.reserved),
+    keeperFee: u64At(data, o.keeperFee),
+    feedId: Buffer.from(data.subarray(o.feedId, o.feedId + 32)),
+    oracleProgram: keyAt(data, o.oracleProgram),
+    anchorPublishTime: i64At(data, o.anchorPublishTime),
+    committedAt: i64At(data, o.committedAt),
+    targetTime: i64At(data, o.targetTime),
+    execDeadline: i64At(data, o.execDeadline),
+    referrer: keyAt(data, o.referrer),
+    referralDiscountBps: data.readUInt16LE(o.referralDiscountBps),
+    referralRewardBps: data.readUInt16LE(o.referralRewardBps),
+    openFeeBps: data.readUInt16LE(o.openFeeBps),
+    minSharesOut: u64At(data, o.minSharesOut),
   };
 }
 

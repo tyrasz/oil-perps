@@ -198,6 +198,9 @@ async function main() {
   ], [admin]);
   const m = (await perps.account.market.fetch(market)) as any;
   if (m.sessionSchedule !== MARKET_CONFIG.sessionSchedule) throw new Error("schedule not applied");
+  const orderParams = [m.minDelaySecs, m.publishWindowSecs, m.keeperFee.toString(), m.liqMaxAgeSecs, m.confAdverseFill];
+  const wanted = [MARKET_CONFIG.minDelaySecs, MARKET_CONFIG.publishWindowSecs, MARKET_CONFIG.keeperFee.toString(), MARKET_CONFIG.liqMaxAgeSecs, MARKET_CONFIG.confAdverseFill];
+  if (orderParams.some((v, i) => v !== wanted[i])) throw new Error(`delayed-order params not applied (D57): ${orderParams.join(", ")}`);
   // The market pins the feed, its id and the oracle program every read checks (D47)
   if (!m.pythPriceFeed.equals(feed) || feedIdToHex(m.pythFeedId) !== feedHex || !m.oracleProgram.equals(ORACLE)) {
     throw new Error(`the market does not pin the ${PRICE_SOURCE} feed`);
@@ -339,7 +342,12 @@ async function main() {
     startPrice: START_PRICE,
     wallets: Object.fromEntries(Object.entries(wallets).map(([n, k]) => [n, k.publicKey.toBase58()])),
     marketParams: { ...MARKET_PARAMS, maxOpenInterest: MARKET_PARAMS.maxOpenInterest.toString(), fundingInterval: MARKET_PARAMS.fundingInterval.toNumber() },
-    marketConfig: { ...MARKET_CONFIG, minOraclePrice: MARKET_CONFIG.minOraclePrice.toString(), maxOpenInterest: "0" },
+    marketConfig: {
+      ...MARKET_CONFIG,
+      minOraclePrice: MARKET_CONFIG.minOraclePrice.toString(),
+      maxOpenInterest: "0",
+      keeperFee: MARKET_CONFIG.keeperFee.toString(),
+    },
     poolParams: Object.fromEntries(Object.entries(poolParams).map(([k, v]) => [k, v.toString()])),
   };
   saveState(state);

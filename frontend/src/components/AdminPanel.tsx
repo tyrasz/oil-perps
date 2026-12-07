@@ -8,11 +8,14 @@ import { usePerpsProgram } from '../hooks/usePerpsProgram';
 import { useLpPool } from '../hooks/useLpPool';
 import { getConfigPDA, getVaultPDA, getVaultTokenAccountPDA } from '../utils/pda';
 import {
+  EXEC_GRACE_SECS,
   POOL_PARAM_KEYS,
+  encodeMarketConfigParams,
   encodePoolParams,
   fromUnits,
   isSettled,
   marketConfigParams,
+  orderConfigProblems,
   poolParamMax,
   poolStatus,
   poolView,
@@ -31,6 +34,15 @@ const bn = (x: bigint) => new BN(x.toString());
 
 /** snake_case label for a PoolParams field, as in the program and the spec. */
 const label = (k: string) => k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+
+/** A seconds field of the order params: empty keeps (0), NaN when not a whole number. */
+const secsOrKeep = (value: string) => (value.trim() === '' ? 0 : /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN);
+/** The keeper fee in USDC: empty keeps (0); -1 (refused by orderConfigProblems) when not a number. */
+function feeOrKeep(value: string): bigint {
+  if (value.trim() === '') return 0n;
+  const x = parseFloat(value);
+  return Number.isFinite(x) && x >= 0 ? toUnits(x) : -1n;
+}
 
 function parseParam(key: keyof PoolParams, value: string): bigint | null {
   if (!/^\d+$/.test(value.trim())) return null;
@@ -51,6 +63,11 @@ export function AdminPanel() {
 
   // Form state
   const [maxOi, setMaxOi] = useState('');
+  const [minDelay, setMinDelay] = useState('');
+  const [publishWindow, setPublishWindow] = useState('');
+  const [keeperFee, setKeeperFee] = useState('');
+  const [liqMaxAge, setLiqMaxAge] = useState('');
+  const [confAdverse, setConfAdverse] = useState<boolean | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [maxPoolCash, setMaxPoolCash] = useState('');
   const [adlKeeper, setAdlKeeper] = useState('');
@@ -145,24 +162,44 @@ export function AdminPanel() {
     ? { program, admin: publicKey, config: getConfigPDA()[0], market: data.marketAddress, lpPool: data.poolAddress }
     : null;
 
+  // update_market_config writes every field: marketConfigParams starts from
+  // the market, with 0 (keep) for max OI and the four order params (D57)
+  const updateMarketConfig = (changes: Parameters<typeof marketConfigParams>[1]) => {
+    const p = marketConfigParams(market!, changes);
+    return accounts!.program.methods
+      .updateMarketConfig(encodeMarketConfigParams(p, bn))
+      .accounts({ authority: accounts!.admin, config: accounts!.config, market: accounts!.market })
+      .rpc();
+  };
+
   const updateMaxOi = () =>
     accounts && market &&
-    send('Update max open interest', () => {
-      const p = marketConfigParams(market, { maxOpenInterest: toUnits(parseFloat(maxOi)) });
-      return accounts.program.methods
-        .updateMarketConfig({ ...p, minOraclePrice: bn(p.minOraclePrice), maxOpenInterest: bn(p.maxOpenInterest) })
-        .accounts({ authority: accounts.admin, config: accounts.config, market: accounts.market })
-        .rpc();
-    });
+    send('Update max open interest', () => updateMarketConfig({ maxOpenInterest: toUnits(parseFloat(maxOi)) }));
 
   const togglePause = () =>
     accounts && market &&
-    send(market.isPaused ? 'Unpause market' : 'Pause market', () => {
-      const p = marketConfigParams(market, { isPaused: !market.isPaused });
-      return accounts.program.methods
-        .updateMarketConfig({ ...p, minOraclePrice: bn(p.minOraclePrice), maxOpenInterest: bn(p.maxOpenInterest) })
-        .accounts({ authority: accounts.admin, config: accounts.config, market: accounts.market })
-        .rpc();
+    send(market.isPaused ? 'Unpause market' : 'Pause market', () => updateMarketConfig({ isPaused: !market.isPaused }));
+
+  // Delayed-order params (D57): an empty field keeps the current value
+  const orderChanges = {
+    minDelaySecs: secsOrKeep(minDelay),
+    publishWindowSecs: secsOrKeep(publishWindow),
+    keeperFee: feeOrKeep(keeperFee),
+    liqMaxAgeSecs: secsOrKeep(liqMaxAge),
+    ...(confAdverse === null ? {} : { confAdverseFill: confAdverse }),
+  };
+  const orderProblems = market ? orderConfigProblems(marketConfigParams(market, orderChanges), market) : [];
+  const orderChanged = [minDelay, publishWindow, keeperFee, liqMaxAge].some((v) => v.trim() !== '') || confAdverse !== null;
+  const updateOrderParams = () =>
+    accounts && market &&
+    send('Update order params', async () => {
+      const sig = await updateMarketConfig(orderChanges);
+      setMinDelay('');
+      setPublishWindow('');
+      setKeeperFee('');
+      setLiqMaxAge('');
+      setConfAdverse(null);
+      return sig;
     });
 
   const propose = () =>
@@ -293,6 +330,46 @@ export function AdminPanel() {
             <button className={`toggle-pause-btn ${market.isPaused ? 'unpause' : 'pause'}`} disabled={busy || isSettled(market)} onClick={togglePause}>
               {market.isPaused ? 'Unpause Market' : 'Pause Market'}
             </button>
+          </div>
+
+          <div className="admin-section">
+            <h4>Delayed Orders</h4>
+            <div className="onchain-data">
+              <div className="data-row"><span>Min delay / publish window / grace:</span><span>{market.minDelaySecs} s / {market.publishWindowSecs} s / {EXEC_GRACE_SECS} s</span></div>
+              <div className="data-row"><span>Keeper fee (per order):</span><span>{usd(market.keeperFee)}</span></div>
+              <div className="data-row"><span>Liquidation max price age:</span><span>{market.liqMaxAgeSecs} s</span></div>
+              <div className="data-row"><span>Confidence-adverse fill:</span><span>{market.confAdverseFill ? 'on' : 'off'}</span></div>
+              <div className="data-row"><span>Pending OI (long / short):</span><span>{fromUnits(market.pendingLongOi).toLocaleString()} / {fromUnits(market.pendingShortOi).toLocaleString()} contracts</span></div>
+              <div className="data-row"><span>Last paused:</span><span>{when(market.pausedAt)}</span></div>
+            </div>
+            <div className="param-grid">
+              <div className="param-item">
+                <label>min_delay_secs (1-30; empty keeps)</label>
+                <input type="number" min={0} value={minDelay} onChange={(e) => setMinDelay(e.target.value)} placeholder={String(market.minDelaySecs)} />
+              </div>
+              <div className="param-item">
+                <label>publish_window_secs (5-40; empty keeps)</label>
+                <input type="number" min={0} value={publishWindow} onChange={(e) => setPublishWindow(e.target.value)} placeholder={String(market.publishWindowSecs)} />
+              </div>
+              <div className="param-item">
+                <label>keeper_fee (USDC, max 5; empty or 0 keeps)</label>
+                <input type="number" min={0} value={keeperFee} onChange={(e) => setKeeperFee(e.target.value)} placeholder={fromUnits(market.keeperFee).toString()} />
+              </div>
+              <div className="param-item">
+                <label>liq_max_age_secs (1-60; empty keeps)</label>
+                <input type="number" min={0} value={liqMaxAge} onChange={(e) => setLiqMaxAge(e.target.value)} placeholder={String(market.liqMaxAgeSecs)} />
+              </div>
+              <div className="param-item">
+                <label>conf_adverse_fill</label>
+                <input type="checkbox" checked={confAdverse ?? market.confAdverseFill} onChange={(e) => setConfAdverse(e.target.checked)} />
+              </div>
+            </div>
+            {orderProblems.length > 0 && <div className="error-message">Invalid: {orderProblems.join('; ')}</div>}
+            <div className="admin-actions">
+              <button className="update-btn" disabled={busy || !orderChanged || orderProblems.length > 0 || isSettled(market)} onClick={updateOrderParams}>
+                Update Order Parameters
+              </button>
+            </div>
           </div>
 
           {!pool ? (

@@ -296,4 +296,86 @@ pub enum PerpsError {
 
     #[msg("Oracle feed change is still timelocked")]
     OracleChangeTimelocked,
+
+    // Delayed orders (docs/lp-pool.md D57). Appended so existing codes stay
+    // put; the order is pinned by error_codes_are_pinned.
+    #[msg("Order target time has not been reached")]
+    OrderNotReady,
+
+    #[msg("Order execution deadline has passed")]
+    PastExecDeadline,
+
+    #[msg("Order cannot be cancelled before its execution deadline")]
+    BeforeExecDeadline,
+
+    #[msg("Oracle update is outside the order's publish window")]
+    PriceOutsideOrderWindow,
+
+    #[msg("A close order is already pending for this position")]
+    ClosePending,
+
+    #[msg("Cluster clock is behind the oracle feed by more than min_delay_secs")]
+    ClockBehindFeed,
+
+    #[msg("Opening orders need an acceptable price")]
+    PriceBoundRequired,
+
+    #[msg("Order nonce must be the user's order_nonce + 1")]
+    OrderNonceMismatch,
+
+    #[msg("Margin at the fill price exceeds the order's max collateral")]
+    MaxCollateralExceeded,
+
+    #[msg("Position is not open")]
+    PositionNotOpen,
+
+    #[msg("Referral accounts for this order are missing or do not match")]
+    ReferralAccountsRequired,
+
+    #[msg("Oracle price is older than the position's last fill")]
+    OraclePriceBeforeFill,
+
+    #[msg("A withdrawal claim order is pending")]
+    WithdrawalClaimPending,
+
+    #[msg("Only the seed deposit is immediate; later LP deposits need an order")]
+    LpOrderRequired,
+
+    #[msg("Invalid order parameters")]
+    InvalidOrderParams,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PerpsError as E;
+
+    /// Codes are 6000 + the variant's index and never move: the keeper, the
+    /// frontend, the sim, the TS suite and the IDL all pin them.
+    #[test]
+    fn error_codes_are_pinned() {
+        let code = |e: E| u32::from(e);
+        assert_eq!(code(E::MarketPaused), 6000);
+        assert_eq!(code(E::ProfitCloseQuiet), 6092);
+        assert_eq!(code(E::OracleChangeTimelocked), 6096);
+        let appended = [
+            (E::OrderNotReady, 6097),
+            (E::PastExecDeadline, 6098),
+            (E::BeforeExecDeadline, 6099),
+            (E::PriceOutsideOrderWindow, 6100),
+            (E::ClosePending, 6101),
+            (E::ClockBehindFeed, 6102),
+            (E::PriceBoundRequired, 6103),
+            (E::OrderNonceMismatch, 6104),
+            (E::MaxCollateralExceeded, 6105),
+            (E::PositionNotOpen, 6106),
+            (E::ReferralAccountsRequired, 6107),
+            (E::OraclePriceBeforeFill, 6108),
+            (E::WithdrawalClaimPending, 6109),
+            (E::LpOrderRequired, 6110),
+            (E::InvalidOrderParams, 6111),
+        ];
+        for (e, want) in appended {
+            assert_eq!(code(e), want, "{}", e);
+        }
+    }
 }

@@ -27,6 +27,30 @@ pub const ERR_SETTLE_WOULD_BANKRUPT: u32 = 6073;
 /// `PerpsError::FundingNotDue` (6082 = 0x17c2).
 pub const ERR_FUNDING_NOT_DUE: u32 = 6082;
 
+/// `PerpsError` codes of the delayed orders (docs/lp-pool.md D57), appended
+/// after `OracleChangeTimelocked` (6096) so every earlier code stays put.
+/// `error_codes_match_errors_rs` pins them against errors.rs. No keeper path
+/// matches on them yet; the liquidator's race check (`OraclePriceBeforeFill`)
+/// and the `cancel_expired` sweep will.
+#[allow(dead_code)]
+pub mod order_errors {
+    pub const ERR_ORDER_NOT_READY: u32 = 6097;
+    pub const ERR_PAST_EXEC_DEADLINE: u32 = 6098;
+    pub const ERR_BEFORE_EXEC_DEADLINE: u32 = 6099;
+    pub const ERR_PRICE_OUTSIDE_ORDER_WINDOW: u32 = 6100;
+    pub const ERR_CLOSE_PENDING: u32 = 6101;
+    pub const ERR_CLOCK_BEHIND_FEED: u32 = 6102;
+    pub const ERR_PRICE_BOUND_REQUIRED: u32 = 6103;
+    pub const ERR_ORDER_NONCE_MISMATCH: u32 = 6104;
+    pub const ERR_MAX_COLLATERAL_EXCEEDED: u32 = 6105;
+    pub const ERR_POSITION_NOT_OPEN: u32 = 6106;
+    pub const ERR_REFERRAL_ACCOUNTS_REQUIRED: u32 = 6107;
+    pub const ERR_ORACLE_PRICE_BEFORE_FILL: u32 = 6108;
+    pub const ERR_WITHDRAWAL_CLAIM_PENDING: u32 = 6109;
+    pub const ERR_LP_ORDER_REQUIRED: u32 = 6110;
+    pub const ERR_INVALID_ORDER_PARAMS: u32 = 6111;
+}
+
 /// A settle refused only because the position changed since the scan: the
 /// owner closed it, the price moved it back to a profit, or the loss grew
 /// past its collateral (the liquidator's job now).

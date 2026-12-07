@@ -925,6 +925,46 @@
           {
             "name": "pending_oracle_at",
             "type": "i64"
+          },
+          {
+            "name": "min_delay_secs",
+            "type": "u32"
+          },
+          {
+            "name": "publish_window_secs",
+            "type": "u32"
+          },
+          {
+            "name": "keeper_fee",
+            "type": "u64"
+          },
+          {
+            "name": "liq_max_age_secs",
+            "type": "u32"
+          },
+          {
+            "name": "paused_at",
+            "type": "i64"
+          },
+          {
+            "name": "pending_long_oi",
+            "type": "u64"
+          },
+          {
+            "name": "pending_short_oi",
+            "type": "u64"
+          },
+          {
+            "name": "pending_buy_size",
+            "type": "u64"
+          },
+          {
+            "name": "pending_sell_size",
+            "type": "u64"
+          },
+          {
+            "name": "conf_adverse_fill",
+            "type": "bool"
           }
         ]
       }

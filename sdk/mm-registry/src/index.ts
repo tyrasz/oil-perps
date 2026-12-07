@@ -63,9 +63,11 @@ export {
   findVMakerPda,
   findLpPoolPda,
   findLpPositionPda,
+  findPendingOrderPda,
+  findOrderPositionPda,
 } from "./pda";
 
-// perps-core LP pool (docs/lp-pool.md §1.2, §1.3, §16.3)
+// perps-core LP pool (docs/lp-pool.md §1.2, §1.3, §16.3) and delayed orders (D57)
 export {
   POOL_PARAMS_LEN,
   LP_POOL_LEN,
@@ -82,6 +84,22 @@ export {
   MARKET_ORACLE_OFFSETS,
   MarketOracleInfo,
   decodeMarketOracleFields,
+  MARKET_ORDER_OFFSETS,
+  MarketOrderInfo,
+  decodeMarketOrderFields,
+  EXEC_GRACE_SECS,
+  MAX_ORDER_LIFETIME_SECS,
+  USER_ACCOUNT_LEN,
+  USER_ACCOUNT_DISCRIMINATOR,
+  USER_ACCOUNT_ORDER_OFFSETS,
+  UserOrderInfo,
+  decodeUserOrderFields,
+  OrderKind,
+  PENDING_ORDER_LEN,
+  PENDING_ORDER_DISCRIMINATOR,
+  PENDING_ORDER_OFFSETS,
+  PendingOrderInfo,
+  decodePendingOrder,
   LP_POOL_OFFSETS,
   LP_POSITION_OFFSETS,
   POOL_PARAMS_LAYOUT,

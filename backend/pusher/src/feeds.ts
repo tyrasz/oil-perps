@@ -14,6 +14,24 @@ export interface Feed {
   account: PublicKey;
 }
 
+/**
+ * Feeds outside the market table that the step-0 tools (src/capture.ts,
+ * src/clocklag.ts) read: SOL/USD trades 24/7 and Pyth sponsors its shard-0
+ * account on both pairs (pro `7AviUf9n…`, legacy `7UVimffx…`; D53 (4)), so it
+ * shows Pythnet's publishing and the cluster clock while the markets are closed.
+ */
+export const REFERENCE_FEED_IDS: Record<string, string> = {
+  SOL: 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d',
+};
+
+/** The feed id (lowercase hex, no prefix) of a commodity, a reference feed or a 32-byte hex id. */
+export function feedIdOf(name: string): string {
+  if (/^(0x)?[0-9a-fA-F]{64}$/.test(name)) return name.replace(/^0x/, '').toLowerCase();
+  const id = PYTH_FEED_IDS[name] ?? REFERENCE_FEED_IDS[name];
+  if (!id) throw new Error(`${name}: not a commodity with a feed id (${Object.keys(PYTH_FEED_IDS).join(', ')}), ${Object.keys(REFERENCE_FEED_IDS).join(', ')} or a 32-byte hex feed id`);
+  return id.replace(/^0x/, '').toLowerCase();
+}
+
 export function feedAccount(id: string, pushOracle: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync(pushFeedSeeds(feedIdFromHex(id), PYTH_PUSH_SHARD_ID), pushOracle)[0];
 }

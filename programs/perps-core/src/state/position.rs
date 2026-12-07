@@ -13,6 +13,10 @@ pub enum PositionStatus {
     Open,
     Closed,
     Liquidated,
+    // Created by an open order's commit, holding nothing until the order
+    // fills (docs/lp-pool.md D57). Must stay last: Open stays 0, which the
+    // keeper's status filter on byte 133 relies on.
+    Opening,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +56,11 @@ pub struct Position {
     // docs/lp-pool.md §1.1 (appended). Set by `init_open`, never changed:
     // `entry_price` is the PnL basis and settle_position_pnl resets it.
     pub opened_price: u64,
+
+    // Delayed orders (docs/lp-pool.md D57), appended at 144..160 out of the
+    // padding, so LEN stays 168.
+    pub close_order_nonce: u64,       // 144  nonce of the pending close order; 0 = none (nonces start at 1)
+    pub last_fill_publish_time: i64,  // 152  publish_time of the price of the last fill; 0 = not recorded
 }
 
 impl Position {
@@ -71,9 +80,15 @@ impl Position {
         1 +   // execution_source
         1 +   // bump
         8 +   // opened_price
-        24;   // padding
+        8 +   // close_order_nonce
+        8 +   // last_fill_publish_time
+        8;    // padding
 
-    /// Set every field of a freshly created open position.
+    /// Set every field of a freshly created open position, or of an
+    /// `Opening` one its order fills. `fill_publish_time` is the
+    /// `publish_time` of the price the fill used (0 where the caller's price
+    /// read does not return it); liquidations will not accept an older
+    /// price (D57 (2)).
     #[allow(clippy::too_many_arguments)]
     pub fn init_open(
         &mut self,
@@ -86,6 +101,7 @@ impl Position {
         leverage: u32,
         cumulative_funding: i64,
         now: i64,
+        fill_publish_time: i64,
         execution_source: ExecutionSource,
         bump: u8,
     ) {
@@ -104,6 +120,26 @@ impl Position {
         self.execution_source = execution_source;
         self.bump = bump;
         self.opened_price = entry_price;
+        self.close_order_nonce = 0;
+        self.last_fill_publish_time = fill_publish_time;
+    }
+
+    /// Set every field of the `Position` an open order creates at commit
+    /// (docs/lp-pool.md D57): `Opening`, with no size, collateral or entry
+    /// price, so even status-blind code sees no exposure. Every instruction
+    /// that takes a position requires `Open`, so it is refused until
+    /// `init_open` fills it.
+    pub fn init_opening(&mut self, owner: Pubkey, market: Pubkey, side: Side, leverage: u32, bump: u8) {
+        *self = Position {
+            owner,
+            market,
+            side,
+            leverage,
+            status: PositionStatus::Opening,
+            execution_source: ExecutionSource::OrderBook,
+            bump,
+            ..Default::default()
+        };
     }
 
     /// `floor(size·opened_price, 1e6)`: the notional this position was opened
@@ -227,10 +263,14 @@ pub struct UserAccount {
     // docs/lp-pool.md §1.1 (appended): Σ opened_notional of this user's open
     // ExecutionSource::OrderBook positions (per-account cap, D21).
     pub house_entry_notional: u64,
+    // Delayed orders (docs/lp-pool.md D57), appended at 77..101
+    pub order_nonce: u64,             // 77  orders committed in this market; the next uses order_nonce + 1
+    pub reserved_collateral: u64,     // 85  Σ PendingOrder.reserved of this user's live orders
+    pub pending_house_notional: u64,  // 93  Σ open-notional bounds of live open orders (per-account cap, D57 (1))
 }
 
 impl UserAccount {
-    pub const LEN: usize = 8 + 32 + 8 + 4 + 8 + 8 + 1 + 8 + 8;
+    pub const LEN: usize = 8 + 32 + 8 + 4 + 8 + 8 + 1 + 8 + 8 * 3 + 8; // 109: 8 bytes of padding
 }
 
 #[cfg(test)]
@@ -298,34 +338,85 @@ mod tests {
     fn account_sizes_are_pinned() {
         assert_eq!(Position::LEN, 168);
         let serialized = anchor_lang::prelude::borsh::to_vec(&Position::default()).unwrap().len();
-        assert_eq!(8 + serialized + 24, Position::LEN);
+        assert_eq!(8 + serialized + 8, Position::LEN);
         assert_eq!(anchor_lang::prelude::borsh::to_vec(&ExecutionSource::Venue).unwrap(), vec![2]);
-        assert_eq!(UserAccount::LEN, 85);
+        let tag = |s: PositionStatus| anchor_lang::prelude::borsh::to_vec(&s).unwrap();
+        assert_eq!(
+            [tag(PositionStatus::Open), tag(PositionStatus::Closed), tag(PositionStatus::Liquidated), tag(PositionStatus::Opening)],
+            [vec![0], vec![1], vec![2], vec![3]]
+        );
+        assert_eq!(UserAccount::LEN, 109);
         assert_eq!(8 + anchor_lang::prelude::borsh::to_vec(&UserAccount::default()).unwrap().len() + 8, UserAccount::LEN);
     }
 
-    /// docs/lp-pool.md §1.1: appended fields, existing offsets unchanged.
+    /// docs/lp-pool.md §1.1 and D57: appended fields, existing offsets
+    /// unchanged (the keeper filters on status at 133).
     #[test]
     fn appended_fields_have_pinned_offsets() {
         use anchor_lang::AccountSerialize;
-        let p = Position { bump: 0xee, opened_price: 0x0102_0304_0506_0708, ..Default::default() };
+        let p = Position {
+            owner: Pubkey::new_from_array([1; 32]),
+            market: Pubkey::new_from_array([2; 32]),
+            status: PositionStatus::Opening,
+            bump: 0xee,
+            opened_price: 0x0102_0304_0506_0708,
+            close_order_nonce: 0x0800_0000_0000_0001,
+            last_fill_publish_time: -0x0800_0000_0000_0002,
+            ..Default::default()
+        };
         let mut b = Vec::new();
         p.try_serialize(&mut b).unwrap();
+        assert_eq!(&b[8..40], &[1; 32]);
+        assert_eq!(&b[40..72], &[2; 32]);
+        assert_eq!(b[133], 3);
         assert_eq!(b[135], 0xee);
         assert_eq!(&b[136..144], &0x0102_0304_0506_0708u64.to_le_bytes());
-        let u = UserAccount { bump: 0xdd, house_entry_notional: 0x1112_1314_1516_1718, ..Default::default() };
+        assert_eq!(&b[144..152], &0x0800_0000_0000_0001u64.to_le_bytes());
+        assert_eq!(&b[152..160], &(-0x0800_0000_0000_0002i64).to_le_bytes());
+        assert_eq!(b.len() + 8, Position::LEN);
+        let u = UserAccount {
+            bump: 0xdd,
+            house_entry_notional: 0x1112_1314_1516_1718,
+            order_nonce: 0x0800_0000_0000_0003,
+            reserved_collateral: 0x0800_0000_0000_0004,
+            pending_house_notional: 0x0800_0000_0000_0005,
+            ..Default::default()
+        };
         let mut b = Vec::new();
         u.try_serialize(&mut b).unwrap();
         assert_eq!(b[68], 0xdd);
         assert_eq!(&b[69..77], &0x1112_1314_1516_1718u64.to_le_bytes());
+        assert_eq!(&b[77..85], &0x0800_0000_0000_0003u64.to_le_bytes());
+        assert_eq!(&b[85..93], &0x0800_0000_0000_0004u64.to_le_bytes());
+        assert_eq!(&b[93..101], &0x0800_0000_0000_0005u64.to_le_bytes());
+        assert_eq!(b.len() + 8, UserAccount::LEN);
     }
 
     #[test]
     fn init_open_sets_opened_price() {
-        let mut p = Position::default();
-        p.init_open(Pubkey::default(), Pubkey::default(), Side::Long, 5, 6, 75_030_000, 10_000, 7, 8, ExecutionSource::OrderBook, 9);
+        let mut p = Position { close_order_nonce: 4, ..Default::default() };
+        p.init_open(Pubkey::default(), Pubkey::default(), Side::Long, 5, 6, 75_030_000, 10_000, 7, 8, 11, ExecutionSource::OrderBook, 9);
         assert_eq!((p.entry_price, p.opened_price), (75_030_000, 75_030_000));
         assert_eq!(p.opened_notional(100 * CONTRACT_SIZE), 7_503_000_000);
+        assert_eq!((p.close_order_nonce, p.last_fill_publish_time), (0, 11));
+    }
+
+    /// D57: an Opening position holds nothing; init_open then fills it.
+    #[test]
+    fn init_opening_has_no_exposure() {
+        let (owner, market) = (Pubkey::new_from_array([1; 32]), Pubkey::new_from_array([2; 32]));
+        let mut p = Position { size: 9, collateral: 9, entry_price: 9, close_order_nonce: 9, last_fill_publish_time: 9, ..Default::default() };
+        p.init_opening(owner, market, Side::Short, 5_000, 0xab);
+        assert!(p.status == PositionStatus::Opening);
+        assert!(p.execution_source == ExecutionSource::OrderBook);
+        assert_eq!((p.owner, p.market, p.side as u8, p.leverage, p.bump), (owner, market, 1, 5_000, 0xab));
+        assert_eq!((p.size, p.collateral, p.entry_price, p.opened_price), (0, 0, 0, 0));
+        assert_eq!((p.close_order_nonce, p.last_fill_publish_time, p.opened_at), (0, 0, 0));
+        assert_eq!(p.equity(75_000_000, 1_000), 0);
+        assert!(!p.is_liquidatable(75_000_000, 0, 500));
+        p.init_open(owner, market, Side::Short, 5, 6, 75_000_000, 5_000, 7, 8, 10, ExecutionSource::OrderBook, p.bump);
+        assert!(p.status == PositionStatus::Open);
+        assert_eq!((p.bump, p.size, p.last_fill_publish_time), (0xab, 5, 10));
     }
 
     /// §17.1 #16: random partial slices remove exactly opened_notional(size).

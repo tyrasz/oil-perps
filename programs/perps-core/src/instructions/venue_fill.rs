@@ -205,13 +205,15 @@ pub fn handler(ctx: Context<VenueFill>, params: VenueFillParams) -> Result<()> {
     let market_key = a.market.key();
     let funding = a.market.cumulative_funding;
     pool_fill(&mut a.lp_pool, taker_side, params.size, params.price, funding, taker_collateral, maker_collateral)?;
+    // Fill publish time 0 (not recorded): read_price_max_age does not
+    // return it (docs/lp-pool.md D57)
     a.taker_position.init_open(
         a.taker.key(), market_key, taker_side, params.size, taker_collateral, params.price,
-        params.taker_leverage, funding, now, ExecutionSource::Venue, taker_bump,
+        params.taker_leverage, funding, now, 0, ExecutionSource::Venue, taker_bump,
     );
     a.maker_position.init_open(
         a.maker.key(), market_key, maker_side, params.size, maker_collateral, params.price,
-        params.maker_leverage, funding, now, ExecutionSource::Venue, maker_bump,
+        params.maker_leverage, funding, now, 0, ExecutionSource::Venue, maker_bump,
     );
 
     // Holds by construction of venue_margin; guards against future edits

@@ -235,7 +235,7 @@ mod tests {
     /// into the pool and the market as the house open will do it.
     fn open(m: &mut Market, pool: &mut LpPool, user: &mut UserAccount, side: Side, contracts: u64, entry: u64, collateral: u64) -> Position {
         let mut p = Position::default();
-        p.init_open(Pubkey::default(), Pubkey::default(), side, contracts * C6, collateral * C6, entry * C6, 5_000, m.cumulative_funding, 0, ExecutionSource::OrderBook, 0);
+        p.init_open(Pubkey::default(), Pubkey::default(), side, contracts * C6, collateral * C6, entry * C6, 5_000, m.cumulative_funding, 0, 0, ExecutionSource::OrderBook, 0);
         pool_add(pool, side, p.size, p.entry_price, p.last_funding_payment).unwrap();
         pool.position_collateral += p.collateral;
         match side {
@@ -340,7 +340,7 @@ mod tests {
     fn close_fee_is_a_ceiling_of_opened_notional() {
         let mut p = Position::default();
         // 1 contract at $75.000001: notional 75.000001, fee 0.0375000005 → 37_501
-        p.init_open(Pubkey::default(), Pubkey::default(), Side::Long, C6, C6, 75_000_001, 1_000, 0, 0, ExecutionSource::OrderBook, 0);
+        p.init_open(Pubkey::default(), Pubkey::default(), Side::Long, C6, C6, 75_000_001, 1_000, 0, 0, 0, ExecutionSource::OrderBook, 0);
         assert_eq!(close_base_fee(&p, 5), 37_501);
         p.entry_price = 1; // settle_position_pnl rewrites entry, not the fee basis (D21)
         assert_eq!(close_base_fee(&p, 5), 37_501);

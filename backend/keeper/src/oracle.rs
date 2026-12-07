@@ -302,12 +302,17 @@ mod tests {
     fn error_codes_match_errors_rs() {
         let src = include_str!("../../../programs/perps-core/src/errors.rs");
         let body = &src[src.find("pub enum PerpsError").unwrap()..];
+        // The enum only: errors.rs has a test module after it
+        let body = &body[..body.find("\n}").unwrap()];
         let variants: Vec<&str> = body
             .lines()
             .map(str::trim)
             .filter(|l| l.ends_with(',') && l.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
             .map(|l| l.trim_end_matches(','))
             .collect();
+        // 6000..=6111, and the last of them is the last variant
+        assert_eq!(variants.len(), 112);
+        assert_eq!(variants.last(), Some(&"InvalidOrderParams"));
         let code_of = |name: &str| 6000 + variants.iter().position(|v| *v == name).unwrap_or_else(|| panic!("{}", name)) as u32;
         assert_eq!(code_of("InvalidOraclePrice"), ERR_INVALID_ORACLE_PRICE);
         assert_eq!(code_of("StaleOraclePrice"), ERR_STALE_ORACLE_PRICE);
@@ -323,5 +328,27 @@ mod tests {
         assert_eq!(code_of("FundingNotDue"), crate::ix::ERR_FUNDING_NOT_DUE);
         assert_eq!(code_of("NothingToSettle"), crate::ix::ERR_NOTHING_TO_SETTLE);
         assert_eq!(code_of("SettleWouldBankrupt"), crate::ix::ERR_SETTLE_WOULD_BANKRUPT);
+        // The delayed-order codes (D57)
+        use crate::ix::order_errors::*;
+        for (name, code) in [
+            ("OrderNotReady", ERR_ORDER_NOT_READY),
+            ("PastExecDeadline", ERR_PAST_EXEC_DEADLINE),
+            ("BeforeExecDeadline", ERR_BEFORE_EXEC_DEADLINE),
+            ("PriceOutsideOrderWindow", ERR_PRICE_OUTSIDE_ORDER_WINDOW),
+            ("ClosePending", ERR_CLOSE_PENDING),
+            ("ClockBehindFeed", ERR_CLOCK_BEHIND_FEED),
+            ("PriceBoundRequired", ERR_PRICE_BOUND_REQUIRED),
+            ("OrderNonceMismatch", ERR_ORDER_NONCE_MISMATCH),
+            ("MaxCollateralExceeded", ERR_MAX_COLLATERAL_EXCEEDED),
+            ("PositionNotOpen", ERR_POSITION_NOT_OPEN),
+            ("ReferralAccountsRequired", ERR_REFERRAL_ACCOUNTS_REQUIRED),
+            ("OraclePriceBeforeFill", ERR_ORACLE_PRICE_BEFORE_FILL),
+            ("WithdrawalClaimPending", ERR_WITHDRAWAL_CLAIM_PENDING),
+            ("LpOrderRequired", ERR_LP_ORDER_REQUIRED),
+            ("InvalidOrderParams", ERR_INVALID_ORDER_PARAMS),
+        ] {
+            assert_eq!(code_of(name), code, "{}", name);
+        }
+        assert_eq!((ERR_ORDER_NOT_READY, ERR_INVALID_ORDER_PARAMS), (6097, 6111));
     }
 }

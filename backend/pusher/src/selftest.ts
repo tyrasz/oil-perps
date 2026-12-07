@@ -17,6 +17,11 @@ import { LagTracker, checkWatchPolicy, DEFAULT_WATCH_POLICY } from './lag-watch'
 import { CONFIG_DISCRIMINATOR, CONFIG_OFFSETS, MARKET_DISCRIMINATOR, MARKET_OFFSETS, PAUSE_MARKET_DISCRIMINATOR, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, configAddress } from './perps';
 import { loadWatchConfig, observe } from './watcher';
 import { writePriceUpdateV2 } from '../../../frontend/src/utils/oracleAccount';
+import { DEFAULT_MIN_DELAY_SECS, DEFAULT_PUBLISH_WINDOW_SECS, EXEC_GRACE_SECS, clockBehindFeed, execDeadline, executable, inOrderWindow, targetTime } from './timing';
+import { analyse, capture, parseCaptureArgs, probe, probeTargets, signedUpdates, type CaptureRow, type UpdateRow } from './capture';
+import { POST_UPDATE, UPDATE_PRICE_FEED, summariseLag, updateIn, type LagRow, type RpcTransaction } from './clocklag';
+import { feedIdOf } from './feeds';
+import * as bs58 from '@coral-xyz/anchor/dist/cjs/utils/bytes/bs58';
 
 const tests: [string, () => void | Promise<void>][] = [];
 const test = (name: string, f: () => void | Promise<void>) => tests.push([name, f]);
@@ -369,6 +374,271 @@ test('watcher configuration: mint, key and API key required', () => {
   assert.throws(() => loadWatchConfig([], { ...env, PAUSE_AFTER_SECS: '90' }), /pause delay/);
   const c = loadWatchConfig(['GOLD'], { ...env, LAG_BPS: '25', RPC_URLS: 'http://a,http://b' });
   assert.deepStrictEqual([c.commodities, c.policy, c.rpcUrls], [['GOLD'], { lagBps: 25, pauseAfterSecs: 5 }, ['http://a', 'http://b']]);
+});
+
+// --- step 0 of the delayed orders: the order window and the timing tools (D57) ---
+
+const XAU_UPDATE = () => JSON.parse(fs.readFileSync(path.join(__dirname, '../e2e/hermes-xau-update.json'), 'utf8')).binary.data[0] as string;
+
+test('order window: prev = t*, publish = t*, publish = t* + W, and one second either side of each', () => {
+  const W = DEFAULT_PUBLISH_WINDOW_SECS;
+  const S = T + 100;
+  const ok = { ok: true };
+  const no = (reason: string) => ({ ok: false, reason });
+  // prev: t* - 1 passes; t* and t* + 1 do not (an earlier update already covered t*)
+  assert.deepStrictEqual(inOrderWindow(S - 1, S, S, W), ok);
+  assert.deepStrictEqual(inOrderWindow(S, S + 1, S, W), no('NotFirst'));
+  assert.deepStrictEqual(inOrderWindow(S + 1, S + 2, S, W), no('NotFirst'));
+  // publish: t* - 1 is before the target; t* and t* + 1 pass
+  assert.deepStrictEqual(inOrderWindow(S - 2, S - 1, S, W), no('BeforeTarget'));
+  assert.deepStrictEqual(inOrderWindow(S - 2, S, S, W), ok);
+  assert.deepStrictEqual(inOrderWindow(S - 2, S + 1, S, W), ok);
+  // publish: t* + W - 1 and t* + W pass; t* + W + 1 is too late
+  assert.deepStrictEqual(inOrderWindow(S - 5, S + W - 1, S, W), ok);
+  assert.deepStrictEqual(inOrderWindow(S - 5, S + W, S, W), ok);
+  assert.deepStrictEqual(inOrderWindow(S - 5, S + W + 1, S, W), no('PastWindow'));
+  // Failing two checks reports the first, in the order BeforeTarget, NotFirst, PastWindow
+  assert.deepStrictEqual(inOrderWindow(S, S + W + 1, S, W), no('NotFirst'));
+  assert.throws(() => inOrderWindow(S - 1, S + 0.5, S, W), RangeError);
+  // The real XAU update (publish 1795808657, prev 1795808656, read from the signed bytes) qualifies for exactly one t*
+  const [x] = signedUpdates(XAU_UPDATE());
+  assert.deepStrictEqual([x.publishTime, x.prevPublishTime, x.proofOk], [1_795_808_657, 1_795_808_656, true]);
+  const passes: number[] = [];
+  for (let t = x.publishTime - 60; t <= x.publishTime + 60; t++) if (inOrderWindow(x.prevPublishTime, x.publishTime, t, W).ok) passes.push(t);
+  assert.deepStrictEqual(passes, [x.publishTime]);
+  // Disjoint deadlines: execute before t* + W + 15, cancel from it
+  assert.strictEqual(EXEC_GRACE_SECS, 15);
+  assert.strictEqual(execDeadline(S, W), S + 45);
+  assert.deepStrictEqual([executable(S + 44, execDeadline(S, W)), executable(S + 45, execDeadline(S, W))], [true, false]);
+});
+
+test('target time: t* = max(t_c + lead, p_c) + min_delay with the clock ahead of, equal to and behind the feed', () => {
+  const d = DEFAULT_MIN_DELAY_SECS;
+  assert.strictEqual(d, 3);
+  // Clock ahead of the pinned feed (the usual case): t_c sets t*
+  assert.deepStrictEqual(targetTime(T, T - 5, d), { ok: true, tStar: T + 3 });
+  assert.deepStrictEqual(targetTime(T, T, d), { ok: true, tStar: T + 3 });
+  // Clock behind the feed by up to min_delay: p_c sets t*
+  assert.deepStrictEqual(targetTime(T, T + 2, d), { ok: true, tStar: T + 5 });
+  assert.deepStrictEqual(targetTime(T, T + 3, d), { ok: true, tStar: T + 6 });
+  // Behind by more: refused
+  assert.deepStrictEqual(targetTime(T, T + 4, d), { ok: false, reason: 'ClockBehindFeed', aheadSecs: 4 });
+  assert.deepStrictEqual([clockBehindFeed(T + 3, T, d), clockBehindFeed(T + 4, T, d)], [false, true]);
+  // The lead estimate (0 for now, D57 (3)) corrects the clock term only, as
+  // Market::order_target_time (market.rs target_time_anchors_on_the_later_of_clock_and_feed)
+  assert.deepStrictEqual(targetTime(T, T - 5, d, 2), { ok: true, tStar: T + 5 });
+  assert.deepStrictEqual(targetTime(1_000, 1_002, d, 4), { ok: true, tStar: 1_007 });
+  // and moves the refusal with it (market.rs clock_behind_feed_refuses_past_the_delay).
+  // order_target_time(1_000, 1_010, 4) is 1_013, but commit refuses that pair first
+  assert.deepStrictEqual(targetTime(1_000, 1_010, d, 4), { ok: false, reason: 'ClockBehindFeed', aheadSecs: 10 });
+  assert.deepStrictEqual([clockBehindFeed(1_007, 1_000, d, 4), clockBehindFeed(1_008, 1_000, d, 4)], [false, true]);
+  assert.deepStrictEqual(targetTime(1_000, 1_007, d, 4), { ok: true, tStar: 1_010 });
+  assert.deepStrictEqual(targetTime(1_000, 1_008, d, 4), { ok: false, reason: 'ClockBehindFeed', aheadSecs: 8 });
+});
+
+// An update row as the capture writes it
+const urow = (feed: string, publishTime: number, prevPublishTime: number, slot: number): UpdateRow => ({
+  kind: 'update', feed, source: 'stream', endpoint: 'http://h', recvMs: publishTime * 1000 + 800, date: null, publishTime, prevPublishTime,
+  price: '1', conf: '1', expo: -3, slot, proofOk: true, hermesPrevPublishTime: null, proofAvailableTime: publishTime + 1, msg: `${feed}:${publishTime}:${prevPublishTime}:${slot}`,
+});
+
+test('capture analyser: updates per second, the prev chain, gaps, and which updates the rule accepts', () => {
+  // Feed A: second 102 has three updates, the later two with prev = publish (refused);
+  // the update of 104 was not recorded; Pythnet then paused 35 s (past the 30 s window)
+  const A = 'aa'.repeat(32);
+  const a = [urow(A, 100, 99, 1), urow(A, 101, 100, 2), urow(A, 102, 101, 3), urow(A, 102, 102, 4), urow(A, 102, 102, 5), urow(A, 103, 102, 6), urow(A, 105, 104, 8), urow(A, 140, 105, 9), urow(A, 141, 140, 10)];
+  // Feed B: second 201 has two updates both carrying the previous second, so both qualify for t* = 201
+  const B = 'bb'.repeat(32);
+  const b = [urow(B, 200, 199, 1), urow(B, 201, 200, 2), urow(B, 201, 200, 3), urow(B, 202, 201, 4)];
+  const probeRow = (t: number, u?: UpdateRow, status = 200): CaptureRow => ({
+    kind: 'probe', feed: A, target: t, why: 'test', recvMs: 0, date: null, status,
+    ...(u ? { publishTime: u.publishTime, prevPublishTime: u.prevPublishTime, slot: u.slot, msg: u.msg } : { error: 'HTTP 404' }),
+  });
+  const rows: CaptureRow[] = [
+    ...a, a[1], ...b, { kind: 'reconnect', feed: A, recvMs: 0, why: 'test' },
+    probeRow(102, a[2]), probeRow(102, a[3]), probeRow(104, undefined, 404), probeRow(106, a[7]), probeRow(104, a[5]),
+  ];
+  const { feeds, probes } = analyse(rows, 30);
+  const fa = feeds.find((f) => f.feed === A)!;
+  assert.deepStrictEqual([fa.updates, fa.repeats, fa.badProof, fa.seconds, fa.span], [9, 1, 0, 7, { from: 100, to: 141 }]);
+  assert.deepStrictEqual(fa.perSecond, [[1, 6], [3, 1]]);
+  assert.deepStrictEqual(fa.sameSecond, { later: 2, prevEqualsPublish: 2, prevEarlier: 0, prevLater: 0 });
+  assert.deepStrictEqual(fa.chain, { compared: 8, equal: 7, missed: 1, earlier: 0, examples: [{ publishTime: 105, prevPublishTime: 104, before: 103 }] });
+  assert.deepStrictEqual(fa.gaps, { hist: [[1, 6], [35, 1]], largest: [{ prev: 105, publish: 140, secs: 35 }] });
+  // t* in (100, 141]: 104 had an update we missed; 106-109 have none within 30 s (the gap); every other t* exactly one
+  assert.deepStrictEqual(fa.window, { windowSecs: 30, targets: 41, one: 36, pastWindow: 4, missed: 1, several: 0, severalExamples: [] });
+  assert.deepStrictEqual([fa.latencyMs.p50, fa.latencyMs.max, fa.proofAvailableSecs.max, fa.dateSkewSecs.n], [800, 800, 1, 0]);
+  const fb = feeds.find((f) => f.feed === B)!;
+  assert.deepStrictEqual(fb.sameSecond, { later: 1, prevEqualsPublish: 0, prevEarlier: 1, prevLater: 0 });
+  assert.deepStrictEqual([fb.chain.equal, fb.chain.earlier], [2, 1]);
+  assert.deepStrictEqual(fb.window, {
+    windowSecs: 30, targets: 2, one: 1, pastWindow: 0, missed: 0, several: 1,
+    severalExamples: [{ tStar: 201, updates: [{ publishTime: 201, prevPublishTime: 200, slot: 2 }, { publishTime: 201, prevPublishTime: 200, slot: 3 }] }],
+  });
+  // Probes judged against the capture
+  assert.deepStrictEqual(
+    probes.map((p) => [p.target, p.status, p.relation, p.window, p.match]),
+    [
+      [102, 200, 'atOrAfter', 'ok', 'qualifying'],
+      [102, 200, 'atOrAfter', 'NotFirst', 'otherRecorded'],
+      [104, 404, undefined, undefined, undefined],
+      [106, 200, 'atOrAfter', 'PastWindow', 'otherRecorded'],
+      [104, 200, 'before', 'BeforeTarget', 'otherRecorded'],
+    ]
+  );
+  // What to probe: fixed ages, plus recorded seconds the capture can check
+  assert.deepStrictEqual(
+    probeTargets(rows, A, 1_000, [5, 60]).sort((x, y) => x.target - y.target),
+    [
+      { target: 101, why: 'a recorded second' },
+      { target: 102, why: 'a second with several updates' },
+      { target: 106, why: 'just after the largest gap' },
+      { target: 141, why: 'last recorded second' },
+      { target: 142, why: 'after the last recorded' },
+      { target: 940, why: 'age 60s' },
+      { target: 995, why: 'age 5s' },
+    ]
+  );
+  // Command line: feeds by commodity, SOL or hex; the defaults
+  const args = parseCaptureArgs(['--mode', 'poll', 'GOLD', 'SOL', `0x${A.toUpperCase()}`]);
+  assert.deepStrictEqual([args.mode, args.pollMs, args.windowSecs, args.allowUnordered, args.feeds], ['poll', 500, 30, true, [XAU, feedIdOf('SOL'), A]]);
+  assert.strictEqual(parseCaptureArgs([]).feeds.length, 5);
+  assert.throws(() => parseCaptureArgs(['--mode', 'ws']), /stream or poll/);
+  assert.throws(() => parseCaptureArgs(['PLATINUM']), /not a commodity/);
+});
+
+/** Polls `f` until it holds (5 s at most). */
+async function until(f: () => boolean): Promise<void> {
+  const end = Date.now() + 5_000;
+  while (!f()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test('capture: polls and streams the mock Hermes, times from the signed bytes; probes by timestamp', () =>
+  withMock(async (url, mock) => {
+    const pool = new HermesPool([url], 'good');
+    let next = mock.feeds.get(XAU)!.publishTime;
+    for (const mode of ['poll', 'stream'] as const) {
+      const rows: CaptureRow[] = [];
+      const updates = () => rows.filter((r): r is UpdateRow => r.kind === 'update');
+      const ac = new AbortController();
+      const run = capture({ pool, feeds: [XAU], mode, pollMs: 50, allowUnordered: true, benchmarksOnly: false, keepBinary: mode === 'poll', signal: ac.signal, write: (r) => rows.push(r) });
+      // A poll sees the current update at once; a stream only what is published after it opens
+      await until(() => (mode === 'poll' ? updates().length === 1 : mock.streamClients === 1));
+      const first = updates().length;
+      for (const k of [1, 2, 3]) {
+        next += k;
+        mock.set([{ id: XAU, price: 4200 + k, publishTime: next }]);
+        await until(() => updates().some((u) => u.publishTime === next));
+      }
+      ac.abort();
+      await run;
+      const got = updates().slice(first);
+      assert.deepStrictEqual(got.map((u) => [u.source, u.price, u.expo, u.proofOk]), [1, 2, 3].map((k) => [mode, String(4_200_000 + k * 1000), -3, true]));
+      for (let i = 1; i < got.length; i++) {
+        assert.strictEqual(got[i].prevPublishTime, got[i - 1].publishTime);
+        assert.ok(got[i].slot > got[i - 1].slot);
+      }
+      // The mock's unsigned metadata agrees with the signed message
+      assert.ok(got.every((u) => u.hermesPrevPublishTime === u.prevPublishTime && u.date !== null));
+      assert.strictEqual(got.every((u) => typeof u.binary === 'string'), mode === 'poll');
+      const s = analyse(rows).feeds[0];
+      assert.deepStrictEqual([s.chain.equal, s.chain.compared, s.perSecond], [updates().length - 1, updates().length - 1, [[1, updates().length]]]);
+      await until(() => mock.streamClients === 0);
+    }
+    // The mock answers /{t} with the newest update at or before t; before its history, 404
+    const p = await probe(pool, XAU, next - 1, 'test');
+    assert.deepStrictEqual([p.status, p.publishTime], [200, next - 3]);
+    const gone = await probe(pool, XAU, next - 3_600, 'test');
+    assert.deepStrictEqual([gone.status, gone.publishTime], [404, undefined]);
+    await assert.rejects(probe(new HermesPool([url], 'bad'), XAU, next, 'test'), HermesAuthError);
+  }));
+
+test('capture: polls and probes e2e/fake-hermes.js serving the real XAU update', async () => {
+  const { handler } = require('../e2e/fake-hermes.js') as { handler: (file: string, log?: (o: unknown) => void) => http.RequestListener };
+  const server = http.createServer(handler(path.join(__dirname, '../e2e/hermes-xau-update.json'), () => {}));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const pool = new HermesPool([url], 'test-key');
+    const rows: CaptureRow[] = [];
+    const ac = new AbortController();
+    const run = capture({ pool, feeds: [XAU], mode: 'poll', pollMs: 50, allowUnordered: true, benchmarksOnly: false, keepBinary: false, signal: ac.signal, write: (r) => rows.push(r) });
+    await until(() => rows.length > 0);
+    await new Promise((r) => setTimeout(r, 150)); // more polls: the same update, not recorded again
+    ac.abort();
+    await run;
+    // The file's parsed metadata is empty: the times come from the signed message
+    assert.deepStrictEqual(
+      rows.map((r) => r.kind === 'update' && [r.publishTime, r.prevPublishTime, r.hermesPrevPublishTime, r.price]),
+      [[1_795_808_657, 1_795_808_656, null, '3652722']]
+    );
+    const P = 1_795_808_657;
+    for (const [t, why] of [[P, 'its second'], [P + 1, 'after it'], [P - 1, 'before it']] as const) rows.push(await probe(pool, XAU, t, why));
+    assert.deepStrictEqual(
+      analyse(rows).probes.map((p) => [p.target, p.status, p.window, p.match]),
+      [[P, 200, 'ok', 'qualifying'], [P + 1, 404, undefined, undefined], [P - 1, 200, 'NotFirst', 'otherRecorded']]
+    );
+    await assert.rejects(probe(new HermesPool([url], 'wrong'), XAU, P, 'test'), HermesAuthError);
+  } finally {
+    server.close();
+  }
+});
+
+test('clock lag: the update a push transaction carries, written or skipped, and the lag summary', () => {
+  // A push of the real XAU update (D54's mainnet transaction 3KauDfaS…: update_price_feed, then the Receiver's post_update CPI)
+  assert.deepStrictEqual([UPDATE_PRICE_FEED.discriminator.toString('hex'), POST_UPDATE.discriminator.toString('hex')], ['1c095d965699bc73', '855fcfaf0b4f762c']);
+  const { updates } = A.decodeAccumulatorUpdate(Buffer.from(XAU_UPDATE(), 'base64'));
+  const { message, proof } = updates[0];
+  const u32 = (n: number) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  const params = Buffer.concat([u32(message.length), message, u32(proof.length), ...proof, Buffer.from([0])]);
+  const push = Buffer.concat([UPDATE_PRICE_FEED.discriminator, params, Buffer.from([0, 0]), Buffer.from(XAU, 'hex')]);
+  const post = Buffer.concat([POST_UPDATE.discriminator, params]);
+  const PUSH_ORACLE = 'pyt2F414BA6dPttK6RddPZUdHfapoBN24GL5wbrPCou';
+  const programs = { pushOracle: PUSH_ORACLE, receiver: RECEIVER.toBase58() };
+  const keys = ['payer', RECEIVER.toBase58(), 'encodedVaa', 'config', 'treasury', FEED.toBase58(), '11111111111111111111111111111111', PUSH_ORACLE];
+  const tx = (inner: boolean, loaded = false): RpcTransaction => {
+    // A version-1 transaction may load the feed account from a lookup table: its index is then past the static keys
+    const k = loaded ? keys.filter((x) => x !== FEED.toBase58()) : keys;
+    const feedIx = loaded ? k.length : 5;
+    const at = (name: string) => (name === FEED.toBase58() ? feedIx : k.indexOf(name));
+    return {
+      slot: 474_671_983,
+      blockTime: 1_795_808_658,
+      transaction: {
+        signatures: ['sig'],
+        message: { accountKeys: k, instructions: [{ programIdIndex: at(PUSH_ORACLE), accounts: [0, 1, 2, 3, 4, feedIx, at('11111111111111111111111111111111')], data: bs58.encode(push) }] },
+      },
+      meta: {
+        err: null,
+        loadedAddresses: { writable: loaded ? [FEED.toBase58()] : [], readonly: [] },
+        innerInstructions: inner ? [{ index: 0, instructions: [{ programIdIndex: 1, accounts: [0, 2, 3, 4, feedIx, at('11111111111111111111111111111111'), feedIx], data: bs58.encode(post) }] }] : [],
+      },
+    };
+  };
+  const want = { feed: XAU, publishTime: 1_795_808_657, prevPublishTime: 1_795_808_656, price: '3652722', expo: -3 };
+  assert.deepStrictEqual(updateIn(tx(true), FEED.toBase58(), programs), { ...want, written: true });
+  assert.deepStrictEqual(updateIn(tx(true, true), FEED.toBase58(), programs), { ...want, written: true });
+  // The push oracle skipped it (not newer): no Receiver write, the instruction still carries the message
+  assert.deepStrictEqual(updateIn(tx(false), FEED.toBase58(), programs), { ...want, written: false });
+  assert.strictEqual(updateIn(tx(true), MINT.toBase58(), programs), null);
+  assert.strictEqual(updateIn(tx(true), FEED.toBase58(), { ...programs, pushOracle: 'other', receiver: 'other' }), null);
+  // Lags 1, 2, 3 and -1 (published a second after the cluster clock's time)
+  const lr = (lagSecs: number, blockTime: number, written = true): LagRow => ({ ...want, written, signature: `s${lagSecs}`, slot: 1, blockTime, publishTime: blockTime - lagSecs, prevPublishTime: blockTime - lagSecs - 1, lagSecs });
+  const h = Date.UTC(2026, 11, 5, 13) / 1000;
+  const s = summariseLag('acct', [lr(1, h), lr(2, h + 10), lr(-1, h + 3_600, false), lr(3, h + 3_610)]);
+  assert.deepStrictEqual([s.rows, s.written, s.skipped, s.span!.secs], [4, 3, 1, 3_610]);
+  assert.deepStrictEqual([s.lagSecs.min, s.lagSecs.p50, s.lagSecs.max], [-1, 1, 3]);
+  assert.deepStrictEqual(s.hist, [[-1, 1], [1, 1], [2, 1], [3, 1]]);
+  assert.deepStrictEqual(s.clockBehind, { count: 1, maxSecs: 1, worst: [{ signature: 's-1', slot: 1, blockTime: h + 3_600, publishTime: h + 3_601, lagSecs: -1 }] });
+  assert.deepStrictEqual(s.byHour, [{ hour: '2026-12-05T13', n: 2, min: 1, p50: 1, max: 2 }, { hour: '2026-12-05T14', n: 2, min: -1, p50: -1, max: 3 }]);
+  assert.deepStrictEqual(s.pythnetGapSecs, [[1, 4]]);
 });
 
 (async () => {

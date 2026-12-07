@@ -33,7 +33,11 @@ pub struct Market {
     // Insurance fund
     pub insurance_fund: u64,            // Accumulated from liquidations
 
-    // Counters
+    // Counters. Statistics, not nonces: `total_positions` counts filled
+    // house opens. open_position still seeds its Position PDA with it until
+    // it is removed; order-born positions are seeded by
+    // `UserAccount.order_nonce` under `PendingOrder::POSITION_SEED`
+    // (docs/lp-pool.md D57 (12)).
     pub total_positions: u64,
     pub total_trades: u64,
 
@@ -63,7 +67,64 @@ pub struct Market {
     pub pending_price_feed: Pubkey,           // 359
     pub pending_feed_id: [u8; 32],            // 391
     pub pending_oracle_at: i64,               // 423  when the pending feed may be applied; 0 = none
+
+    // Delayed orders (docs/lp-pool.md D57), appended at 431..492. Unlike the
+    // risk controls above, the four params are never set to zero:
+    // initialize_market writes the DEFAULT_* constants and
+    // update_market_config treats 0 as "keep". A 0 occurs only on a
+    // `Default`-built or patched market (unit tests, the sim); min_delay(),
+    // publish_window() and liq_max_age() read it as the default, while a
+    // keeper_fee of 0 means no fee.
+    pub min_delay_secs: u32,                  // 431  t* = max(clock, pinned publish_time) + this
+    pub publish_window_secs: u32,             // 435  a qualifying update has publish_time <= t* + this
+    pub keeper_fee: u64,                      // 439  collateral base units; each order snapshots it at commit
+    pub liq_max_age_secs: u32,                // 447  oldest pinned price liquidate and adl accept
+    pub paused_at: i64,                       // 451  last false -> true change of is_paused; 0 = never
+    // Reservations of pending orders (cap option A, D57 (1)): OI and net
+    // cap headroom taken at commit, released at execute or cancel
+    pub pending_long_oi: u64,                 // 459
+    pub pending_short_oi: u64,                // 467
+    pub pending_buy_size: u64,                // 475
+    pub pending_sell_size: u64,               // 483
+    pub conf_adverse_fill: bool,              // 491  fill at price ± conf against the trader (D57 (6))
 }
+
+// Delayed-order parameters (docs/lp-pool.md D57 (2)-(6)): what
+// initialize_market writes, and the bounds update_market_config enforces on
+// a non-zero value.
+
+/// D57 (3): wall time minus the cluster clock measured at most 1.01 s on
+/// mainnet, and a pro feed's clock minus publish time at most 5 s. A clock
+/// lagging wall time by more than this is a documented residual.
+pub const DEFAULT_MIN_DELAY_SECS: u32 = 3;
+/// Never 0: with `min_delay` 0 the pinned update itself qualifies, and its
+/// price is known at commit.
+pub const MIN_MIN_DELAY_SECS: u32 = 1;
+pub const MAX_MIN_DELAY_SECS: u32 = 30;
+
+/// D57 (4). Also `publish_window_secs + EXEC_GRACE_SECS < funding_interval`,
+/// so at most one funding crank falls between t* and the execution.
+pub const DEFAULT_PUBLISH_WINDOW_SECS: u32 = 30;
+pub const MIN_PUBLISH_WINDOW_SECS: u32 = 5;
+pub const MAX_PUBLISH_WINDOW_SECS: u32 = 40;
+
+/// D57 (5): 0.10 USDC at 6 decimals, flat per order; at most 5 USDC.
+pub const DEFAULT_KEEPER_FEE: u64 = 100_000;
+/// The smallest fee update_market_config can set: it reads 0 as "keep",
+/// like the other three params, so a market cannot be made fee-free
+/// through it. D57 (5) gives only the maximum.
+pub const MIN_KEEPER_FEE: u64 = 1;
+pub const MAX_KEEPER_FEE: u64 = 5_000_000;
+
+/// D57 (2): above the pusher's 5 s default heartbeat (at most 10 s); the
+/// pinned account's on-chain age reached 8.9 s in D56's live run.
+pub const DEFAULT_LIQ_MAX_AGE_SECS: u32 = 15;
+pub const MIN_LIQ_MAX_AGE_SECS: u32 = 1;
+/// `MAX_PRICE_AGE_SECS` (60), the bound every other read uses.
+pub const MAX_LIQ_MAX_AGE_SECS: u32 = crate::price::MAX_PRICE_AGE_SECS as u32;
+
+/// D57 (6): off until the step-0 capture shows several prices per second.
+pub const DEFAULT_CONF_ADVERSE_FILL: bool = false;
 
 impl Market {
     pub const LEN: usize = 8 +  // discriminator
@@ -104,7 +165,17 @@ impl Market {
         32 +  // pending_price_feed
         32 +  // pending_feed_id
         8 +   // pending_oracle_at
-        3;    // padding for future use
+        4 +   // min_delay_secs
+        4 +   // publish_window_secs
+        8 +   // keeper_fee
+        4 +   // liq_max_age_secs
+        8 +   // paused_at
+        8 +   // pending_long_oi
+        8 +   // pending_short_oi
+        8 +   // pending_buy_size
+        8 +   // pending_sell_size
+        1 +   // conf_adverse_fill
+        32;   // padding for future use (e.g. a sticky feed lead estimate, D57 (3))
 
     /// Convert commodity bytes to string
     pub fn commodity_str(&self) -> String {
@@ -215,6 +286,78 @@ impl Market {
     pub fn liquidation_reward_target(&self, notional: u64, mmr: u32) -> u64 {
         let reward = (notional as u128) * mmr as u128 * self.liquidation_fee as u128 / 100_000_000;
         reward.min(u64::MAX as u128) as u64
+    }
+
+    /// Whether a pending open or LP deposit committed at `committed_at` is
+    /// cancelled, with no fee, by a pause (docs/lp-pool.md D57): the market
+    /// is paused now, or was paused at or after the commit, even if it has
+    /// been unpaused since. Execution then never depends on when an executor
+    /// chose to act around an unpause. `paused_at == 0` means never paused.
+    pub fn pause_cancels(&self, committed_at: i64) -> bool {
+        self.is_paused || (self.paused_at != 0 && self.paused_at >= committed_at)
+    }
+
+    /// Oldest pinned price liquidate and adl accept, in seconds (D57 (2)).
+    /// 0 occurs only on a `Default`-built market (initialize_market writes
+    /// the default and update_market_config keeps the value on 0) and reads
+    /// as the default, as in min_delay() and publish_window().
+    pub fn liq_max_age(&self) -> u64 {
+        if self.liq_max_age_secs == 0 {
+            DEFAULT_LIQ_MAX_AGE_SECS as u64
+        } else {
+            self.liq_max_age_secs as u64
+        }
+    }
+
+    /// `min_delay_secs`, with 0 read as the default. With a delay of 0, t*
+    /// would be the pinned update's own publish time, so that update would
+    /// qualify and its price would be known at commit.
+    pub fn min_delay(&self) -> i64 {
+        if self.min_delay_secs == 0 {
+            DEFAULT_MIN_DELAY_SECS as i64
+        } else {
+            self.min_delay_secs as i64
+        }
+    }
+
+    /// `publish_window_secs`, with 0 read as the default, like min_delay().
+    pub fn publish_window(&self) -> i64 {
+        if self.publish_window_secs == 0 {
+            DEFAULT_PUBLISH_WINDOW_SECS as i64
+        } else {
+            self.publish_window_secs as i64
+        }
+    }
+
+    /// An order's target time `t* = max(t_c + lead, p_c) + min_delay()`:
+    /// `committed_at` is the clock at commit (t_c) and `anchor_publish_time`
+    /// the pinned feed's publish time then (p_c), so a lagging clock cannot
+    /// pull t* into the past. `lead_secs` is an estimate of how far the
+    /// clock lags; 0 for now (D57 (3)), a parameter so a sticky estimate can
+    /// be added without changing callers. `None` on overflow.
+    pub fn order_target_time(&self, committed_at: i64, anchor_publish_time: i64, lead_secs: i64) -> Option<i64> {
+        committed_at
+            .checked_add(lead_secs)?
+            .max(anchor_publish_time)
+            .checked_add(self.min_delay())
+    }
+
+    /// commit's ClockBehindFeed refusal: the pinned feed is ahead of the
+    /// lead-corrected clock by more than the delay,
+    /// `p_c - (t_c + lead) > min_delay()`. The lead moves the refusal as it
+    /// moves t*'s clock term, so an estimate that already covers the lag
+    /// does not refuse. With the lead at 0 (D57 (3)) this is
+    /// `p_c - t_c > min_delay`. In i128, so no input overflows.
+    pub fn clock_behind_feed(&self, committed_at: i64, anchor_publish_time: i64, lead_secs: i64) -> bool {
+        anchor_publish_time as i128 - (committed_at as i128 + lead_secs as i128) > self.min_delay() as i128
+    }
+
+    /// `exec_deadline = t* + publish_window() + EXEC_GRACE_SECS`, written
+    /// to the order at commit. `None` on overflow.
+    pub fn order_exec_deadline(&self, target_time: i64) -> Option<i64> {
+        target_time
+            .checked_add(self.publish_window())?
+            .checked_add(crate::state::EXEC_GRACE_SECS)
     }
 }
 
@@ -330,13 +473,14 @@ mod tests {
         );
     }
 
-    /// D47 appended the oracle fields: 298 -> 434 (pre-launch, no deployed
-    /// markets to migrate). Still `8 + serialized + 3` padding bytes.
+    /// D47 appended the oracle fields: 298 -> 434; D57 the delayed-order
+    /// fields: 434 -> 524 (pre-launch, no deployed markets to migrate).
+    /// `8 + serialized + 32` padding bytes.
     #[test]
-    fn account_size_includes_the_oracle_fields() {
-        assert_eq!(Market::LEN, 434);
+    fn account_size_includes_the_order_fields() {
+        assert_eq!(Market::LEN, 524);
         let serialized = anchor_lang::prelude::borsh::to_vec(&Market::default()).unwrap().len();
-        assert_eq!(8 + serialized + 3, Market::LEN);
+        assert_eq!(8 + serialized + 32, Market::LEN);
     }
 
     /// docs/lp-pool.md D47: the oracle fields follow `settled_at`, at
@@ -368,7 +512,156 @@ mod tests {
         assert_eq!(&b[359..391], &[4; 32]);
         assert_eq!(&b[391..423], &[5; 32]);
         assert_eq!(&b[423..431], &(-7i64).to_le_bytes());
-        assert_eq!(b.len() + 3, Market::LEN);
+        // The D57 fields follow (order_fields_are_appended)
+        assert_eq!(b.len() + 32, Market::LEN);
+    }
+
+    /// docs/lp-pool.md D57: the delayed-order fields follow
+    /// `pending_oracle_at`, at 431..492; every earlier offset is unchanged
+    /// (the price-pusher, frontend, SDK and keeper read 40, 104, 136, 168,
+    /// 176, 241, 267, 287, 295, 327 and 423).
+    #[test]
+    fn order_fields_are_appended() {
+        use anchor_lang::AccountSerialize;
+        let m = Market {
+            vault: Pubkey::new_from_array([9; 32]),
+            pyth_price_feed: Pubkey::new_from_array([1; 32]),
+            long_open_interest: 0x0102,
+            short_open_interest: 0x0304,
+            is_paused: true,
+            settlement_price: 0x0506,
+            settled_at: -3,
+            pyth_feed_id: [2; 32],
+            oracle_program: Pubkey::new_from_array([3; 32]),
+            pending_oracle_at: -7,
+            min_delay_secs: 0x0a0b_0c0d,
+            publish_window_secs: 0x1a1b_1c1d,
+            keeper_fee: 0x0800_0000_0000_0001,
+            liq_max_age_secs: 0x2a2b_2c2d,
+            paused_at: -0x0800_0000_0000_0002,
+            pending_long_oi: 0x0800_0000_0000_0003,
+            pending_short_oi: 0x0800_0000_0000_0004,
+            pending_buy_size: 0x0800_0000_0000_0005,
+            pending_sell_size: 0x0800_0000_0000_0006,
+            conf_adverse_fill: true,
+            ..Default::default()
+        };
+        let mut b = Vec::new();
+        m.try_serialize(&mut b).unwrap();
+        // Earlier offsets
+        assert_eq!(&b[72..104], &[9; 32]);
+        assert_eq!(&b[104..136], &[1; 32]);
+        assert_eq!(&b[168..176], &0x0102u64.to_le_bytes());
+        assert_eq!(&b[176..184], &0x0304u64.to_le_bytes());
+        assert_eq!(b[241], 1);
+        assert_eq!(&b[267..275], &0x0506u64.to_le_bytes());
+        assert_eq!(&b[287..295], &(-3i64).to_le_bytes());
+        assert_eq!(&b[295..327], &[2; 32]);
+        assert_eq!(&b[327..359], &[3; 32]);
+        assert_eq!(&b[423..431], &(-7i64).to_le_bytes());
+        // Appended
+        assert_eq!(&b[431..435], &0x0a0b_0c0du32.to_le_bytes());
+        assert_eq!(&b[435..439], &0x1a1b_1c1du32.to_le_bytes());
+        assert_eq!(&b[439..447], &0x0800_0000_0000_0001u64.to_le_bytes());
+        assert_eq!(&b[447..451], &0x2a2b_2c2du32.to_le_bytes());
+        assert_eq!(&b[451..459], &(-0x0800_0000_0000_0002i64).to_le_bytes());
+        assert_eq!(&b[459..467], &0x0800_0000_0000_0003u64.to_le_bytes());
+        assert_eq!(&b[467..475], &0x0800_0000_0000_0004u64.to_le_bytes());
+        assert_eq!(&b[475..483], &0x0800_0000_0000_0005u64.to_le_bytes());
+        assert_eq!(&b[483..491], &0x0800_0000_0000_0006u64.to_le_bytes());
+        assert_eq!(b[491], 1);
+        assert_eq!(b.len(), 492);
+        assert_eq!(b.len() + 32, Market::LEN);
+    }
+
+    #[test]
+    fn order_param_defaults_are_within_bounds() {
+        assert!((MIN_MIN_DELAY_SECS..=MAX_MIN_DELAY_SECS).contains(&DEFAULT_MIN_DELAY_SECS));
+        assert!((MIN_PUBLISH_WINDOW_SECS..=MAX_PUBLISH_WINDOW_SECS).contains(&DEFAULT_PUBLISH_WINDOW_SECS));
+        assert!((MIN_KEEPER_FEE..=MAX_KEEPER_FEE).contains(&DEFAULT_KEEPER_FEE));
+        assert!((MIN_LIQ_MAX_AGE_SECS..=MAX_LIQ_MAX_AGE_SECS).contains(&DEFAULT_LIQ_MAX_AGE_SECS));
+        assert_eq!(MAX_LIQ_MAX_AGE_SECS as u64, crate::price::MAX_PRICE_AGE_SECS);
+        assert_eq!(
+            (DEFAULT_MIN_DELAY_SECS, DEFAULT_PUBLISH_WINDOW_SECS, DEFAULT_KEEPER_FEE, DEFAULT_LIQ_MAX_AGE_SECS, DEFAULT_CONF_ADVERSE_FILL),
+            (3, 30, 100_000, 15, false)
+        );
+        // The widest window plus the grace fits in the shortest funding
+        // interval initialize_market accepts, so the config rule
+        // `window + grace < funding_interval` holds on every market
+        assert!(MAX_PUBLISH_WINDOW_SECS as i64 + crate::state::EXEC_GRACE_SECS < crate::instructions::MIN_FUNDING_INTERVAL);
+    }
+
+    /// A pause at or after the commit cancels, even once unpaused; a pause
+    /// lifted before the commit does not. Same second: a pause at S cancels
+    /// an order committed at S.
+    #[test]
+    fn pause_cancels_orders_committed_before_the_last_pause() {
+        let m = Market { paused_at: 1_000, ..Default::default() };
+        assert!(m.pause_cancels(999));
+        assert!(m.pause_cancels(1_000));
+        assert!(!m.pause_cancels(1_001));
+        let paused = Market { is_paused: true, ..m.clone() };
+        assert!(paused.pause_cancels(1_001));
+        // Never paused
+        assert!(!Market::default().pause_cancels(0));
+        assert!(!Market::default().pause_cancels(1_000));
+    }
+
+    #[test]
+    fn liq_max_age_reads_zero_as_the_default() {
+        assert_eq!(Market::default().liq_max_age(), 15);
+        assert_eq!(Market { liq_max_age_secs: 7, ..Default::default() }.liq_max_age(), 7);
+    }
+
+    /// A `Default`-built market has min_delay_secs 0: t* must still be
+    /// `min_delay` past the pinned update, never the update itself.
+    #[test]
+    fn order_timing_reads_zero_as_the_default() {
+        let m = Market::default();
+        assert_eq!((m.min_delay(), m.publish_window()), (3, 30));
+        assert_eq!(m.order_target_time(1_000, 990, 0), Some(1_003));
+        assert_eq!(m.order_target_time(1_000, 1_002, 0), Some(1_005));
+        assert_eq!(m.order_exec_deadline(1_003), Some(1_003 + 30 + crate::state::EXEC_GRACE_SECS));
+        assert!(!m.clock_behind_feed(1_000, 1_003, 0) && m.clock_behind_feed(1_000, 1_004, 0));
+        let set = Market { min_delay_secs: 1, publish_window_secs: 5, ..Default::default() };
+        assert_eq!((set.min_delay(), set.publish_window()), (1, 5));
+        assert_eq!(set.order_target_time(1_000, 990, 0), Some(1_001));
+        assert_eq!(set.order_exec_deadline(1_001), Some(1_001 + 5 + 15));
+        assert_eq!(set.order_exec_deadline(i64::MAX - 19), None);
+    }
+
+    /// ClockBehindFeed at `p_c - (t_c + lead) == min_delay` is accepted and
+    /// one more is refused; the lead moves the line with t*'s clock term.
+    #[test]
+    fn clock_behind_feed_refuses_past_the_delay() {
+        let m = Market { min_delay_secs: 3, ..Default::default() };
+        assert!(!m.clock_behind_feed(1_000, 1_003, 0));
+        assert!(m.clock_behind_feed(1_000, 1_004, 0));
+        // Clock ahead of the feed, or a very stale feed
+        assert!(!m.clock_behind_feed(1_000, 990, 0));
+        assert!(!m.clock_behind_feed(1_000, 0, 0));
+        // A lead of 4: the line is at p_c - t_c = 7
+        assert!(!m.clock_behind_feed(1_000, 1_007, 4));
+        assert!(m.clock_behind_feed(1_000, 1_008, 4));
+        // No overflow at the extremes
+        assert!(m.clock_behind_feed(i64::MIN, i64::MAX, 0));
+        assert!(!m.clock_behind_feed(i64::MAX, i64::MIN, i64::MAX));
+    }
+
+    #[test]
+    fn target_time_anchors_on_the_later_of_clock_and_feed() {
+        let m = Market { min_delay_secs: 3, ..Default::default() };
+        // Clock ahead of the feed, behind it, equal
+        assert_eq!(m.order_target_time(1_000, 990, 0), Some(1_003));
+        assert_eq!(m.order_target_time(1_000, 1_002, 0), Some(1_005));
+        assert_eq!(m.order_target_time(1_000, 1_000, 0), Some(1_003));
+        // A lead estimate moves the clock term only
+        assert_eq!(m.order_target_time(1_000, 1_002, 4), Some(1_007));
+        assert_eq!(m.order_target_time(1_000, 1_010, 4), Some(1_013));
+        // Overflow
+        assert_eq!(m.order_target_time(i64::MAX - 2, 0, 0), None);
+        assert_eq!(m.order_target_time(0, i64::MAX, 0), None);
+        assert_eq!(m.order_target_time(i64::MAX, 0, 1), None);
     }
 
     /// docs/lp-pool.md §1.1: `funding_carry_secs` is appended after
@@ -383,8 +676,9 @@ mod tests {
         assert_eq!(&b[283..287], &0x0a0b_0c0du32.to_le_bytes());
         // settled_at (docs/lp-pool.md §0 D35) follows at 287..295
         assert_eq!(&b[287..295], &(-3i64).to_le_bytes());
-        // The D47 oracle fields follow (oracle_fields_are_appended)
-        assert_eq!(b.len(), 431);
+        // The D47 oracle fields and the D57 order fields follow
+        // (oracle_fields_are_appended, order_fields_are_appended)
+        assert_eq!(b.len(), 492);
     }
 
     #[test]

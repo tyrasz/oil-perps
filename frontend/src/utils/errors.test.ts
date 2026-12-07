@@ -28,6 +28,11 @@ describe('program error table', () => {
     expect(errorName(6000)).toBe('MarketPaused');
     expect(errorName(6092)).toBe('ProfitCloseQuiet');
     expect(errorCode('PoolExposureLimit')).toBe(6053);
+    // Delayed orders (D57), pinned by perps-core's error_codes_are_pinned
+    expect(errorName(6097)).toBe('OrderNotReady');
+    expect(errorCode('PriceOutsideOrderWindow')).toBe(6100);
+    expect(errorName(6111)).toBe('InvalidOrderParams');
+    expect(errorName(6112)).toBeUndefined();
     expect(errorName(5999)).toBeUndefined();
   });
 });

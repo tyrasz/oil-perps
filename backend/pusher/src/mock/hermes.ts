@@ -11,6 +11,9 @@
 //   GET  /v2/updates/price/latest?ids[]=..&encoding=base64|hex&parsed=true
 //   GET  /v2/updates/price/<publish_time>?ids[]=..   the newest slot with each
 //        feed published at or before that time (an OLDER update, for tests)
+//   GET  /v2/updates/price/stream?ids[]=..&encoding=base64&parsed=true
+//        server-sent events: each new slot carrying any of the ids, as it is
+//        published (nothing on connect), for src/capture.ts
 //   GET  /v2/price_feeds                              catalog (no key, as Hermes)
 // The /v2/updates routes need `Authorization: Bearer <api key>` when
 // --api-key is set (401 otherwise, as Hermes since 2026-08-26).
@@ -61,6 +64,7 @@ export class MockHermes {
   private slotNo = 1_000_000n;
   private sequence = 1n;
   private failNext = { status: 0, count: 0 };
+  private streams = new Set<{ ids: string[]; enc: string; parsed: boolean; res: http.ServerResponse }>();
   requests = 0;
   unauthorized = 0;
 
@@ -89,7 +93,43 @@ export class MockHermes {
     const slot: Slot = { slot: this.slotNo - 1n, vaa, updates: new Map(msgs.map((m, i) => [m.feedId.toString('hex'), { msg: m, update: updates[i] }])) };
     this.slots.push(slot);
     if (this.slots.length > (this.o.history ?? 600)) this.slots.shift();
+    for (const s of this.streams) {
+      const ids = s.ids.filter((id) => slot.updates.has(id));
+      if (ids.length) s.res.write(`data: ${JSON.stringify(this.body(this.encodeSlot(slot, ids), s.enc, s.parsed))}\n\n`);
+    }
     return slot;
+  }
+
+  /** Stream clients connected now. */
+  get streamClients(): number {
+    return this.streams.size;
+  }
+
+  /** End every stream, so the server can close. */
+  endStreams(): void {
+    for (const s of this.streams) s.res.end();
+    this.streams.clear();
+  }
+
+  /** One accumulator update with `ids`' messages from slot `s`, and their parsed form. */
+  private encodeSlot(s: Slot, ids: string[]): { binary: Buffer[]; parsed: unknown[] } {
+    const parsed = ids.map((id) => {
+      const m = s.updates.get(id)!.msg;
+      const p = { price: m.price.toString(), conf: m.conf.toString(), expo: m.exponent, publish_time: m.publishTime };
+      return {
+        id,
+        price: p,
+        ema_price: { ...p, price: m.emaPrice.toString(), conf: m.emaConf.toString() },
+        metadata: { slot: Number(s.slot), proof_available_time: m.publishTime, prev_publish_time: m.prevPublishTime },
+      };
+    });
+    return { binary: [encodeAccumulatorUpdate(s.vaa, ids.map((id) => s.updates.get(id)!.update))], parsed };
+  }
+
+  private body(u: { binary: Buffer[]; parsed: unknown[] }, enc: string, parsed: boolean): Record<string, unknown> {
+    const out: Record<string, unknown> = { binary: { encoding: enc, data: u.binary.map((b) => b.toString(enc === 'base64' ? 'base64' : 'hex')) } };
+    if (parsed) out.parsed = u.parsed;
+    return out;
   }
 
   /** Set feeds (price as a number in units) and publish a slot. A publish time not after the last is moved to last + 1. */
@@ -125,17 +165,9 @@ export class MockHermes {
     const binary: Buffer[] = [];
     const parsed: unknown[] = [];
     for (const [s, sids] of bySlot) {
-      binary.push(encodeAccumulatorUpdate(s.vaa, sids.map((id) => s.updates.get(id)!.update)));
-      for (const id of sids) {
-        const m = s.updates.get(id)!.msg;
-        const p = { price: m.price.toString(), conf: m.conf.toString(), expo: m.exponent, publish_time: m.publishTime };
-        parsed.push({
-          id,
-          price: p,
-          ema_price: { ...p, price: m.emaPrice.toString(), conf: m.emaConf.toString() },
-          metadata: { slot: Number(s.slot), proof_available_time: m.publishTime, prev_publish_time: m.prevPublishTime },
-        });
-      }
+      const u = this.encodeSlot(s, sids);
+      binary.push(...u.binary);
+      parsed.push(...u.parsed);
     }
     return { binary, parsed };
   }
@@ -179,7 +211,7 @@ export class MockHermes {
         if (url.pathname === '/v2/price_feeds') {
           return reply(200, [...this.feeds.keys()].map((id) => ({ id, attributes: { asset_type: 'Mock', symbol: `MOCK.${id.slice(0, 6)}` } })));
         }
-        const m = url.pathname.match(/^\/v2\/updates\/price\/(latest|\d+)$/);
+        const m = url.pathname.match(/^\/v2\/updates\/price\/(latest|stream|\d+)$/);
         if (!m) return reply(404, 'not found');
         this.requests++;
         if (this.o.apiKey && req.headers.authorization !== `Bearer ${this.o.apiKey}`) {
@@ -193,10 +225,17 @@ export class MockHermes {
         const ids = url.searchParams.getAll('ids[]').map(norm);
         if (!ids.length) return reply(400, 'ids[] required');
         const enc = url.searchParams.get('encoding') ?? 'hex';
-        const { binary, parsed } = this.updateFor(ids, m[1] === 'latest' ? undefined : Number(m[1]));
-        const out: Record<string, unknown> = { binary: { encoding: enc, data: binary.map((b) => b.toString(enc === 'base64' ? 'base64' : 'hex')) } };
-        if (url.searchParams.get('parsed') !== 'false') out.parsed = parsed;
-        reply(200, out);
+        if (m[1] === 'stream') {
+          const unknown = ids.find((id) => !this.feeds.has(id));
+          if (unknown) return reply(404, `Price ids not found: ${unknown}`);
+          const s = { ids, enc, parsed: url.searchParams.get('parsed') !== 'false', res };
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+          res.flushHeaders();
+          this.streams.add(s);
+          res.on('close', () => this.streams.delete(s));
+          return;
+        }
+        reply(200, this.body(this.updateFor(ids, m[1] === 'latest' ? undefined : Number(m[1])), enc, url.searchParams.get('parsed') !== 'false'));
       } catch (e) {
         const err = e as Error & { status?: number };
         reply(err.status ?? 500, err.message);
@@ -249,6 +288,7 @@ if (require.main === module) {
   }
   const stop = () => {
     if (timer) clearInterval(timer);
+    mock.endStreams();
     server.close(() => process.exit(0));
   };
   process.on('SIGTERM', stop);

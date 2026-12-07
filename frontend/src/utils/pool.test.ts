@@ -10,11 +10,15 @@ import {
   decodeMarket,
   decodePoolParams,
   depositShares,
+  encodeMarketConfigParams,
   encodePoolParams,
   houseQuote,
   liquidationStage,
   lpGates,
   marketConfigParams,
+  MAX_KEEPER_FEE,
+  ORDER_PARAM_BOUNDS,
+  orderConfigProblems,
   poolStatus,
   proposalTimelock,
   neutralPoolParams,
@@ -34,6 +38,7 @@ import {
   type MarketState,
 } from './pool';
 import { SCHEDULE_CME_GLOBEX, openSecondsBetween } from './session';
+import perpsCoreIdl from '../idl/perps_core.json';
 import { EMPTY_POOL_STATE } from './poolMath';
 
 const C6 = 1_000_000n;
@@ -74,6 +79,14 @@ describe('decoding', () => {
     expect(big(undefined)).toBe(0n);
     const m = decodeMarket({ longOpenInterest: bn('5'), isPaused: true, fundingCarrySecs: 17 });
     expect([m.longOpenInterest, m.isPaused, m.fundingCarrySecs, m.settledAt]).toEqual([5n, true, 17, 0n]);
+    // Delayed-order fields (D57), absent with an older IDL
+    expect([m.minDelaySecs, m.publishWindowSecs, m.keeperFee, m.liqMaxAgeSecs, m.pausedAt, m.confAdverseFill]).toEqual([0, 0, 0n, 0, 0n, false]);
+    const d = decodeMarket({
+      minDelaySecs: 3, publishWindowSecs: 30, keeperFee: bn('100000'), liqMaxAgeSecs: 15, pausedAt: bn('-2'),
+      pendingLongOi: bn('4'), pendingShortOi: bn('5'), pendingBuySize: bn('6'), pendingSellSize: bn('7'), confAdverseFill: true,
+    });
+    expect([d.minDelaySecs, d.publishWindowSecs, d.keeperFee, d.liqMaxAgeSecs, d.pausedAt]).toEqual([3, 30, 100_000n, 15, -2n]);
+    expect([d.pendingLongOi, d.pendingShortOi, d.pendingBuySize, d.pendingSellSize, d.confAdverseFill]).toEqual([4n, 5n, 6n, 7n, true]);
     const p = decodeLpPool({ cash: bn('9'), shortFundingSum: bn('-12'), params: { skewScale: bn('3'), openFeeBps: 5 } });
     expect([p.cash, p.shortFundingSum, p.params.skewScale, p.params.openFeeBps, p.pendingParams.kNetBps]).toEqual([9n, -12n, 3n, 5n, 0n]);
   });
@@ -460,8 +473,8 @@ describe('LP flows', () => {
 });
 
 describe('admin helpers', () => {
-  it('keeps every market config field and leaves max OI alone unless set', () => {
-    const m = { ...oil, isPaused: true, minOraclePrice: 5n, maxConfidenceBps: 200 };
+  it('keeps every market config field and leaves max OI and the order params alone unless set', () => {
+    const m = { ...oil, isPaused: true, minOraclePrice: 5n, maxConfidenceBps: 200, minDelaySecs: 3, keeperFee: 100_000n, confAdverseFill: true };
     expect(marketConfigParams(m)).toEqual({
       isPaused: true,
       sessionSchedule: SCHEDULE_CME_GLOBEX,
@@ -471,8 +484,56 @@ describe('admin helpers', () => {
       maxConfidenceBps: 200,
       minOraclePrice: 5n,
       maxOpenInterest: 0n,
+      // 0 keeps (D57); conf_adverse_fill is written on every call, so it is the market's
+      minDelaySecs: 0,
+      publishWindowSecs: 0,
+      keeperFee: 0n,
+      liqMaxAgeSecs: 0,
+      confAdverseFill: true,
     });
     expect(marketConfigParams(m, { maxOpenInterest: 7n, isPaused: false })).toMatchObject({ maxOpenInterest: 7n, isPaused: false });
+    expect(marketConfigParams(m, { keeperFee: 250_000n, confAdverseFill: false })).toMatchObject({ keeperFee: 250_000n, confAdverseFill: false });
+  });
+
+  it('encodes the u64 config fields for Anchor and keeps the rest', () => {
+    const p = marketConfigParams(oil, { minOraclePrice: 5n, maxOpenInterest: 6n, keeperFee: 7n, minDelaySecs: 4 });
+    const enc = encodeMarketConfigParams(p, (x) => `bn:${x}`);
+    expect([enc.minOraclePrice, enc.maxOpenInterest, enc.keeperFee]).toEqual(['bn:5', 'bn:6', 'bn:7']);
+    expect([enc.minDelaySecs, enc.publishWindowSecs, enc.liqMaxAgeSecs, enc.confAdverseFill, enc.isPaused]).toEqual([4, 0, 0, false, false]);
+    // Exactly the committed IDL's MarketConfigParams fields, which the Anchor coder needs all of
+    const ty = perpsCoreIdl.types.find((t) => t.name === 'MarketConfigParams')!;
+    const camel = (n: string) => n.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+    const fields = (ty.type as { fields: { name: string }[] }).fields.map((f) => camel(f.name));
+    expect(Object.keys(enc).sort()).toEqual([...fields].sort());
+    expect(fields.slice(-5)).toEqual(['minDelaySecs', 'publishWindowSecs', 'keeperFee', 'liqMaxAgeSecs', 'confAdverseFill']);
+  });
+
+  it('checks the delayed-order params as update_market_config does (D57)', () => {
+    const m = { ...oil, publishWindowSecs: 30 };
+    const ok = (changes: Parameters<typeof marketConfigParams>[1]) => orderConfigProblems(marketConfigParams(m, changes), m);
+    // 0 keeps; the bounds are inclusive
+    expect(ok({})).toEqual([]);
+    expect(ok({ minDelaySecs: 1, publishWindowSecs: 5, keeperFee: MAX_KEEPER_FEE, liqMaxAgeSecs: 1 })).toEqual([]);
+    expect(ok({ minDelaySecs: 30, publishWindowSecs: 40, liqMaxAgeSecs: 60 })).toEqual([]);
+    expect(ok({ minDelaySecs: 31 })).toHaveLength(1);
+    expect(ok({ publishWindowSecs: 4 })).toHaveLength(1);
+    expect(ok({ publishWindowSecs: 41 })).toHaveLength(1);
+    expect(ok({ keeperFee: MAX_KEEPER_FEE + 1n })).toHaveLength(1);
+    expect(ok({ liqMaxAgeSecs: 61 })).toHaveLength(1);
+    expect(ORDER_PARAM_BOUNDS).toEqual({ minDelaySecs: [1, 30], publishWindowSecs: [5, 40], liqMaxAgeSecs: [1, 60] });
+    // The window in force plus the 15 s grace must stay below the funding interval
+    const short = { ...m, fundingInterval: 45n };
+    expect(orderConfigProblems(marketConfigParams(short), short)).toHaveLength(1);
+    expect(orderConfigProblems(marketConfigParams(short, { publishWindowSecs: 29 }), short)).toEqual([]);
+    // A 0 window on the market is checked as the default 30, as Market::publish_window() reads it
+    expect(orderConfigProblems(marketConfigParams({ ...short, publishWindowSecs: 0 }), { ...short, publishWindowSecs: 0 })).toHaveLength(1);
+    // AdminPanel passes NaN for a field that is not a whole number ('2.5', '-1', '1e1'): reported, never thrown
+    // (BigInt(NaN) would throw and unmount the panel)
+    for (const bad of [NaN, -1, 2.5, 10.5, Infinity]) {
+      expect(() => ok({ publishWindowSecs: bad })).not.toThrow();
+      expect(ok({ publishWindowSecs: bad })).toHaveLength(1);
+      expect(ok({ minDelaySecs: bad, liqMaxAgeSecs: bad })).toHaveLength(2);
+    }
   });
 
   it('reports pool status and the proposal timelock', () => {

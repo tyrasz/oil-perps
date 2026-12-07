@@ -238,7 +238,7 @@ async fn market_records_the_feed_id_and_oracle_program() {
     assert_eq!((m.pending_price_feed, m.pending_feed_id, m.pending_oracle_at), (Pubkey::default(), [0; 32], 0));
     let key = base.market;
     assert_eq!(raw(&mut base, key).await.unwrap().data.len(), perps_core::state::Market::LEN);
-    assert_eq!(perps_core::state::Market::LEN, 434);
+    assert_eq!(perps_core::state::Market::LEN, 524);
 }
 
 // --- feed rotation -----------------------------------------------------------------

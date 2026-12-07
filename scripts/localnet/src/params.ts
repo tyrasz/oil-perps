@@ -20,7 +20,14 @@ export const MARKET_PARAMS = {
   pythFeedId: OIL_FEED_ID,
 };
 
-/** initialize-market.ts RISK_CONFIGS.OIL on the test schedule, W = 300 s. */
+/**
+ * initialize-market.ts RISK_CONFIGS.OIL on the test schedule, W = 300 s.
+ * The delayed-order params (docs/lp-pool.md D57) are initialize_market's
+ * defaults, written out so a run records what it used: t* = max(clock,
+ * pinned publish_time) + 3 s, a 30 s publish window (+ 15 s grace, below the
+ * 60 s funding interval), a 0.10 USDC keeper fee, liquidations on a pinned
+ * price at most 15 s old, and no confidence-adverse fill.
+ */
 export const MARKET_CONFIG = {
   isPaused: false,
   sessionSchedule: SCHEDULE_TEST_HOURLY,
@@ -30,6 +37,11 @@ export const MARKET_CONFIG = {
   maxConfidenceBps: 100,
   minOraclePrice: new BN(7_500_000),
   maxOpenInterest: new BN(0),
+  minDelaySecs: 3,
+  publishWindowSecs: 30,
+  keeperFee: new BN(100_000),
+  liqMaxAgeSecs: 15,
+  confAdverseFill: false,
 };
 
 /**

@@ -8,6 +8,8 @@
     "monitor": "node --import tsx src/monitor.ts",
     "watch": "node --import tsx src/watcher.ts",
     "mock-hermes": "node --import tsx src/mock/hermes.ts",
+    "capture": "node --import tsx src/capture.ts",
+    "clocklag": "node --import tsx src/clocklag.ts",
     "selftest": "node --import tsx src/selftest.ts",
     "typecheck": "tsc -p tsconfig.json",
     "e2e": "e2e/pyth-e2e.sh"

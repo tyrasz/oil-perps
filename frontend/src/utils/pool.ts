@@ -214,10 +214,29 @@ export interface MarketState {
   settlementPrice: bigint;
   fundingCarrySecs: number;
   settledAt: bigint;
+  // Delayed orders (docs/lp-pool.md D57): initialize_market writes the
+  // DEFAULT_* values below; 0 only on an older IDL or a test fixture
+  /** t* = max(clock, pinned publish_time) + this. */
+  minDelaySecs: number;
+  /** A qualifying update has publish_time ≤ t* + this. */
+  publishWindowSecs: number;
+  /** Collateral base units, flat per order; each order snapshots it at commit. */
+  keeperFee: bigint;
+  /** Oldest pinned price liquidate and adl accept. */
+  liqMaxAgeSecs: number;
+  /** Last unpaused → paused change, unix seconds; 0 = never. */
+  pausedAt: bigint;
+  /** Open interest and net-cap headroom reserved by pending orders (cap option A, D57 (1)). */
+  pendingLongOi: bigint;
+  pendingShortOi: bigint;
+  pendingBuySize: bigint;
+  pendingSellSize: bigint;
+  /** Fill at price ± conf against the trader (D57 (6)). */
+  confAdverseFill: boolean;
 }
 
 export function decodeMarket(raw: Record<string, unknown>): MarketState {
-  const r = raw as Record<string, IntLike> & { isPaused?: boolean };
+  const r = raw as Record<string, IntLike> & { isPaused?: boolean; confAdverseFill?: boolean };
   return {
     maxLeverage: big(r.maxLeverage),
     maintenanceMarginRatio: big(r.maintenanceMarginRatio),
@@ -241,6 +260,16 @@ export function decodeMarket(raw: Record<string, unknown>): MarketState {
     settlementPrice: big(r.settlementPrice),
     fundingCarrySecs: Number(big(r.fundingCarrySecs)),
     settledAt: big(r.settledAt),
+    minDelaySecs: Number(big(r.minDelaySecs)),
+    publishWindowSecs: Number(big(r.publishWindowSecs)),
+    keeperFee: big(r.keeperFee),
+    liqMaxAgeSecs: Number(big(r.liqMaxAgeSecs)),
+    pausedAt: big(r.pausedAt),
+    pendingLongOi: big(r.pendingLongOi),
+    pendingShortOi: big(r.pendingShortOi),
+    pendingBuySize: big(r.pendingBuySize),
+    pendingSellSize: big(r.pendingSellSize),
+    confAdverseFill: !!r.confAdverseFill,
   };
 }
 
@@ -892,8 +921,31 @@ export interface MarketConfigParams {
   minOraclePrice: bigint;
   /** Contracts per side (6 dp); `0` keeps the current value (D6). */
   maxOpenInterest: bigint;
+  // Delayed orders (D57). `0` keeps the current value for these four, as for
+  // maxOpenInterest; a non-zero value must be within ORDER_PARAM_BOUNDS.
+  minDelaySecs: number;
+  publishWindowSecs: number;
+  /** Collateral base units; at most MAX_KEEPER_FEE. As 0 keeps, the smallest fee it can set is 1 (`MIN_KEEPER_FEE`). */
+  keeperFee: bigint;
+  liqMaxAgeSecs: number;
+  /** Overwritten on every call, like the risk fields. */
+  confAdverseFill: boolean;
 }
 
+/** `MIN_*..=MAX_*` of the delayed-order params (state/market.rs, D57 (2)-(4)). */
+export const ORDER_PARAM_BOUNDS = {
+  minDelaySecs: [1, 30],
+  publishWindowSecs: [5, 40],
+  liqMaxAgeSecs: [1, 60],
+} as const;
+/** `MAX_KEEPER_FEE`: 5 USDC at 6 decimals (D57 (5)). */
+export const MAX_KEEPER_FEE = 5_000_000n;
+/** `DEFAULT_PUBLISH_WINDOW_SECS` (state/market.rs, D57 (4)). */
+export const DEFAULT_PUBLISH_WINDOW_SECS = 30;
+/** `EXEC_GRACE_SECS` (state/order.rs): exec_deadline = t* + publish window + this. */
+export const EXEC_GRACE_SECS = 15;
+
+/** Starts from the market as it is; the four `0 = keep` order params stay 0 unless `changes` sets them. */
 export function marketConfigParams(m: MarketState, changes: Partial<MarketConfigParams> = {}): MarketConfigParams {
   return {
     isPaused: m.isPaused,
@@ -904,8 +956,47 @@ export function marketConfigParams(m: MarketState, changes: Partial<MarketConfig
     maxConfidenceBps: m.maxConfidenceBps,
     minOraclePrice: m.minOraclePrice,
     maxOpenInterest: 0n,
+    minDelaySecs: 0,
+    publishWindowSecs: 0,
+    keeperFee: 0n,
+    liqMaxAgeSecs: 0,
+    confAdverseFill: m.confAdverseFill,
     ...changes,
   };
+}
+
+/** Anchor argument for `update_market_config`: BN-like for the u64 fields, numbers otherwise. */
+export function encodeMarketConfigParams<T>(
+  p: MarketConfigParams,
+  toBn: (x: bigint) => T
+): Omit<MarketConfigParams, 'minOraclePrice' | 'maxOpenInterest' | 'keeperFee'> & { minOraclePrice: T; maxOpenInterest: T; keeperFee: T } {
+  return { ...p, minOraclePrice: toBn(p.minOraclePrice), maxOpenInterest: toBn(p.maxOpenInterest), keeperFee: toBn(p.keeperFee) };
+}
+
+/**
+ * The delayed-order part of `MarketConfigParams::validate`
+ * (update_market_config.rs): each non-zero value within its bounds, and the
+ * publish window in force after the call plus EXEC_GRACE_SECS below the
+ * funding interval (D57 (4)). Empty when the program would accept them.
+ */
+export function orderConfigProblems(p: MarketConfigParams, m: MarketState): string[] {
+  const bad: string[] = [];
+  // A whole number: the program's fields are u32, and NaN (AdminPanel's
+  // "not a whole number") or a fraction is reported here, not passed to BigInt
+  const keepOr = (v: number, [min, max]: readonly [number, number]) => v === 0 || (Number.isInteger(v) && v >= min && v <= max);
+  const b = ORDER_PARAM_BOUNDS;
+  if (!keepOr(p.minDelaySecs, b.minDelaySecs)) bad.push(`min_delay_secs: 0 (keep) or ${b.minDelaySecs.join('..')}`);
+  if (!keepOr(p.publishWindowSecs, b.publishWindowSecs)) bad.push(`publish_window_secs: 0 (keep) or ${b.publishWindowSecs.join('..')}`);
+  if (p.keeperFee < 0n || p.keeperFee > MAX_KEEPER_FEE) bad.push(`keeper_fee ≤ ${MAX_KEEPER_FEE}`);
+  if (!keepOr(p.liqMaxAgeSecs, b.liqMaxAgeSecs)) bad.push(`liq_max_age_secs: 0 (keep) or ${b.liqMaxAgeSecs.join('..')}`);
+  // The window in force, a 0 on the market read as the default as
+  // Market::publish_window() does; skipped when it is not a whole number,
+  // which keepOr has reported
+  const window = p.publishWindowSecs !== 0 ? p.publishWindowSecs : m.publishWindowSecs || DEFAULT_PUBLISH_WINDOW_SECS;
+  if (Number.isSafeInteger(window) && BigInt(window + EXEC_GRACE_SECS) >= m.fundingInterval) {
+    bad.push(`publish window + ${EXEC_GRACE_SECS} s < funding interval (${m.fundingInterval} s)`);
+  }
+  return bad;
 }
 
 export interface PoolStatus {

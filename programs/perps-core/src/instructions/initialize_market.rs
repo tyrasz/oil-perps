@@ -1,6 +1,9 @@
 use anchor_lang::prelude::*;
 use anchor_spl::token::{Mint, Token, TokenAccount};
-use crate::state::{Market, ProtocolConfig, Vault, MAX_OPEN_INTEREST};
+use crate::state::{
+    Market, ProtocolConfig, Vault, DEFAULT_CONF_ADVERSE_FILL, DEFAULT_KEEPER_FEE, DEFAULT_LIQ_MAX_AGE_SECS,
+    DEFAULT_MIN_DELAY_SECS, DEFAULT_PUBLISH_WINDOW_SECS, MAX_OPEN_INTEREST,
+};
 use crate::errors::PerpsError;
 use crate::oracle::load_pinnable_update;
 
@@ -131,6 +134,19 @@ pub fn handler(ctx: Context<InitializeMarket>, params: InitializeMarketParams) -
     market.total_trades = 0;
     market.is_paused = false;
     market.bump = ctx.bumps.market;
+    // Delayed orders (docs/lp-pool.md D57): the defaults, never 0 (a zero
+    // min_delay would let the pinned update itself qualify). Not in
+    // InitializeMarketParams; update_market_config changes them.
+    market.min_delay_secs = DEFAULT_MIN_DELAY_SECS;
+    market.publish_window_secs = DEFAULT_PUBLISH_WINDOW_SECS;
+    market.keeper_fee = DEFAULT_KEEPER_FEE;
+    market.liq_max_age_secs = DEFAULT_LIQ_MAX_AGE_SECS;
+    market.conf_adverse_fill = DEFAULT_CONF_ADVERSE_FILL;
+    market.paused_at = 0;
+    market.pending_long_oi = 0;
+    market.pending_short_oi = 0;
+    market.pending_buy_size = 0;
+    market.pending_sell_size = 0;
 
     let vault = &mut ctx.accounts.vault;
     vault.market = market.key();

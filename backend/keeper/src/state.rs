@@ -10,6 +10,8 @@
 //!   programs/perps-core/src/state/pool.rs (docs/lp-pool.md §1.2, §1.3),
 //!   pinned against the checked-in fixtures `tests/fixtures/lp_pool.bin` and
 //!   `lp_position.bin` that perps-core regenerates (§16.4).
+//! - `PendingOrderData`: programs/perps-core/src/state/order.rs (D57),
+//!   pinned against `tests/fixtures/pending_order.bin`.
 
 use crate::{pool_math, session};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -18,8 +20,15 @@ use solana_sdk::pubkey::Pubkey;
 pub const SIDE_LONG: u8 = 0;
 pub const SIDE_SHORT: u8 = 1;
 pub const STATUS_OPEN: u8 = 0;
+/// `PositionStatus::Opening` (D57): the position an open order creates at
+/// commit, with no size, collateral or entry price until the order fills.
+/// The position scans match status byte 133 against `STATUS_OPEN` only, so
+/// the liquidator, ADL and settle never see one.
+#[allow(dead_code)]
+pub const STATUS_OPENING: u8 = 3;
 
-/// Mirrors `Position` (Position::LEN = 168; this decodes through `opened_price`).
+/// Mirrors `Position` (Position::LEN = 168; 160 bytes with the
+/// discriminator, then 8 bytes of padding).
 #[derive(BorshDeserialize, BorshSerialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PositionData {
     pub owner: Pubkey,
@@ -33,16 +42,22 @@ pub struct PositionData {
     pub last_funding_payment: i64,
     pub opened_at: i64,
     pub last_updated_at: i64,
-    pub status: u8, // 0 = Open, 1 = Closed, 2 = Liquidated
+    pub status: u8, // 133: 0 = Open, 1 = Closed, 2 = Liquidated, 3 = Opening
     pub execution_source: u8,
     pub bump: u8,
     /// Set at open and never changed; the fee and house-notional basis (D21).
     pub opened_price: u64,
+    /// Nonce of the pending close order (144, D57); 0 = none.
+    pub close_order_nonce: u64,
+    /// `publish_time` of the price the last fill used (152, D57); 0 = not
+    /// recorded. Liquidation will not accept an older price.
+    pub last_fill_publish_time: i64,
 }
 
-/// Mirrors `Market` (Market::LEN = 434; 431 bytes with the discriminator,
-/// then 3 bytes of padding). `funding_carry_secs` sits at byte 283,
-/// `settled_at` at 287 and the oracle fields (D47) at 295..431.
+/// Mirrors `Market` (Market::LEN = 524; 492 bytes with the discriminator,
+/// then 32 bytes of padding). `funding_carry_secs` sits at byte 283,
+/// `settled_at` at 287, the oracle fields (D47) at 295..431 and the
+/// delayed-order fields (D57) at 431..492.
 #[derive(BorshDeserialize, BorshSerialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MarketData {
     pub authority: Pubkey,
@@ -90,12 +105,31 @@ pub struct MarketData {
     pub pending_price_feed: Pubkey,
     pub pending_feed_id: [u8; 32],
     pub pending_oracle_at: i64,
+    /// Delayed-order parameters (D57 (2)-(6)): t* = max(clock, pinned
+    /// publish_time) + `min_delay_secs` (431); a qualifying update is
+    /// published by t* + `publish_window_secs` (435); the flat `keeper_fee`
+    /// in collateral base units (439); the oldest pinned price liquidate and
+    /// adl accept, `liq_max_age_secs` (447).
+    pub min_delay_secs: u32,
+    pub publish_window_secs: u32,
+    pub keeper_fee: u64,
+    pub liq_max_age_secs: u32,
+    /// Last false -> true change of `is_paused` (451); 0 = never.
+    pub paused_at: i64,
+    /// Reservations of pending orders (cap option A, D57 (1)): 459, 467,
+    /// 475, 483.
+    pub pending_long_oi: u64,
+    pub pending_short_oi: u64,
+    pub pending_buy_size: u64,
+    pub pending_sell_size: u64,
+    /// Fill at price ± conf against the trader (491, D57 (6)).
+    pub conf_adverse_fill: bool,
 }
 
 impl MarketData {
     /// `Market::LEN`.
     #[cfg(test)]
-    pub const LEN: usize = 434;
+    pub const LEN: usize = 524;
 
     pub fn is_settled(&self) -> bool {
         self.settlement_price > 0
@@ -334,9 +368,10 @@ impl LpPoolData {
     }
 }
 
-/// Mirrors `LpPosition` (LpPosition::LEN = 166; 134 bytes with the
-/// discriminator). PDA `[b"lp_position", lp_pool, owner, &[class]]`. The
-/// keeper does not act on LP positions; the mirror pins the layout (§16.4).
+/// Mirrors `LpPosition` (LpPosition::LEN = 166; 142 bytes with the
+/// discriminator, then 24 bytes of padding). PDA
+/// `[b"lp_position", lp_pool, owner, &[class]]`. The keeper does not act on
+/// LP positions; the mirror pins the layout (§16.4).
 #[allow(dead_code)]
 #[derive(BorshDeserialize, BorshSerialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LpPositionData {
@@ -352,6 +387,63 @@ pub struct LpPositionData {
     pub claim_window_secs: u32,
     pub class: u8,
     pub bump: u8,
+    /// Nonce of the pending `LpWithdraw` order (134, D57 (8)); 0 = none.
+    pub claim_nonce: u64,
+}
+
+/// Mirrors `PendingOrder` (PendingOrder::LEN = 365; 301 bytes with the
+/// discriminator, then 64 bytes of padding, D57 (13)). PDA
+/// `[b"order", owner, market, nonce (u64 LE)]`. `owner` and `market` sit at
+/// Position's offsets (8, 40), so a scan by owner or market also filters on
+/// the discriminator. The executor is backend/pusher's (D57 (7)); the keeper
+/// will read orders for its `cancel_expired` sweep and for liquidating a
+/// position with a pending close.
+#[allow(dead_code)]
+#[derive(BorshDeserialize, BorshSerialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingOrderData {
+    pub owner: Pubkey,              //   8
+    pub market: Pubkey,             //  40
+    pub kind: u8,                   //  72  KIND_*
+    pub side: u8,                   //  73  SIDE_*; closes: the position's side
+    pub bump: u8,                   //  74
+    pub leverage: u32,              //  75
+    pub nonce: u64,                 //  79  >= 1
+    pub size: u64,                  //  87  contracts; LpDeposit: amount; LpWithdraw: shares
+    pub position: Pubkey,           //  95  the Position, or the LpPosition
+    pub acceptable_price: u64,      // 127
+    pub max_collateral: u64,        // 135
+    pub reserved: u64,              // 143
+    pub keeper_fee: u64,            // 151  Market.keeper_fee at commit
+    pub feed_id: [u8; 32],          // 159  Market.pyth_feed_id at commit
+    pub oracle_program: Pubkey,     // 191  Market.oracle_program at commit
+    pub anchor_publish_time: i64,   // 223  p_c
+    pub committed_at: i64,          // 231  t_c
+    pub target_time: i64,           // 239  t*
+    pub exec_deadline: i64,         // 247  cancellable at or after it
+    pub referrer: Pubkey,           // 255  default = none
+    pub referral_discount_bps: u16, // 287
+    pub referral_reward_bps: u16,   // 289
+    pub open_fee_bps: u16,          // 291
+    pub min_shares_out: u64,        // 293
+}
+
+#[allow(dead_code)]
+impl PendingOrderData {
+    /// `PendingOrder::LEN`.
+    #[cfg(test)]
+    pub const LEN: usize = 365;
+    /// sha256("account:PendingOrder")[..8], for a memcmp filter at offset 0.
+    pub const DISCRIMINATOR: [u8; 8] = [37, 33, 135, 93, 153, 120, 206, 95];
+    /// `PendingOrder::SEED`.
+    pub const SEED: &'static [u8] = b"order";
+    /// `PendingOrder::POSITION_SEED`: the Position an open order creates is
+    /// `[b"oposition", owner, market, nonce (u64 LE)]` (D57 (12)).
+    pub const POSITION_SEED: &'static [u8] = b"oposition";
+    /// `OrderKind` tags (byte 72).
+    pub const KIND_OPEN: u8 = 0;
+    pub const KIND_CLOSE: u8 = 1;
+    pub const KIND_LP_DEPOSIT: u8 = 2;
+    pub const KIND_LP_WITHDRAW: u8 = 3;
 }
 
 /// Anchor's 8-byte discriminator: the first 8 bytes of sha256("<namespace>:<name>").
@@ -378,6 +470,7 @@ mod tests {
 
     const LP_POOL_FIXTURE: &[u8] = include_bytes!("../../../programs/perps-core/tests/fixtures/lp_pool.bin");
     const LP_POSITION_FIXTURE: &[u8] = include_bytes!("../../../programs/perps-core/tests/fixtures/lp_position.bin");
+    const PENDING_ORDER_FIXTURE: &[u8] = include_bytes!("../../../programs/perps-core/tests/fixtures/pending_order.bin");
 
     /// The values perps-core's `sample_params(base)` writes (state/pool.rs).
     fn sample_params(base: u64) -> PoolParamsData {
@@ -466,7 +559,7 @@ mod tests {
 
     #[test]
     fn keeper_lp_position_layout_is_pinned() {
-        assert_eq!(LP_POSITION_FIXTURE.len(), 166 - 32);
+        assert_eq!(LP_POSITION_FIXTURE.len(), 166 - 24);
         let program = Pubkey::new_unique();
         let lp: LpPositionData = decode_account(&program, LP_POSITION_FIXTURE, &program, "LpPosition").unwrap();
         assert_eq!(lp.owner, Pubkey::new_from_array([0x33; 32]));
@@ -477,9 +570,73 @@ mod tests {
         );
         assert_eq!((lp.requested_at, lp.unlock_at), (0x0800_0000_0000_0004, 0x0800_0000_0000_0005));
         assert_eq!((lp.claim_window_secs, lp.class, lp.bump), (0x0900_0008, 0x0a, 0xfd));
+        // D57 (8): appended at 134 out of the padding
+        assert_eq!(lp.claim_nonce, 0x0800_0000_0000_0009);
+        assert_eq!(&LP_POSITION_FIXTURE[134..142], &0x0800_0000_0000_0009u64.to_le_bytes());
         let mut out = LP_POSITION_FIXTURE[..8].to_vec();
         out.extend(borsh::to_vec(&lp).unwrap());
         assert_eq!(out, LP_POSITION_FIXTURE);
+    }
+
+    /// D57: decode the fixture perps-core serialises from its `sample_order()`
+    /// (state/order.rs), every field distinct, and check every field.
+    #[test]
+    fn keeper_pending_order_layout_is_pinned() {
+        assert_eq!(PENDING_ORDER_FIXTURE.len(), PendingOrderData::LEN - 64);
+        assert_eq!(PendingOrderData::DISCRIMINATOR, anchor_discriminator("account", "PendingOrder"));
+        assert_eq!(&PENDING_ORDER_FIXTURE[..8], PendingOrderData::DISCRIMINATOR);
+        let program = Pubkey::new_unique();
+        let o: PendingOrderData = decode_account(&program, PENDING_ORDER_FIXTURE, &program, "PendingOrder").unwrap();
+        assert_eq!(o.owner, Pubkey::new_from_array([0x11; 32]));
+        assert_eq!(o.market, Pubkey::new_from_array([0x22; 32]));
+        assert_eq!((o.kind, o.side, o.bump), (PendingOrderData::KIND_LP_WITHDRAW, SIDE_SHORT, 0xfc));
+        assert_eq!(o.leverage, 0x0100_0001);
+        assert_eq!((o.nonce, o.size), (0x0800_0000_0000_0002, 0x0800_0000_0000_0003));
+        assert_eq!(o.position, Pubkey::new_from_array([0x33; 32]));
+        assert_eq!(
+            [o.acceptable_price, o.max_collateral, o.reserved, o.keeper_fee],
+            [0x0800_0000_0000_0004, 0x0800_0000_0000_0005, 0x0800_0000_0000_0006, 0x0800_0000_0000_0007]
+        );
+        assert_eq!(o.feed_id, [0x44; 32]);
+        assert_eq!(o.oracle_program, Pubkey::new_from_array([0x55; 32]));
+        assert_eq!(
+            [o.anchor_publish_time, o.committed_at, o.target_time, o.exec_deadline],
+            [-0x0800_0000_0000_0008, 0x0800_0000_0000_0009, 0x0800_0000_0000_000a, 0x0800_0000_0000_000b]
+        );
+        assert_eq!(o.referrer, Pubkey::new_from_array([0x66; 32]));
+        assert_eq!([o.referral_discount_bps, o.referral_reward_bps, o.open_fee_bps], [0x0201, 0x0202, 0x0203]);
+        assert_eq!(o.min_shares_out, 0x0800_0000_0000_000c);
+        // Byte offsets the executor and the sweep filter or read: owner and
+        // market at Position's 8 and 40, kind 72, nonce 79, exec_deadline 247
+        let f = PENDING_ORDER_FIXTURE;
+        assert_eq!((&f[8..40], &f[40..72]), (o.owner.as_ref(), o.market.as_ref()));
+        assert_eq!(f[72], PendingOrderData::KIND_LP_WITHDRAW);
+        assert_eq!(&f[79..87], &o.nonce.to_le_bytes());
+        assert_eq!(&f[247..255], &o.exec_deadline.to_le_bytes());
+        assert_eq!(&f[293..301], &o.min_shares_out.to_le_bytes());
+        // And it re-serialises to the same bytes
+        let mut out = f[..8].to_vec();
+        out.extend(borsh::to_vec(&o).unwrap());
+        assert_eq!(out, f);
+        // The OrderKind tags (perps-core's order_kind_tags_are_pinned)
+        assert_eq!(
+            [PendingOrderData::KIND_OPEN, PendingOrderData::KIND_CLOSE, PendingOrderData::KIND_LP_DEPOSIT, PendingOrderData::KIND_LP_WITHDRAW],
+            [0, 1, 2, 3]
+        );
+    }
+
+    /// The addresses perps-core's `order_and_position_seeds` pins for nonce
+    /// 1 of owner `1111..2` on the OIL market (state/order.rs).
+    #[test]
+    fn order_seeds_match_the_program() {
+        let program: Pubkey = "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS".parse().unwrap();
+        let owner: Pubkey = "11111111111111111111111111111112".parse().unwrap();
+        let market: Pubkey = "6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9".parse().unwrap();
+        let pda = |seed: &[u8]| {
+            Pubkey::find_program_address(&[seed, owner.as_ref(), market.as_ref(), &1u64.to_le_bytes()], &program).0
+        };
+        assert_eq!(pda(PendingOrderData::SEED).to_string(), "6PRXrpvS1xxEYcW6EpgNAqBa2rt3C1hPfM8R3ahhbSi3");
+        assert_eq!(pda(PendingOrderData::POSITION_SEED).to_string(), "HDV5FU1bdGwjYRbdZmNv89npf6wrvinSYtbGkFecYzSs");
     }
 
     #[test]
@@ -489,16 +646,21 @@ mod tests {
         assert!(decode_account::<LpPoolData>(&program, LP_POOL_FIXTURE, &program, "Market").is_none());
         assert!(decode_account::<LpPoolData>(&program, &LP_POOL_FIXTURE[..100], &program, "LpPool").is_none());
         assert!(decode_account::<LpPoolData>(&program, &[], &program, "LpPool").is_none());
+        // An order shares Position's owner and market offsets, not its type
+        assert!(decode_account::<PositionData>(&program, PENDING_ORDER_FIXTURE, &program, "Position").is_none());
+        assert!(decode_account::<PendingOrderData>(&program, &PENDING_ORDER_FIXTURE[..300], &program, "PendingOrder").is_none());
     }
 
     #[test]
     fn market_offsets_of_the_appended_fields() {
         // §16.3: funding_carry_secs at 283 and settled_at at 287; D47: the
-        // oracle fields at 295..431, then 3 bytes of padding (LEN 434)
+        // oracle fields at 295..431; D57: the delayed-order fields at
+        // 431..492, then 32 bytes of padding (LEN 524)
         let m = MarketData {
             pyth_price_feed: Pubkey::new_from_array([0x0f; 32]),
             long_open_interest: 0x1111_2222_3333_4444,
             short_open_interest: 0x5555_6666_7777_8888,
+            is_paused: true,
             funding_carry_secs: 0xa1b2_c3d4,
             settled_at: -0x0102_0304_0506_0708,
             pyth_feed_id: [0xf1; 32],
@@ -506,24 +668,49 @@ mod tests {
             pending_price_feed: Pubkey::new_from_array([0xf3; 32]),
             pending_feed_id: [0xf4; 32],
             pending_oracle_at: -0x0a0b_0c0d_0e0f_1011,
+            min_delay_secs: 0x0a0b_0c0d,
+            publish_window_secs: 0x1a1b_1c1d,
+            keeper_fee: 0x0800_0000_0000_0001,
+            liq_max_age_secs: 0x2a2b_2c2d,
+            paused_at: -0x0800_0000_0000_0002,
+            pending_long_oi: 0x0800_0000_0000_0003,
+            pending_short_oi: 0x0800_0000_0000_0004,
+            pending_buy_size: 0x0800_0000_0000_0005,
+            pending_sell_size: 0x0800_0000_0000_0006,
+            conf_adverse_fill: true,
             ..Default::default()
         };
         let mut b = vec![0u8; 8];
         b.extend(borsh::to_vec(&m).unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let i64_at = |o: usize| i64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         // Unchanged offsets the SDK, frontend and getProgramAccounts filters use
         assert_eq!(&b[104..136], &[0x0f; 32]);
-        assert_eq!(u64::from_le_bytes(b[168..176].try_into().unwrap()), 0x1111_2222_3333_4444);
-        assert_eq!(u64::from_le_bytes(b[176..184].try_into().unwrap()), 0x5555_6666_7777_8888);
-        assert_eq!(u32::from_le_bytes(b[283..287].try_into().unwrap()), 0xa1b2_c3d4);
-        assert_eq!(i64::from_le_bytes(b[287..295].try_into().unwrap()), -0x0102_0304_0506_0708);
+        assert_eq!(u64_at(168), 0x1111_2222_3333_4444);
+        assert_eq!(u64_at(176), 0x5555_6666_7777_8888);
+        assert_eq!(b[241], 1);
+        assert_eq!(u32_at(283), 0xa1b2_c3d4);
+        assert_eq!(i64_at(287), -0x0102_0304_0506_0708);
         assert_eq!(&b[295..327], &[0xf1; 32]);
         assert_eq!(&b[327..359], &[0xf2; 32]);
         assert_eq!(&b[359..391], &[0xf3; 32]);
         assert_eq!(&b[391..423], &[0xf4; 32]);
-        assert_eq!(i64::from_le_bytes(b[423..431].try_into().unwrap()), -0x0a0b_0c0d_0e0f_1011);
-        assert_eq!(b.len() + 3, MarketData::LEN);
+        assert_eq!(i64_at(423), -0x0a0b_0c0d_0e0f_1011);
+        // perps-core's order_fields_are_appended (state/market.rs)
+        assert_eq!([u32_at(431), u32_at(435)], [0x0a0b_0c0d, 0x1a1b_1c1d]);
+        assert_eq!(u64_at(439), 0x0800_0000_0000_0001);
+        assert_eq!(u32_at(447), 0x2a2b_2c2d);
+        assert_eq!(i64_at(451), -0x0800_0000_0000_0002);
+        assert_eq!(
+            [u64_at(459), u64_at(467), u64_at(475), u64_at(483)],
+            [0x0800_0000_0000_0003, 0x0800_0000_0000_0004, 0x0800_0000_0000_0005, 0x0800_0000_0000_0006]
+        );
+        assert_eq!(b[491], 1);
+        assert_eq!(b.len(), 492);
+        assert_eq!(b.len() + 32, MarketData::LEN);
         // A whole account (with its padding) decodes back to the same market
-        b.extend([0u8; 3]);
+        b.extend([0u8; 32]);
         let program = Pubkey::new_unique();
         b[..8].copy_from_slice(&anchor_discriminator("account", "Market"));
         assert_eq!(decode_account::<MarketData>(&program, &b, &program, "Market"), Some(m));
@@ -544,13 +731,42 @@ mod tests {
         assert_eq!(len, MarketData::LEN);
     }
 
+    /// perps-core's `appended_fields_have_pinned_offsets` (state/position.rs).
     #[test]
     fn position_status_offset_matches_layout() {
-        let p = PositionData { status: 0xab, opened_price: 7, ..Default::default() };
+        let p = PositionData {
+            status: STATUS_OPENING,
+            bump: 0xee,
+            opened_price: 0x0102_0304_0506_0708,
+            close_order_nonce: 0x0800_0000_0000_0001,
+            last_fill_publish_time: -0x0800_0000_0000_0002,
+            ..Default::default()
+        };
         let mut b = vec![0u8; 8];
         b.extend(borsh::to_vec(&p).unwrap());
-        assert_eq!(b[133], 0xab);
-        // Position::LEN = 168 with 24 bytes of padding
-        assert_eq!(b.len() + 24, 168);
+        assert_eq!(b[133], 3);
+        assert_eq!(b[135], 0xee);
+        assert_eq!(&b[136..144], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&b[144..152], &0x0800_0000_0000_0001u64.to_le_bytes());
+        assert_eq!(&b[152..160], &(-0x0800_0000_0000_0002i64).to_le_bytes());
+        // Position::LEN = 168 with 8 bytes of padding
+        assert_eq!(b.len() + 8, 168);
+    }
+
+    /// perps-core's `Position::LEN` sum (state/position.rs) is the mirror's
+    /// serialized size plus the 8 bytes of padding.
+    #[test]
+    fn position_len_matches_the_program() {
+        let src = include_str!("../../../programs/perps-core/src/state/position.rs");
+        let start = src.find("pub const LEN: usize = ").unwrap();
+        let end = start + src[start..].find(';').unwrap();
+        let len: usize = src[start + "pub const LEN: usize = ".len()..end]
+            .lines()
+            .map(|l| l.split("//").next().unwrap().trim().trim_end_matches('+').trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(len, 168);
+        assert_eq!(8 + borsh::to_vec(&PositionData::default()).unwrap().len() + 8, len);
     }
 }

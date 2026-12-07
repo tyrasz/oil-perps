@@ -155,9 +155,9 @@ impl Sim {
                 let accounts = perps_core::accounts::PauseMarket { signer: guardian.pubkey(), config: config_pda(), market };
                 let ix = ix(perps_core::ID, accounts, perps_core::instruction::PauseMarket {});
                 let mut st = self.st().await;
-                model::pause_market(&mut st.m);
+                model::pause_market(&mut st.m, self.now);
                 if self.run("pause_market", &[ix], &[&guardian], None).await.is_ok() {
-                    // Predicted, not copied: only is_paused moves (§4.11)
+                    // Predicted, not copied: only is_paused and paused_at move (§4.11, D57)
                     self.expect_st("pause_market", &st).await;
                     self.paused = true;
                     self.adversary.paused_at = Some(self.tick);
@@ -169,7 +169,7 @@ impl Sim {
                 let params = cme_config();
                 let ix = ix(perps_core::ID, accounts, perps_core::instruction::UpdateMarketConfig { params });
                 let mut st = self.st().await;
-                let predicted = model::update_market_config(&mut st.m, &params).err();
+                let predicted = model::update_market_config(&mut st.m, &params, self.now).err();
                 if self.run("update_market_config", &[ix], &[&admin], predicted).await.is_ok() {
                     // cme_config() passes max_open_interest 0: the cap must be kept (§4.12, F19)
                     self.expect_st("update_market_config", &st).await;
@@ -1287,12 +1287,18 @@ impl Sim {
             max_confidence_bps: m.max_confidence_bps,
             min_oracle_price: m.min_oracle_price,
             max_open_interest: 0,
+            // 0 keeps the delayed-order params (D57)
+            min_delay_secs: 0,
+            publish_window_secs: 0,
+            keeper_fee: 0,
+            liq_max_age_secs: 0,
+            conf_adverse_fill: m.conf_adverse_fill,
         };
         let admin = self.chain.base.admin.insecure_clone();
         let accounts = perps_core::accounts::UpdateMarketConfig { authority: admin.pubkey(), config: config_pda(), market: self.chain.base.market };
         let ix = ix(perps_core::ID, accounts, perps_core::instruction::UpdateMarketConfig { params });
         let mut st = self.st().await;
-        let predicted = model::update_market_config(&mut st.m, &params).err();
+        let predicted = model::update_market_config(&mut st.m, &params, self.now).err();
         if self.run("update_market_config", &[ix], &[&admin], predicted).await.is_ok() {
             self.expect_st("update_market_config", &st).await;
             true

@@ -30,6 +30,8 @@ const FIXTURES: Record<string, string> = {
   'price_update_v2_partial.bin': fileURLToPath(new URL('../../../programs/perps-core/tests/fixtures/price_update_v2_partial.bin', import.meta.url)),
 };
 const fixture = (name: string) => new Uint8Array(readFileSync(FIXTURES[name]));
+/** `Market::LEN` since the delayed-order fields (docs/lp-pool.md D57); the offsets read here did not move. */
+const MARKET_LEN = 524;
 const FIXTURE: PriceUpdateV2 = {
   writeAuthority: new Uint8Array(32).fill(0x11),
   // The SDK fixtures' feed id: USOILSPOT, the former OIL feed (D53)
@@ -47,7 +49,7 @@ const FIXTURE: PriceUpdateV2 = {
 describe('decodeMarketOpenInterest', () => {
   it('reads long and short open interest where the keeper and the program put them', () => {
     // Market layout: discriminator, 4 keys, commodity[8], 6 × u32, then long/short OI
-    const d = new Uint8Array(434);
+    const d = new Uint8Array(MARKET_LEN);
     const v = new DataView(d.buffer);
     v.setBigUint64(8 + 4 * 32 + 8 + 6 * 4, 1_523_400_000n, true);
     v.setBigUint64(8 + 4 * 32 + 8 + 6 * 4 + 8, 250_000_000n, true);
@@ -56,7 +58,7 @@ describe('decodeMarketOpenInterest', () => {
   });
 
   it('reads the pinned feed id at 295 (D47), null on a pre-D47 account', () => {
-    const d = new Uint8Array(434);
+    const d = new Uint8Array(MARKET_LEN);
     d.set(FIXTURE.feedId, 295);
     expect(Array.from(decodeMarketFeedId(d)!)).toEqual(Array.from(FIXTURE.feedId));
     expect(decodeMarketFeedId(new Uint8Array(298))).toBeNull();
@@ -179,7 +181,7 @@ describe('decodeOraclePrice', () => {
 describe('marketOraclePrice (what perps-core would read for the market)', () => {
   const owner = new Uint8Array(32).fill(0x50);
   const market = () => {
-    const d = new Uint8Array(434);
+    const d = new Uint8Array(MARKET_LEN);
     d.set(FIXTURE.feedId, 295);
     d.set(owner, 327);
     return d;

@@ -82,7 +82,7 @@ pub fn fetch_market(client: &RpcClient, config: &KeeperConfig, commodity: &str) 
     let market = decode_market(&account.owner, &account.data, &config.perps_program_id);
     if market.is_none() && account.owner == config.perps_program_id {
         // A program-owned account at the market address that does not decode:
-        // most likely a program with another Market layout (LEN 434 since D47)
+        // most likely a program with another Market layout (LEN 524 since D57)
         warn!("{} market {} did not decode ({} bytes); skipping", commodity, market_pda, account.data.len());
     }
     Ok(market.map(|m| (market_pda, m)))
@@ -279,18 +279,36 @@ fn mark_margin_ratio(position: &PositionData, mark: u64, cumulative_funding: i64
 
 /// Offset of `Position::market` (after the discriminator and owner).
 const POSITION_MARKET_OFFSET: usize = 8 + 32;
+/// Offset of `Position::status`: 8 + 32 + 32 + 1 + 8 + 8 + 8 + 4 + 8 + 8 + 8 + 8.
+const POSITION_STATUS_OFFSET: usize = 133;
 
-pub fn fetch_open_positions(client: &RpcClient, program_id: &Pubkey, market: &Pubkey) -> KeeperResult<Vec<(Pubkey, PositionData)>> {
-    // Open positions in this market only
-    let filters = vec![
+/// The `getProgramAccounts` filters of `fetch_open_positions`: Position
+/// accounts of `market` with status Open. Neither an `Opening` position
+/// (D57: an open order's, empty until the order fills; status 3) nor a
+/// `PendingOrder` (same owner and market offsets, another discriminator)
+/// matches.
+fn open_position_filters(market: &Pubkey) -> Vec<RpcFilterType> {
+    vec![
         RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, anchor_discriminator("account", "Position").to_vec())),
         RpcFilterType::Memcmp(Memcmp::new_raw_bytes(POSITION_MARKET_OFFSET, market.to_bytes().to_vec())),
-        // Status at offset 8 + 32 + 32 + 1 + 8 + 8 + 8 + 4 + 8 + 8 + 8 + 8 = 133
-        RpcFilterType::Memcmp(Memcmp::new_raw_bytes(133, vec![0])), // Open status
-    ];
+        RpcFilterType::Memcmp(Memcmp::new_raw_bytes(POSITION_STATUS_OFFSET, vec![STATUS_OPEN])),
+    ]
+}
 
+/// One account the scan returned, if it is an open Position. The type and
+/// status checks repeat the filters', so liquidation, ADL and settle only
+/// ever get open positions whatever the node returns.
+fn decode_open_position(data: &[u8]) -> Option<PositionData> {
+    if data.get(..8)? != anchor_discriminator("account", "Position") {
+        return None;
+    }
+    let position = PositionData::deserialize(&mut data.get(8..)?).ok()?;
+    (position.status == STATUS_OPEN).then_some(position)
+}
+
+pub fn fetch_open_positions(client: &RpcClient, program_id: &Pubkey, market: &Pubkey) -> KeeperResult<Vec<(Pubkey, PositionData)>> {
     let config = RpcProgramAccountsConfig {
-        filters: Some(filters),
+        filters: Some(open_position_filters(market)),
         account_config: RpcAccountInfoConfig {
             encoding: Some(solana_account_decoder::UiAccountEncoding::Base64),
             ..Default::default()
@@ -305,11 +323,8 @@ pub fn fetch_open_positions(client: &RpcClient, program_id: &Pubkey, market: &Pu
         // Base64 always decodes; failing the scan otherwise is what the
         // deprecated `get_program_accounts_with_config` did.
         let data = account.data.decode().ok_or("getProgramAccounts: undecodable account data")?;
-        let Some(data) = data.get(8..) else { continue };
-        if let Ok(position) = PositionData::deserialize(&mut &data[..]) {
-            if position.status == STATUS_OPEN {
-                positions.push((pubkey, position));
-            }
+        if let Some(position) = decode_open_position(&data) {
+            positions.push((pubkey, position));
         }
     }
 
@@ -367,6 +382,7 @@ mod tests {
         assert_eq!(anchor_discriminator("global", "liquidate"), [223, 179, 226, 125, 48, 46, 39, 74]);
         assert_eq!(anchor_discriminator("global", "update_funding"), [224, 66, 9, 70, 75, 81, 94, 88]);
         assert_eq!(anchor_discriminator("account", "Position"), [170, 188, 143, 228, 122, 64, 247, 208]);
+        assert_eq!(anchor_discriminator("account", "PendingOrder"), [37, 33, 135, 93, 153, 120, 206, 95]);
     }
 
     #[test]
@@ -406,8 +422,17 @@ mod tests {
         bytes.extend_from_slice(&[0x61; 32]); // pending_price_feed
         bytes.extend_from_slice(&[0x62; 32]); // pending_feed_id
         bytes.extend_from_slice(&1_800_864_000i64.to_le_bytes()); // pending_oracle_at
-        bytes.extend_from_slice(&[0u8; 3]); // padding
-        assert_eq!(8 + bytes.len(), 434); // Market::LEN
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // min_delay_secs
+        bytes.extend_from_slice(&30u32.to_le_bytes()); // publish_window_secs
+        bytes.extend_from_slice(&100_000u64.to_le_bytes()); // keeper_fee
+        bytes.extend_from_slice(&15u32.to_le_bytes()); // liq_max_age_secs
+        bytes.extend_from_slice(&1_799_000_000i64.to_le_bytes()); // paused_at
+        for v in [77u64, 88, 99, 111] {
+            bytes.extend_from_slice(&v.to_le_bytes()); // pending long/short OI, buy/sell size
+        }
+        bytes.push(1); // conf_adverse_fill
+        bytes.extend_from_slice(&[0u8; 32]); // padding
+        assert_eq!(8 + bytes.len(), 524); // Market::LEN
 
         let m = MarketData::deserialize(&mut bytes.as_slice()).unwrap();
         assert_eq!(m.vault, Pubkey::new_from_array([3; 32]));
@@ -424,29 +449,38 @@ mod tests {
         assert_eq!((m.pyth_feed_id, m.oracle_program), ([0x92; 32], Pubkey::new_from_array([0x50; 32])));
         assert_eq!((m.pending_price_feed, m.pending_feed_id), (Pubkey::new_from_array([0x61; 32]), [0x62; 32]));
         assert_eq!(m.pending_oracle_at, 1_800_864_000);
+        assert_eq!((m.min_delay_secs, m.publish_window_secs, m.keeper_fee, m.liq_max_age_secs), (3, 30, 100_000, 15));
+        assert_eq!(m.paused_at, 1_799_000_000);
+        assert_eq!((m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size), (77, 88, 99, 111));
+        assert!(m.conf_adverse_fill);
     }
 
     #[test]
     fn ignores_accounts_that_are_not_markets() {
         let program = Pubkey::new_unique();
         let mut data = anchor_discriminator("account", "Market").to_vec();
-        data.extend(vec![0u8; 434 - 8]);
+        data.extend(vec![0u8; MarketData::LEN - 8]);
         assert!(decode_market(&program, &data, &program).is_some());
         // Lamports sent to an unused market address: system-owned, empty
         assert!(decode_market(&Pubkey::default(), &[], &program).is_none());
         // Program-owned but too short, or another account type
         assert!(decode_market(&program, &data[..5], &program).is_none());
         let mut other = anchor_discriminator("account", "Position").to_vec();
-        other.extend(vec![0u8; 434 - 8]);
+        other.extend(vec![0u8; MarketData::LEN - 8]);
         assert!(decode_market(&program, &other, &program).is_none());
-        // A market in the layout before D47 (LEN 298) is not one any more
+        // A market in the layout before D47 (LEN 298) or D57 (LEN 434) is
+        // not one any more
         assert!(decode_market(&program, &data[..298], &program).is_none());
+        assert!(decode_market(&program, &data[..434], &program).is_none());
+        // The serialized fields end at 492; the 32 padding bytes are not read
+        assert!(decode_market(&program, &data[..492], &program).is_some());
+        assert!(decode_market(&program, &data[..491], &program).is_none());
     }
 
     #[test]
     fn markets_created_before_risk_fields_decode_as_defaults() {
         // A market created before the risk fields existed has zeros there.
-        let mut bytes = vec![0u8; 434 - 8];
+        let mut bytes = vec![0u8; MarketData::LEN - 8];
         bytes[4 * 32 + 8..4 * 32 + 12].copy_from_slice(&20_000u32.to_le_bytes());
         let m = MarketData::deserialize(&mut bytes.as_slice()).unwrap();
         assert_eq!(m.max_leverage, 20_000);
@@ -476,6 +510,58 @@ mod tests {
         let mut bytes = vec![0u8; 8];
         bytes.extend(borsh::to_vec(&p).unwrap());
         assert_eq!(&bytes[POSITION_MARKET_OFFSET..POSITION_MARKET_OFFSET + 32], market.as_ref());
+    }
+
+    /// D57: the position scan (filters and decode) returns Open positions
+    /// only. An open order's `Opening` position (status 3, nothing in it
+    /// yet) and the `PendingOrder` itself (same owner and market offsets)
+    /// never reach the liquidator, ADL or settle.
+    #[test]
+    fn open_position_scan_skips_opening_positions_and_orders() {
+        use crate::state::{PendingOrderData, STATUS_OPENING};
+        let market = Pubkey::new_unique();
+        let account = |market: Pubkey, status: u8| {
+            let p = PositionData { owner: Pubkey::new_unique(), market, status, ..oil_long() };
+            let mut b = anchor_discriminator("account", "Position").to_vec();
+            b.extend(borsh::to_vec(&p).unwrap());
+            b.extend([0u8; 8]); // padding: Position::LEN = 168
+            assert_eq!(b.len(), 168);
+            (b, p)
+        };
+        let filters = open_position_filters(&market);
+        let matches = |data: &[u8]| {
+            filters.iter().all(|f| match f {
+                RpcFilterType::Memcmp(m) => m.bytes_match(data),
+                _ => unreachable!("memcmp filters only"),
+            })
+        };
+
+        let (open, p) = account(market, STATUS_OPEN);
+        assert!(matches(&open));
+        assert_eq!(decode_open_position(&open), Some(p));
+
+        // Opening, Closed and Liquidated: neither the filters nor the decode
+        for status in [STATUS_OPENING, 1, 2] {
+            let (data, _) = account(market, status);
+            assert_eq!(data[POSITION_STATUS_OFFSET], status);
+            assert!(!matches(&data), "status {}", status);
+            assert_eq!(decode_open_position(&data), None, "status {}", status);
+        }
+
+        // An order on the same market whose byte 133 (inside its feed id)
+        // is 0, as an Open status would be: the discriminator differs
+        let order = PendingOrderData { owner: Pubkey::new_unique(), market, ..Default::default() };
+        let mut data = PendingOrderData::DISCRIMINATOR.to_vec();
+        data.extend(borsh::to_vec(&order).unwrap());
+        assert_eq!(&data[POSITION_MARKET_OFFSET..POSITION_MARKET_OFFSET + 32], market.as_ref());
+        assert_eq!(data[POSITION_STATUS_OFFSET], STATUS_OPEN);
+        assert!(!matches(&data));
+        assert_eq!(decode_open_position(&data), None);
+
+        // Another market's open position; truncated data
+        assert!(!matches(&account(Pubkey::new_unique(), STATUS_OPEN).0));
+        assert_eq!(decode_open_position(&open[..159]), None);
+        assert_eq!(decode_open_position(&open[..8]), None);
     }
 
     /// After a reopen gap the keeper sends the worst positions first (it used

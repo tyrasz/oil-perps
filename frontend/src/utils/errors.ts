@@ -101,6 +101,22 @@ export const PERPS_ERRORS: [string, string][] = [
   ['OracleFeedIdMismatch', 'Oracle price update is for another feed id'],
   ['NoPendingOracleChange', 'No oracle feed change is pending'],
   ['OracleChangeTimelocked', 'Oracle feed change is still timelocked'],
+  // Delayed orders (docs/lp-pool.md D57), 6097..6111
+  ['OrderNotReady', 'Order target time has not been reached'],
+  ['PastExecDeadline', 'Order execution deadline has passed'],
+  ['BeforeExecDeadline', 'Order cannot be cancelled before its execution deadline'],
+  ['PriceOutsideOrderWindow', "Oracle update is outside the order's publish window"],
+  ['ClosePending', 'A close order is already pending for this position'],
+  ['ClockBehindFeed', 'Cluster clock is behind the oracle feed by more than min_delay_secs'],
+  ['PriceBoundRequired', 'Opening orders need an acceptable price'],
+  ['OrderNonceMismatch', "Order nonce must be the user's order_nonce + 1"],
+  ['MaxCollateralExceeded', "Margin at the fill price exceeds the order's max collateral"],
+  ['PositionNotOpen', 'Position is not open'],
+  ['ReferralAccountsRequired', 'Referral accounts for this order are missing or do not match'],
+  ['OraclePriceBeforeFill', "Oracle price is older than the position's last fill"],
+  ['WithdrawalClaimPending', 'A withdrawal claim order is pending'],
+  ['LpOrderRequired', 'Only the seed deposit is immediate; later LP deposits need an order'],
+  ['InvalidOrderParams', 'Invalid order parameters'],
 ];
 
 export const PERPS_ERROR_BASE = 6000;

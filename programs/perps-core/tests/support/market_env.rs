@@ -1061,6 +1061,12 @@ pub fn cme_config() -> MarketConfigParams {
         max_confidence_bps: 100,
         min_oracle_price: 0,
         max_open_interest: 0,
+        // 0 keeps the delayed-order params (docs/lp-pool.md D57)
+        min_delay_secs: 0,
+        publish_window_secs: 0,
+        keeper_fee: 0,
+        liq_max_age_secs: 0,
+        conf_adverse_fill: false,
     }
 }
 

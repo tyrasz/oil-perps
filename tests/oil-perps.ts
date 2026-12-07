@@ -26,7 +26,18 @@ import { feedIdFromHex, feedIdToHex } from "../frontend/src/config/pythFeeds";
 import {
   MARKET_LEN,
   MARKET_ORACLE_OFFSETS,
+  MARKET_ORDER_OFFSETS,
   decodeMarketOracleFields,
+  decodeMarketOrderFields,
+  USER_ACCOUNT_LEN,
+  USER_ACCOUNT_ORDER_OFFSETS,
+  decodeUserOrderFields,
+  PENDING_ORDER_LEN,
+  PENDING_ORDER_OFFSETS,
+  OrderKind,
+  decodePendingOrder,
+  findPendingOrderPda,
+  findOrderPositionPda,
   findLpPoolPda,
   findLpPositionPda,
   neutralPoolParams,
@@ -506,6 +517,17 @@ describe("oil-perps", () => {
       expect(userAccount.totalTrades.toNumber()).to.equal(0);
       expect(userAccount.realizedPnl.toNumber()).to.equal(0);
       expect(userAccount.houseEntryNotional.toNumber()).to.equal(0);
+      // Delayed orders (D57): no order committed, nothing reserved
+      expect(userAccount.orderNonce.toNumber()).to.equal(0);
+      expect(userAccount.reservedCollateral.toNumber()).to.equal(0);
+      expect(userAccount.pendingHouseNotional.toNumber()).to.equal(0);
+      // And as the SDK decodes them by offset
+      const raw = (await provider.connection.getAccountInfo(user1AccountPda))!.data;
+      expect(raw.length).to.equal(USER_ACCOUNT_LEN);
+      expect(USER_ACCOUNT_ORDER_OFFSETS).to.deep.equal({ orderNonce: 77, reservedCollateral: 85, pendingHouseNotional: 93 });
+      const orders = decodeUserOrderFields(raw);
+      expect([orders.orderNonce, orders.reservedCollateral, orders.pendingHouseNotional].map(String)).to.deep.equal(["0", "0", "0"]);
+      expect(raw.subarray(77, USER_ACCOUNT_LEN).equals(Buffer.alloc(USER_ACCOUNT_LEN - 77))).to.equal(true);
     });
 
     it("should initialize user account for user2", async () => {
@@ -1153,6 +1175,38 @@ describe("oil-perps", () => {
       for (const [k, v] of Object.entries(posIdl)) {
         expect(String((pos as unknown as Record<string, unknown>)[k]), k).to.equal(String(v));
       }
+      expect(Object.keys(pos).sort()).to.deep.equal(Object.keys(posIdl).sort());
+      // D57 (8): claim_nonce took 8 bytes of the padding; no claim order pending
+      expect(pos.claimNonce.toNumber()).to.equal(0);
+    });
+
+    it("should decode a PendingOrder by byte offset and derive the order PDAs (D57)", () => {
+      // state/order.rs sample_order(), serialized without the 64 padding bytes
+      const fixture = fs.readFileSync(`${__dirname}/../programs/perps-core/tests/fixtures/pending_order.bin`);
+      expect(fixture.length).to.equal(PENDING_ORDER_LEN - 64);
+      expect(() => decodePendingOrder(fixture)).to.throw(/PendingOrder/);
+      const o = decodePendingOrder(Buffer.concat([fixture, Buffer.alloc(64)]));
+      const key = (b: number) => new PublicKey(Buffer.alloc(32, b)).toBase58();
+      const big = (lo: number) => new BN("0800000000000000", 16).addn(lo).toString();
+      expect([o.owner, o.market, o.position, o.oracleProgram, o.referrer].map((k) => k.toBase58())).to.deep.equal(
+        [0x11, 0x22, 0x33, 0x55, 0x66].map(key)
+      );
+      expect([o.kind, o.side, o.bump, o.leverage]).to.deep.equal([OrderKind.LpWithdraw, 1, 0xfc, 0x0100_0001]);
+      expect([o.nonce, o.size, o.acceptablePrice, o.maxCollateral, o.reserved, o.keeperFee].map(String)).to.deep.equal(
+        [2, 3, 4, 5, 6, 7].map(big)
+      );
+      expect(o.feedId.equals(Buffer.alloc(32, 0x44))).to.equal(true);
+      expect([o.anchorPublishTime, o.committedAt, o.targetTime, o.execDeadline, o.minSharesOut].map(String)).to.deep.equal(
+        ["-" + big(8), big(9), big(10), big(11), big(12)]
+      );
+      expect([o.referralDiscountBps, o.referralRewardBps, o.openFeeBps]).to.deep.equal([0x0201, 0x0202, 0x0203]);
+      expect([PENDING_ORDER_OFFSETS.owner, PENDING_ORDER_OFFSETS.market, PENDING_ORDER_OFFSETS.minSharesOut]).to.deep.equal([8, 40, 293]);
+
+      // The golden addresses of order.rs order_and_position_seeds
+      const owner = new PublicKey("11111111111111111111111111111112");
+      const market = new PublicKey("6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9");
+      expect(findPendingOrderPda(owner, market, 1, program.programId)[0].toBase58()).to.equal("6PRXrpvS1xxEYcW6EpgNAqBa2rt3C1hPfM8R3ahhbSi3");
+      expect(findOrderPositionPda(owner, market, 1, program.programId)[0].toBase58()).to.equal("HDV5FU1bdGwjYRbdZmNv89npf6wrvinSYtbGkFecYzSs");
     });
 
     it("should find Market.settled_at at byte 287 once settled (D35)", async () => {
@@ -1170,6 +1224,11 @@ describe("oil-perps", () => {
       expect(m.settledAt.toNumber()).to.be.greaterThan(0);
       expect(fields.settledAt.toString()).to.equal(m.settledAt.toString());
       expect(fields.fundingCarrySecs).to.equal(m.fundingCarrySecs);
+      // Settling an unpaused market pauses it, and stamps paused_at with the same clock (D57)
+      const orders = decodeMarketOrderFields(data);
+      expect(m.isPaused).to.equal(true);
+      expect(orders.pausedAt.toString()).to.equal(m.settledAt.toString());
+      expect(m.pausedAt.toString()).to.equal(m.settledAt.toString());
       // The hand-coded offsets the fill path uses do not move (§16.3)
       expect(new PublicKey(data.subarray(104, 136)).toBase58()).to.equal(m.pythPriceFeed.toBase58());
       expect(data.readUInt32LE(144)).to.equal(m.maxLeverage);
@@ -1684,8 +1743,9 @@ describe("oil-perps", () => {
       expect(parsed.update.price.toString()).to.equal("7500000000");
     });
 
-    it("Market is 434 bytes with the oracle fields at 295..431, as the SDK decodes them", async () => {
+    it("Market is 524 bytes with the oracle fields at 295..431 and the order fields at 431..492, as the SDK decodes them", async () => {
       const raw = (await provider.connection.getAccountInfo(marketPda))!.data;
+      expect(MARKET_LEN).to.equal(524);
       expect(raw.length).to.equal(MARKET_LEN);
       const m = await program.account.market.fetch(marketPda);
       const sdk = decodeMarketOracleFields(raw);
@@ -1700,7 +1760,22 @@ describe("oil-perps", () => {
       });
       expect(Array.from(raw.subarray(295, 327))).to.deep.equal(FEED_ID_OIL);
       expect(new PublicKey(raw.subarray(327, 359)).toBase58()).to.equal(SystemProgram.programId.toBase58());
-      expect(raw.subarray(359, 434).equals(Buffer.alloc(75))).to.equal(true); // nothing pending, padding zero
+      expect(raw.subarray(359, 431).equals(Buffer.alloc(72))).to.equal(true); // no feed rotation pending
+
+      // Delayed orders (D57): the SDK's offsets agree with the IDL field by field
+      expect(MARKET_ORDER_OFFSETS).to.deep.equal({
+        minDelaySecs: 431, publishWindowSecs: 435, keeperFee: 439, liqMaxAgeSecs: 447, pausedAt: 451,
+        pendingLongOi: 459, pendingShortOi: 467, pendingBuySize: 475, pendingSellSize: 483, confAdverseFill: 491,
+      });
+      const orders = decodeMarketOrderFields(raw);
+      for (const [k, v] of Object.entries(orders)) {
+        expect(String(v), k).to.equal(String((m as unknown as Record<string, unknown>)[k]));
+      }
+      // initialize_market's defaults: min delay 3 s, publish window 30 s,
+      // keeper fee 0.10 USDC, liquidation max age 15 s
+      expect([raw.readUInt32LE(431), raw.readUInt32LE(435), raw.readBigUInt64LE(439), raw.readUInt32LE(447)]).to.deep.equal([3, 30, 100_000n, 15]);
+      // Never paused, nothing reserved, conf_adverse_fill off, padding zero
+      expect(raw.subarray(451, MARKET_LEN).equals(Buffer.alloc(MARKET_LEN - 451))).to.equal(true);
     });
 
     it("initialize_market refuses a feed perps-core cannot read", async () => {
@@ -1865,8 +1940,8 @@ describe("oil-perps", () => {
   describe("Error conditions", () => {
     it("should define all error codes", () => {
       // programs/perps-core/src/errors.rs, in order from 6000; the LP pool
-      // appended its 42 after ApprovalViaCpi (§12), the oracle 4 after those (D47).
-      // Existing codes never move.
+      // appended its 42 after ApprovalViaCpi (§12), the oracle 4 after those
+      // (D47), delayed orders 15 after those (D57). Existing codes never move.
       const expectedErrors = [
         "MarketPaused",
         "ExcessiveLeverage",
@@ -1967,11 +2042,29 @@ describe("oil-perps", () => {
         "OracleFeedIdMismatch",
         "NoPendingOracleChange",
         "OracleChangeTimelocked",
+        // Delayed orders (D57)
+        "OrderNotReady",
+        "PastExecDeadline",
+        "BeforeExecDeadline",
+        "PriceOutsideOrderWindow",
+        "ClosePending",
+        "ClockBehindFeed",
+        "PriceBoundRequired",
+        "OrderNonceMismatch",
+        "MaxCollateralExceeded",
+        "PositionNotOpen",
+        "ReferralAccountsRequired",
+        "OraclePriceBeforeFill",
+        "WithdrawalClaimPending",
+        "LpOrderRequired",
+        "InvalidOrderParams",
       ];
-      expect(expectedErrors.length).to.equal(97);
+      expect(expectedErrors.length).to.equal(112);
       expect(expectedErrors.indexOf("OracleNotFullyVerified")).to.equal(93);
       expect(expectedErrors.indexOf("InvalidPoolParams")).to.equal(51);
       expect(expectedErrors.indexOf("OracleNotFullyVerified") - 51).to.equal(42);
+      expect(expectedErrors.indexOf("OrderNotReady")).to.equal(97);
+      expect(expectedErrors.indexOf("InvalidOrderParams")).to.equal(111);
 
       // Against the IDL the deployed program was generated with (`rawIdl`:
       // `program.idl` has every name camelCased)

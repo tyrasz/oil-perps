@@ -496,7 +496,7 @@ mod tests {
 
     fn open(m: &mut Market, pool: &mut LpPool, side: Side, size: u64, entry: u64, c: u64) -> Position {
         let mut p = Position::default();
-        p.init_open(Pubkey::default(), Pubkey::default(), side, size, c, entry, 5_000, m.cumulative_funding, 0, ExecutionSource::Venue, 0);
+        p.init_open(Pubkey::default(), Pubkey::default(), side, size, c, entry, 5_000, m.cumulative_funding, 0, 0, ExecutionSource::Venue, 0);
         pool_add(pool, side, size, entry, p.last_funding_payment).unwrap();
         pool.position_collateral += c;
         match side {

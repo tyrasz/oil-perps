@@ -2,7 +2,7 @@
 
 `backend/pusher` keeps every market's Pyth feed account fresh, watches that it stays fresh, and pauses a market whose feed lags. Each market pins the push oracle's shard-0 `PriceUpdateV2` account for its feed id ([lp-pool.md](lp-pool.md) D47, D51). On mainnet, Pyth sponsors only XAU/USD among the market feeds, every 30–60 s; OIL (WTI1M), NATGAS (HHGAS1M) and COPPER have no account at all (D53, re-read 2026-12-05). So the protocol pushes every feed itself: §18 #19 and #21 make that a launch requirement. Decisions are D54 (first pusher), D55 (lag watcher) and D56 (this service).
 
-Contents: [architecture](#architecture), [configuration](#configuration), [triggers](#triggers), [market hours](#market-hours), [hermes](#hermes), [sending](#sending), [metrics](#metrics), [monitor](#monitor), [guardian lag watcher](#guardian-lag-watcher), [keys](#keys), [deploying](#deploying), [failure modes and runbook](#failure-modes-and-runbook), [costs](#costs), [the price-selection caveat](#the-price-selection-caveat), [tests](#tests), [Pyth programs on localnet](#pyth-programs-on-localnet), [going live](#going-live).
+Contents: [architecture](#architecture), [configuration](#configuration), [triggers](#triggers), [market hours](#market-hours), [hermes](#hermes), [sending](#sending), [metrics](#metrics), [monitor](#monitor), [guardian lag watcher](#guardian-lag-watcher), [keys](#keys), [deploying](#deploying), [failure modes and runbook](#failure-modes-and-runbook), [costs](#costs), [the price-selection caveat](#the-price-selection-caveat), [step 0: timing measurements](#step-0-timing-measurements), [tests](#tests), [Pyth programs on localnet](#pyth-programs-on-localnet), [going live](#going-live).
 
 ## Architecture
 
@@ -228,9 +228,43 @@ Anyone can push a newer signed Hermes update into a market's pinned feed. A trad
 
 The pusher **narrows** the window: the stored price is at most one heartbeat (5 s) plus one confirmation behind, and within `DEVIATION_BPS` of Hermes. It does **not close** it: a move faster than the pusher's poll plus confirmation (about 1–2 s on localnet, more on mainnet) still leaves an edge, and anyone can still choose which signed update in the window to push. Closing it needs an on-chain change (a shorter age for trades, or delayed orders, §18 #21), which this work does not make.
 
+## Step 0: timing measurements
+
+The delayed orders (lp-pool.md D57) fill each order at the one update with `prev_publish_time < t* ≤ publish_time ≤ t* + publish_window`, where `t* = max(t_c, p_c) + min_delay` (`src/timing.ts` mirrors the rule and the deadlines). Two tools measure what the rule assumes before its parameters are fixed. Both only read.
+
+**`npm run capture`** (`src/capture.ts`, needs `PYTH_API_KEY`) records each distinct signed update Hermes publishes for the given feeds to a JSONL file (`--out`, appended): `publish_time` and `prev_publish_time` read from the signed message, not Hermes' parsed JSON, the price and confidence, the Pythnet slot, the receive time and the response's `Date` header. When it stops it probes `/v2/updates/price/{t}` for a few past `t` (fixed ages, and recorded seconds it can check the answer against), then prints a `captureSummary` per feed and one `probe` line each.
+
+```sh
+PYTH_API_KEY=... npm run capture -- --duration 90000 --out gold.jsonl GOLD   # one SSE stream per feed; 0 = until Ctrl-C
+PYTH_API_KEY=... npm run capture -- --mode poll --poll-ms 400 SOL           # polling instead
+npm run capture -- --analyse gold.jsonl                                       # summarise a capture again
+```
+
+Capture at least a full trading day per market feed, across a daily break and the Sunday reopen; SOL (24/7) shows Pythnet's publishing on a weekend. Offline it runs against the mock Hermes (`npm run mock-hermes`: stream, poll, probes) and `e2e/fake-hermes.js` (poll, probes); the self-test runs both.
+
+| summary field | what it shows | gates |
+|---|---|---|
+| `perSecond`, `sameSecond` | distinct updates per publish second. For the second and later ones in a second: `prevEqualsPublish` (the rule refuses them) or `prevEarlier` (they carry the previous second, so they all qualify) | `conf_adverse_fill` (D57 (6)): off while `prevEarlier` is 0, on otherwise |
+| `window` | for each `t*` the capture covers, how many recorded updates the rule accepts: `one`; `several` (the executor could choose: same gate); `pastWindow` (none within `publish_window`: the order expires, as at a break); `missed` (the recording lost the one that qualifies) | `conf_adverse_fill`; `publish_window_secs` (D57 (4)) |
+| `chain` | whether `prev_publish_time` is always the publish time of the update before it: `equal`, `missed` (the capture lost an update: poll mode, a reconnect) or `earlier` (several updates name the same predecessor) | the "exactly one update per `t*`" claim |
+| `gaps` | `publish − prev` of each second's first update, and the largest gaps | `publish_window_secs` |
+| `latencyMs`, `proofAvailableSecs`, `dateSkewSecs` | how long after `publish_time` an update reaches us; Hermes' clock against ours | the executor's timing inside `EXEC_GRACE_SECS` (15 s) |
+| probes: `relation`, `window`, `match` | whether `/v2/updates/price/{t}` returns the first update at or after `t` (`atOrAfter`, `ok`, `qualifying`), and up to what age it answers | the keyed end-to-end executor test (milestone 12), which fetches each fill's update by `t*` |
+
+**`npm run clocklag`** (`src/clocklag.ts`, no key) scans a sponsored push account's update history on mainnet: `getSignaturesForAddress`, then raw `getTransaction` with `maxSupportedTransactionVersion` 1 (web3.js 1.98 cannot decode version-1 transactions, D54). It sends nothing else, at most 2 requests a second (slower after a 429), and reads at most `--max` transactions (default 300), newest first. Transactions that only read the account (the price's consumers) are in that history too and count against `--max` (`noUpdate`). For each update it compares the signed `publish_time`, from the Receiver's write (or from the push-oracle instruction when the update was skipped as not newer), with the transaction's `blockTime`, which is the cluster's `Clock::unix_timestamp` in that slot.
+
+```sh
+npm run clocklag -- --max 200 SOL GOLD            # pro pair: 7AviUf9n… (SOL/USD), csXV1aFF… (XAU/USD)
+npm run clocklag -- --before <signature> SOL      # continue further back (the summary's continueBefore)
+```
+
+`lagSecs` (`blockTime − publish_time`) is the update's age by the cluster clock when it landed. A negative value (`clockBehind`) means the cluster clock had not yet reached the update's publish time: it was behind Pythnet by at least that much. That gates `min_delay_secs` (D57 (3), 3 s): it must exceed the largest such lag, degraded periods included (`byHour`), or a trader can know part of the window's price at commit, the documented residual.
+
+First scan, 2026-12-07, pro pair, `--max 200` each, on the public mainnet RPC (it answered 429 with a 10 s Retry-After every few requests; about 5 minutes an account). SOL/USD (`7AviUf9n…`): 72 updates among the 200 transactions (128 only read the account), over 6 minutes, lag 0 s once and 1 s 71 times. XAU/USD (`csXV1aFF…`): 200 updates over 2.9 hours of the Sunday-evening session, lag 0 to 3 s (median 1, p99 2). No update had a publish time after its slot's cluster time (`clockBehind` 0), and every one had `publish − prev` = 1. That is a calm window only: a week that includes a congested period is still to be scanned before `min_delay` is final.
+
 ## Tests
 
-- **`npm run typecheck && npm run selftest`** (CI job `pusher`), 21 tests:
+- **`npm run typecheck && npm run selftest`** (CI job `pusher`), 27 tests:
   - the triggers (deviation, confidence, heartbeat, nothing newer);
   - backoff, fee percentile and clamping;
   - market hours, monitor verdicts, Prometheus rendering;
@@ -238,7 +272,8 @@ The pusher **narrows** the window: the stored price is at most one heartbeat (5 
   - the encoder against a real mainnet update. The VAA digest recovers mainnet guardian set 1's keys 1, 2 and 4, and the Merkle proof checks;
   - a locally signed slot;
   - Hermes 401, failover and older updates against an in-process mock;
-  - the lag watcher's cases.
+  - the lag watcher's cases;
+  - step 0: the order window's boundaries (`prev = t*`, `publish = t*`, `publish = t* + W`, one second either side) and the real XAU update qualifying for exactly one `t*`; `t*` with the clock ahead of, equal to and behind the pinned feed; the capture analyser on a synthetic stream; the capture polling and streaming the mock Hermes and probing it and `e2e/fake-hermes.js`; the clock-lag decoder on a push transaction (written, skipped, lookup-table account) and its summary.
 - **`e2e/pyth-e2e.sh`** (by hand; needs the Agave 4.4.1 CLI) runs the pusher on Pyth's real programs ([below](#pyth-programs-on-localnet)) for all five feeds, on either pair (`PYTH_PAIR=pro|legacy`). Results of 2026-12-05, both pairs the same:
   1. a wrong key: Hermes 401, exit 3, nothing sent;
   2. `--dry-run` built 4 transactions for 5 feeds and sent nothing (balance unchanged);
@@ -262,7 +297,7 @@ The pusher **narrows** the window: the stored price is at most one heartbeat (5 
 - **The accounts**, with `rentEpoch` set to 0, because u64::MAX does not survive JSON.
 - **The guardian set, replaced.** Mainnet's (2026-12-05) is the same on both pairs: an Anchor account, index **1**, **5** keys, no expiry. Mainnet VAAs carry **3** signatures, the Receiver config's `minimum_signatures`. The local set keeps the index, the layout and the 5-key count, with keys generated at random into `<dir>/guardians.json`. They never leave `target/`, and only a local validator accepts them.
 
-**Mock Hermes** (`src/mock/hermes.ts`, localhost only) serves `/v2/updates/price/latest`, `/v2/updates/price/<publish_time>` and `/v2/price_feeds` in Hermes' shape. Each update is a `PNAU` accumulator update whose Merkle root VAA is signed by 3 of the local guardians, under Pythnet's emitter (chain 26, `PythnetPythnet…`: the cloned config's only data source). The Merkle tree is padded to 4,096 leaves, so proofs have mainnet's 12 nodes and transaction sizes and CU match mainnet's. It requires a bearer key when given `--api-key` (401 otherwise), can inject failures (`POST /mock/fail`), and takes prices from `POST /mock/price` (the localnet price driver) or its own random walk (`--drive`). The encoder (`src/mock/accumulator.ts`) follows pythnet-sdk's wire format. pythnet-sdk's own test utilities sign with 19 fixed guardians and 13 signatures, which does not match mainnet's 5-key set and 3 signatures, so they were not used. The self-test pins the encoder to a real mainnet update instead.
+**Mock Hermes** (`src/mock/hermes.ts`, localhost only) serves `/v2/updates/price/latest`, `/v2/updates/price/<publish_time>`, the `/v2/updates/price/stream` server-sent events and `/v2/price_feeds` in Hermes' shape. Each update is a `PNAU` accumulator update whose Merkle root VAA is signed by 3 of the local guardians, under Pythnet's emitter (chain 26, `PythnetPythnet…`: the cloned config's only data source). The Merkle tree is padded to 4,096 leaves, so proofs have mainnet's 12 nodes and transaction sizes and CU match mainnet's. It requires a bearer key when given `--api-key` (401 otherwise), can inject failures (`POST /mock/fail`), and takes prices from `POST /mock/price` (the localnet price driver) or its own random walk (`--drive`). The encoder (`src/mock/accumulator.ts`) follows pythnet-sdk's wire format. pythnet-sdk's own test utilities sign with 19 fixed guardians and 13 signatures, which does not match mainnet's 5-key set and 3 signatures, so they were not used. The self-test pins the encoder to a real mainnet update instead.
 
 ## Going live
 

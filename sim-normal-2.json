@@ -1,0 +1,5824 @@
+{
+  "agents": [
+    {
+      "close_fees_usdc": 118.425384,
+      "closes": 67,
+      "deposit_usdc": 60000.0,
+      "final_tokens_usdc": 60787.210568,
+      "liquidated": 0,
+      "maker_fills": 67,
+      "minted_usdc": 61000.0,
+      "name": "mm-tight",
+      "opens": 0,
+      "orders": 0,
+      "persona": "market_maker",
+      "pnl_pct": -0.3488351344262295,
+      "pnl_usdc": -212.789432,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 67.143117,
+      "closes": 12,
+      "deposit_usdc": 40000.0,
+      "final_tokens_usdc": 40986.18304,
+      "liquidated": 0,
+      "maker_fills": 12,
+      "minted_usdc": 41000.0,
+      "name": "mm-wide",
+      "opens": 0,
+      "orders": 0,
+      "persona": "market_maker",
+      "pnl_pct": -0.03369990243902439,
+      "pnl_usdc": -13.81696,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 19.0836,
+      "closes": 18,
+      "deposit_usdc": 1333.0,
+      "final_tokens_usdc": 1251.139092,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 1333.0,
+      "name": "momentum-1",
+      "opens": 18,
+      "orders": 0,
+      "persona": "momentum",
+      "pnl_pct": -6.141103375843961,
+      "pnl_usdc": -81.860908,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 46.357835,
+      "closes": 16,
+      "deposit_usdc": 6368.0,
+      "final_tokens_usdc": 6948.356227,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 6368.0,
+      "name": "momentum-2",
+      "opens": 16,
+      "orders": 0,
+      "persona": "momentum",
+      "pnl_pct": 9.113634217964824,
+      "pnl_usdc": 580.356227,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 38.345385,
+      "closes": 16,
+      "deposit_usdc": 14895.0,
+      "final_tokens_usdc": 14458.312733,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 14895.0,
+      "name": "momentum-3",
+      "opens": 16,
+      "orders": 0,
+      "persona": "momentum",
+      "pnl_pct": -2.931770842564619,
+      "pnl_usdc": -436.687267,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 39.392779,
+      "closes": 14,
+      "deposit_usdc": 7379.0,
+      "final_tokens_usdc": 7258.421331,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 7379.0,
+      "name": "meanrev-1",
+      "opens": 14,
+      "orders": 0,
+      "persona": "mean_reversion",
+      "pnl_pct": -1.634078723404255,
+      "pnl_usdc": -120.578669,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 37.900563,
+      "closes": 13,
+      "deposit_usdc": 9749.0,
+      "final_tokens_usdc": 9507.646243,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 9749.0,
+      "name": "meanrev-2",
+      "opens": 13,
+      "orders": 0,
+      "persona": "mean_reversion",
+      "pnl_pct": -2.4756770643142887,
+      "pnl_usdc": -241.353757,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 3.081352,
+      "closes": 2,
+      "deposit_usdc": 13018.0,
+      "final_tokens_usdc": 12711.485115,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 13018.0,
+      "name": "degen-1",
+      "opens": 2,
+      "orders": 0,
+      "persona": "degen",
+      "pnl_pct": -2.354546666154555,
+      "pnl_usdc": -306.514885,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 27.47293,
+      "closes": 2,
+      "deposit_usdc": 3448.0,
+      "final_tokens_usdc": 1815.06566,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 3448.0,
+      "name": "degen-2",
+      "opens": 2,
+      "orders": 0,
+      "persona": "degen",
+      "pnl_pct": -47.35888457076566,
+      "pnl_usdc": -1632.93434,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 172.839727,
+      "closes": 69,
+      "deposit_usdc": 19311.0,
+      "final_tokens_usdc": 18458.473504,
+      "liquidated": 0,
+      "maker_fills": 45,
+      "minted_usdc": 19311.0,
+      "name": "limit-1",
+      "opens": 24,
+      "orders": 113,
+      "persona": "limit",
+      "pnl_pct": -4.414719569157475,
+      "pnl_usdc": -852.526496,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 91.075828,
+      "closes": 51,
+      "deposit_usdc": 5889.0,
+      "final_tokens_usdc": 6721.625639,
+      "liquidated": 0,
+      "maker_fills": 19,
+      "minted_usdc": 5889.0,
+      "name": "limit-2",
+      "opens": 32,
+      "orders": 107,
+      "persona": "limit",
+      "pnl_pct": 14.138659178128716,
+      "pnl_usdc": 832.625639,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 123.896991,
+      "closes": 44,
+      "deposit_usdc": 15561.0,
+      "final_tokens_usdc": 15145.501231,
+      "liquidated": 0,
+      "maker_fills": 18,
+      "minted_usdc": 15561.0,
+      "name": "limit-3",
+      "opens": 26,
+      "orders": 101,
+      "persona": "limit",
+      "pnl_pct": -2.670128969860549,
+      "pnl_usdc": -415.498769,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 348.267114,
+      "closes": 25,
+      "deposit_usdc": 14396.0,
+      "final_tokens_usdc": 15343.28467,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 14396.0,
+      "name": "house-1",
+      "opens": 25,
+      "orders": 0,
+      "persona": "house",
+      "pnl_pct": 6.580193595443179,
+      "pnl_usdc": 947.28467,
+      "stuck_in_perps_usdc": 0.0
+    },
+    {
+      "close_fees_usdc": 72.179756,
+      "closes": 9,
+      "deposit_usdc": 16603.0,
+      "final_tokens_usdc": 15625.33477,
+      "liquidated": 0,
+      "maker_fills": 0,
+      "minted_usdc": 16603.0,
+      "name": "house-2",
+      "opens": 9,
+      "orders": 0,
+      "persona": "house",
+      "pnl_pct": -5.888485394205866,
+      "pnl_usdc": -977.66523,
+      "stuck_in_perps_usdc": 0.0
+    }
+  ],
+  "bad_debt": {
+    "events": [],
+    "uncovered_usdc": 0.0
+  },
+  "closes": {
+    "count": 358,
+    "deficit_usdc": 0.0,
+    "fees_usdc": 1205.462361
+  },
+  "compute_units": {
+    "cancel_order": {
+      "count": 167,
+      "max": 11835,
+      "mean": 11834
+    },
+    "cancel_quote": {
+      "count": 3,
+      "max": 9804,
+      "mean": 9804
+    },
+    "close_expired_order": {
+      "count": 72,
+      "max": 12038,
+      "mean": 12015
+    },
+    "close_position": {
+      "count": 358,
+      "max": 67863,
+      "mean": 59221
+    },
+    "deposit": {
+      "count": 193,
+      "max": 34058,
+      "mean": 34032
+    },
+    "deregister_mm": {
+      "count": 2,
+      "max": 26295,
+      "mean": 24795
+    },
+    "fill_quote": {
+      "count": 79,
+      "max": 179755,
+      "mean": 168265
+    },
+    "liquidate": {
+      "count": 1,
+      "max": 72348,
+      "mean": 72348
+    },
+    "lp_cancel": {
+      "count": 3,
+      "max": 11633,
+      "mean": 11633
+    },
+    "lp_deposit": {
+      "count": 4,
+      "max": 48823,
+      "mean": 47404
+    },
+    "lp_request": {
+      "count": 8,
+      "max": 31642,
+      "mean": 29875
+    },
+    "lp_withdraw": {
+      "count": 5,
+      "max": 67268,
+      "mean": 66161
+    },
+    "match_orders": {
+      "count": 82,
+      "max": 156288,
+      "mean": 143277
+    },
+    "open_position": {
+      "count": 36,
+      "max": 76932,
+      "mean": 68057
+    },
+    "place_order": {
+      "count": 321,
+      "max": 31175,
+      "mean": 16207
+    },
+    "post_quote": {
+      "count": 9,
+      "max": 25263,
+      "mean": 18603
+    },
+    "settle_pnl": {
+      "count": 992,
+      "max": 23491,
+      "mean": 23449
+    },
+    "update_funding": {
+      "count": 103,
+      "max": 20467,
+      "mean": 20044
+    },
+    "update_quote": {
+      "count": 1095,
+      "max": 10827,
+      "mean": 10812
+    },
+    "update_venue_approval": {
+      "count": 20,
+      "max": 23322,
+      "mean": 23316
+    },
+    "withdraw": {
+      "count": 14,
+      "max": 34111,
+      "mean": 34071
+    }
+  },
+  "config": {
+    "days": 2.0,
+    "end_time": 1795044600,
+    "mode": "SBF (/home/user/oil-perps/target/deploy)",
+    "scenario": "normal",
+    "seed": 2,
+    "start_time": 1794416400,
+    "strict_solvency": true,
+    "tick_secs": 300,
+    "ticks": 576
+  },
+  "coverage": {
+    "capped_fills": 0,
+    "engine_paths": {
+      "close": 358,
+      "close.skew_impact": 358,
+      "fill.mm_registry": 79,
+      "fill.orderbook": 82,
+      "liquidate": 1,
+      "liquidate.stage1_partial": 1,
+      "lp_cancel": 3,
+      "lp_deposit": 4,
+      "lp_request": 8,
+      "lp_withdraw": 5,
+      "open_position": 36,
+      "open_position.skew_impact": 36,
+      "order.closed_expired": 72,
+      "order.closed_filled": 82,
+      "order.fills>1": 28,
+      "pair.settled_different_marks": 161,
+      "probe.lp_withdraw_expired": 1,
+      "probe.lp_withdraw_in_q": 1,
+      "reject.ExcessiveLeverage": 2,
+      "reject.FundingStale": 5,
+      "reject.LpFlowWindowClosed": 15,
+      "reject.MarketClosed": 4,
+      "reject.NotLiquidatable": 6,
+      "reject.ProfitCloseQuiet": 5,
+      "reject.StaleOraclePrice": 8,
+      "reject.WithdrawalExpired": 1,
+      "settle_position_pnl": 992,
+      "update_funding": 103,
+      "update_funding.longs_pay": 26,
+      "update_funding.shorts_pay": 3,
+      "update_funding.zero": 74
+    },
+    "funding_periods_dropped": 0,
+    "missing_required_paths": [],
+    "order_ends": {
+      "Cancelled": 167,
+      "Expired": 72,
+      "Filled": 82
+    },
+    "order_fill_histogram": {
+      "0": 192,
+      "1": 101,
+      "2": 21,
+      "3": 7
+    },
+    "quote_fill_histogram": {
+      "10": 1,
+      "16": 1,
+      "2": 1,
+      "24": 1,
+      "3": 2,
+      "7": 3
+    },
+    "skipped_by_prediction": {
+      "fill_quote:FillPriceOutOfBand": 3,
+      "settle_pnl:StaleOraclePrice": 3
+    }
+  },
+  "errors": [
+    {
+      "class": "expected",
+      "count": 5,
+      "error": "perps_core:ProfitCloseQuiet",
+      "example": "Program log: AnchorError thrown in src/instructions/settle_close.rs:136. Error Code: ProfitCloseQuiet. Error Number: 6092. Error Message: Profitable closes wait profit_close_quiet_secs after a session open.",
+      "first_tick": 72,
+      "instruction": "close_position"
+    },
+    {
+      "class": "expected",
+      "count": 8,
+      "error": "perps_core:StaleOraclePrice",
+      "example": "Program log: AnchorError thrown in src/oracle.rs:27. Error Code: StaleOraclePrice. Error Number: 6009. Error Message: Oracle price is stale.",
+      "first_tick": 141,
+      "instruction": "close_position"
+    },
+    {
+      "class": "expected",
+      "count": 1,
+      "error": "perps_core:ExcessiveLeverage",
+      "example": "Program log: AnchorError occurred. Error Code: ExcessiveLeverage. Error Number: 6001. Error Message: Leverage exceeds maximum allowed.",
+      "first_tick": 25,
+      "instruction": "fill_quote_probe"
+    },
+    {
+      "class": "expected",
+      "count": 2,
+      "error": "perps_core:MarketClosed",
+      "example": "Program log: AnchorError thrown in src/instructions/liquidate.rs:371. Error Code: MarketClosed. Error Number: 6027. Error Message: Market is outside trading hours.",
+      "first_tick": 60,
+      "instruction": "liquidate_probe"
+    },
+    {
+      "class": "expected",
+      "count": 6,
+      "error": "perps_core:NotLiquidatable",
+      "example": "Program log: AnchorError thrown in src/instructions/liquidate.rs:348. Error Code: NotLiquidatable. Error Number: 6007. Error Message: Position is not liquidatable.",
+      "first_tick": 472,
+      "instruction": "liquidate_probe"
+    },
+    {
+      "class": "expected",
+      "count": 5,
+      "error": "perps_core:FundingStale",
+      "example": "Program log: AnchorError thrown in src/instructions/lp_pool.rs:38. Error Code: FundingStale. Error Number: 6089. Error Message: Funding must be cranked first.",
+      "first_tick": 72,
+      "instruction": "lp_request"
+    },
+    {
+      "class": "expected",
+      "count": 14,
+      "error": "perps_core:LpFlowWindowClosed",
+      "example": "Program log: AnchorError thrown in src/instructions/lp_pool.rs:56. Error Code: LpFlowWindowClosed. Error Number: 6088. Error Message: LP flows are closed in this window.",
+      "first_tick": 420,
+      "instruction": "lp_withdraw"
+    },
+    {
+      "class": "expected",
+      "count": 1,
+      "error": "perps_core:LpFlowWindowClosed",
+      "example": "Program log: AnchorError thrown in src/instructions/lp_pool.rs:56. Error Code: LpFlowWindowClosed. Error Number: 6088. Error Message: LP flows are closed in this window.",
+      "first_tick": 577,
+      "instruction": "lp_withdraw_probe"
+    },
+    {
+      "class": "expected",
+      "count": 1,
+      "error": "perps_core:WithdrawalExpired",
+      "example": "Program log: AnchorError thrown in src/instructions/lp_pool.rs:371. Error Code: WithdrawalExpired. Error Number: 6090. Error Message: Withdrawal request has lapsed; cancel and request again.",
+      "first_tick": 577,
+      "instruction": "lp_withdraw_probe"
+    },
+    {
+      "class": "expected",
+      "count": 1,
+      "error": "perps_core:ExcessiveLeverage",
+      "example": "Program log: AnchorError occurred. Error Code: ExcessiveLeverage. Error Number: 6001. Error Message: Leverage exceeds maximum allowed.",
+      "first_tick": 18,
+      "instruction": "open_position_probe"
+    },
+    {
+      "class": "expected",
+      "count": 2,
+      "error": "perps_core:MarketClosed",
+      "example": "Program log: AnchorError thrown in src/instructions/update_funding.rs:103. Error Code: MarketClosed. Error Number: 6027. Error Message: Market is outside trading hours.",
+      "first_tick": 60,
+      "instruction": "update_funding"
+    }
+  ],
+  "fatal_violation_count": 0,
+  "funding": {
+    "events": [
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 7497,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74975217,
+        "rate": 100,
+        "step": 7497,
+        "time": 1794420000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 12215,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74898012,
+        "rate": 63,
+        "step": 4718,
+        "time": 1794423600
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 16031,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74838047,
+        "rate": 51,
+        "step": 3816,
+        "time": 1794427200
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 20151,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74911740,
+        "rate": 55,
+        "step": 4120,
+        "time": 1794430800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 22037,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 75460975,
+        "rate": 25,
+        "step": 1886,
+        "time": 1794438000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 22561,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74984703,
+        "rate": 7,
+        "step": 524,
+        "time": 1794441600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 25168,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74501180,
+        "rate": 35,
+        "step": 2607,
+        "time": 1794445200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 28436,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74276486,
+        "rate": 44,
+        "step": 3268,
+        "time": 1794448800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 30449,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74571068,
+        "rate": 27,
+        "step": 2013,
+        "time": 1794452400
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 32019,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74789150,
+        "rate": 21,
+        "step": 1570,
+        "time": 1794456000
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 32465,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74472829,
+        "rate": 6,
+        "step": 446,
+        "time": 1794459600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 33663,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74877669,
+        "rate": 16,
+        "step": 1198,
+        "time": 1794463200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 35003,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74467881,
+        "rate": 18,
+        "step": 1340,
+        "time": 1794466800
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 35302,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74755994,
+        "rate": 4,
+        "step": 299,
+        "time": 1794470400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 35674,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74574984,
+        "rate": 5,
+        "step": 372,
+        "time": 1794474000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 37019,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74746922,
+        "rate": 18,
+        "step": 1345,
+        "time": 1794477600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 38112,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 78139663,
+        "rate": 14,
+        "step": 1093,
+        "time": 1794481200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 40368,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 77795477,
+        "rate": 29,
+        "step": 2256,
+        "time": 1794484800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 43092,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 77838145,
+        "rate": 35,
+        "step": 2724,
+        "time": 1794488400
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 45665,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 77973798,
+        "rate": 33,
+        "step": 2573,
+        "time": 1794492000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 46991,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 78033918,
+        "rate": 17,
+        "step": 1326,
+        "time": 1794495600
+      },
+      {
+        "by": "fill_quote",
+        "carry_secs": 0,
+        "cumulative": 48106,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74347275,
+        "rate": 15,
+        "step": 1115,
+        "time": 1794499200
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 49524,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74635674,
+        "rate": 19,
+        "step": 1418,
+        "time": 1794502800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 49822,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74536199,
+        "rate": 4,
+        "step": 298,
+        "time": 1794506400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 50341,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 74250981,
+        "rate": 7,
+        "step": 519,
+        "time": 1794510000
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 50783,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73755840,
+        "rate": 6,
+        "step": 442,
+        "time": 1794513600
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 51078,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73784211,
+        "rate": 4,
+        "step": 295,
+        "time": 1794517200
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 51738,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73436209,
+        "rate": 9,
+        "step": 660,
+        "time": 1794524400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 51223,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73638008,
+        "rate": -7,
+        "step": -515,
+        "time": 1794528000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 50562,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73529682,
+        "rate": -9,
+        "step": -661,
+        "time": 1794531600
+      },
+      {
+        "by": "fill_quote",
+        "carry_secs": 0,
+        "cumulative": 50781,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73102269,
+        "rate": 3,
+        "step": 219,
+        "time": 1794535200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 50416,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 73002147,
+        "rate": -5,
+        "step": -365,
+        "time": 1794538800
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 51070,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 72695637,
+        "rate": 9,
+        "step": 654,
+        "time": 1794542400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 52376,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 72588119,
+        "rate": 18,
+        "step": 1306,
+        "time": 1794546000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 53245,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 72479188,
+        "rate": 12,
+        "step": 869,
+        "time": 1794549600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 54256,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 72224551,
+        "rate": 14,
+        "step": 1011,
+        "time": 1794553200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 54544,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 72164862,
+        "rate": 4,
+        "step": 288,
+        "time": 1794556800
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 55333,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 71736293,
+        "rate": 11,
+        "step": 789,
+        "time": 1794560400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 56553,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 71807801,
+        "rate": 17,
+        "step": 1220,
+        "time": 1794564000
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 57769,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 71575460,
+        "rate": 17,
+        "step": 1216,
+        "time": 1794567600
+      },
+      {
+        "by": "match_orders",
+        "carry_secs": 0,
+        "cumulative": 59339,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 71396365,
+        "rate": 22,
+        "step": 1570,
+        "time": 1794571200
+      },
+      {
+        "by": "close_position",
+        "carry_secs": 0,
+        "cumulative": 60618,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 71066553,
+        "rate": 18,
+        "step": 1279,
+        "time": 1794574800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 62179,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70982482,
+        "rate": 22,
+        "step": 1561,
+        "time": 1794578400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 63449,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70597759,
+        "rate": 18,
+        "step": 1270,
+        "time": 1794582000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 64226,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70717368,
+        "rate": 11,
+        "step": 777,
+        "time": 1794585600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 16,
+        "step": 1127,
+        "time": 1794589200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794592800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794596400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794600000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794603600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794783600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794787200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794790800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794794400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794798000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794801600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794805200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794808800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794812400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794816000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794819600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794823200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794826800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794830400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794834000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794837600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794841200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794844800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794848400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794852000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794855600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794859200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794862800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794870000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794873600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794877200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794880800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794884400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794888000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794891600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794895200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794898800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794902400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794906000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794909600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794913200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794916800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794920400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794924000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794927600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794931200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794934800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794938400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794942000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794945600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794949200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794956400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794960000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794963600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794967200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794970800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794974400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794978000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794981600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794985200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794988800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794992400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794996000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1794999600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795003200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795006800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795010400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795014000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795017600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795021200
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795024800
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795028400
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795032000
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795035600
+      },
+      {
+        "by": "update_funding",
+        "carry_secs": 0,
+        "cumulative": 65353,
+        "periods": 1,
+        "periods_dropped": 0,
+        "price": 70468737,
+        "rate": 0,
+        "step": 0,
+        "time": 1795042800
+      }
+    ],
+    "periods": 120,
+    "periods_dropped": 0,
+    "pool_carry_from_keeper_cranks_usdc": 35.862352,
+    "updates": 120
+  },
+  "insurance": {
+    "final_usdc": 1530.706151,
+    "final_vault_usdc": 1697.045215,
+    "hourly": [
+      [
+        1794420000,
+        8.920018
+      ],
+      [
+        1794423600,
+        8.920018
+      ],
+      [
+        1794427200,
+        24.90496
+      ],
+      [
+        1794430800,
+        49.418125
+      ],
+      [
+        1794434400,
+        70.928614
+      ],
+      [
+        1794438000,
+        70.928614
+      ],
+      [
+        1794441600,
+        106.814757
+      ],
+      [
+        1794445200,
+        131.962708
+      ],
+      [
+        1794448800,
+        144.281507
+      ],
+      [
+        1794452400,
+        166.610714
+      ],
+      [
+        1794456000,
+        177.14768
+      ],
+      [
+        1794459600,
+        213.195215
+      ],
+      [
+        1794463200,
+        225.564074
+      ],
+      [
+        1794466800,
+        238.695067
+      ],
+      [
+        1794470400,
+        261.729826
+      ],
+      [
+        1794474000,
+        280.957715
+      ],
+      [
+        1794477600,
+        307.879387
+      ],
+      [
+        1794481200,
+        359.53507
+      ],
+      [
+        1794484800,
+        380.066543
+      ],
+      [
+        1794488400,
+        411.346725
+      ],
+      [
+        1794492000,
+        416.408017
+      ],
+      [
+        1794495600,
+        452.353987
+      ],
+      [
+        1794499200,
+        490.972204
+      ],
+      [
+        1794502800,
+        507.25373
+      ],
+      [
+        1794506400,
+        569.874827
+      ],
+      [
+        1794510000,
+        587.953926
+      ],
+      [
+        1794513600,
+        636.946409
+      ],
+      [
+        1794517200,
+        648.259996
+      ],
+      [
+        1794520800,
+        671.057615
+      ],
+      [
+        1794524400,
+        675.995833
+      ],
+      [
+        1794528000,
+        710.57792
+      ],
+      [
+        1794531600,
+        713.774278
+      ],
+      [
+        1794535200,
+        787.641191
+      ],
+      [
+        1794538800,
+        818.503226
+      ],
+      [
+        1794542400,
+        854.405204
+      ],
+      [
+        1794546000,
+        900.10416
+      ],
+      [
+        1794549600,
+        913.877949
+      ],
+      [
+        1794553200,
+        952.436857
+      ],
+      [
+        1794556800,
+        990.896037
+      ],
+      [
+        1794560400,
+        1013.798021
+      ],
+      [
+        1794564000,
+        1073.758681
+      ],
+      [
+        1794567600,
+        1075.721936
+      ],
+      [
+        1794571200,
+        1120.012222
+      ],
+      [
+        1794574800,
+        1131.756038
+      ],
+      [
+        1794578400,
+        1249.309869
+      ],
+      [
+        1794582000,
+        1283.238455
+      ],
+      [
+        1794585600,
+        1294.681854
+      ],
+      [
+        1794589200,
+        1321.489353
+      ]
+    ],
+    "vault_minus_insurance_usdc": 166.339064
+  },
+  "invariants": {
+    "10_predicted_rejections": {
+      "checks": 3567,
+      "failures": 0,
+      "ok": true
+    },
+    "11_session_model": {
+      "checks": 1476,
+      "failures": 0,
+      "ok": true
+    },
+    "12_collusion_no_bad_debt": {
+      "checks": 0,
+      "failures": 0,
+      "ok": true
+    },
+    "13_probe_outcomes": {
+      "checks": 2,
+      "failures": 0,
+      "ok": true
+    },
+    "14_lp_gates": {
+      "checks": 17,
+      "failures": 0,
+      "ok": true
+    },
+    "15_weekend_criterion": {
+      "checks": 192,
+      "failures": 0,
+      "ok": true
+    },
+    "16_coverage": {
+      "checks": 2,
+      "failures": 0,
+      "ok": true
+    },
+    "1_open_interest": {
+      "checks": 1476,
+      "failures": 0,
+      "ok": true
+    },
+    "2_solvency": {
+      "checks": 1477,
+      "failures": 0,
+      "ok": true
+    },
+    "2a_bucket_identity": {
+      "checks": 2952,
+      "failures": 0,
+      "ok": true
+    },
+    "2b_vault_ledger": {
+      "checks": 1476,
+      "failures": 0,
+      "ok": true
+    },
+    "2c_pool_aggregates": {
+      "checks": 25253,
+      "failures": 0,
+      "ok": true
+    },
+    "3_liquidation_predicate": {
+      "checks": 36573,
+      "failures": 0,
+      "ok": true
+    },
+    "3_no_unliquidated_positions": {
+      "checks": 36573,
+      "failures": 0,
+      "ok": true
+    },
+    "4_pair_settlement": {
+      "checks": 520,
+      "failures": 0,
+      "ok": true
+    },
+    "5_allowance_tracked": {
+      "checks": 20374,
+      "failures": 0,
+      "ok": true
+    },
+    "6_unexpected_errors": {
+      "checks": 46,
+      "failures": 0,
+      "ok": true
+    },
+    "7_final_conservation": {
+      "checks": 6,
+      "failures": 0,
+      "ok": true
+    },
+    "8_fill_accounting": {
+      "checks": 397,
+      "failures": 0,
+      "ok": true
+    },
+    "9_settlement_accounting": {
+      "checks": 41497,
+      "failures": 0,
+      "ok": true
+    },
+    "9b_bad_debt_accounting": {
+      "checks": 659,
+      "failures": 0,
+      "ok": true
+    }
+  },
+  "leverage_clamped_entries": 4,
+  "liquidations": {
+    "by_route": {
+      "mm_registry": 1
+    },
+    "count": 1,
+    "events": [
+      {
+        "closed_contracts": 37.583259,
+        "deficit_usdc": 0.0,
+        "held_ticks": 491,
+        "leverage_x": 10.0,
+        "maintenance_bps": 500,
+        "margin_bps": 498,
+        "owner": "degen-1",
+        "owner_leftover_usdc": 0.0,
+        "penalty_usdc": 53.327541,
+        "pre_close_window": false,
+        "reward_top_up_usdc": 0.0,
+        "reward_usdc": 10.665508,
+        "route": "mm_registry",
+        "side": 0,
+        "size_contracts": 60.0,
+        "stage": "stage1_partial",
+        "tick": 536,
+        "time": 1794577200
+      }
+    ],
+    "failed_attempts": {},
+    "in_pre_close_window": 0,
+    "keeper_tokens_usdc": 10.665508,
+    "rewards_usdc": 10.665508
+  },
+  "lps": [
+    {
+      "deposited_usdc": 1000000.0,
+      "final_tokens_usdc": 1001017.286301,
+      "minted_usdc": 1000000.0,
+      "name": "protocol-seed",
+      "own_flows": {},
+      "persona": "seed",
+      "pnl_usdc": 1017.286301,
+      "shares_left": 0,
+      "withdrawn_usdc": 1001017.286301
+    },
+    {
+      "deposited_usdc": 125000.0,
+      "final_tokens_usdc": 200074.585804,
+      "minted_usdc": 200000.0,
+      "name": "lp-steady",
+      "own_flows": {
+        "deposit:ok": 2,
+        "request:ok": 2,
+        "withdraw:ok": 1
+      },
+      "persona": "steady",
+      "pnl_usdc": 74.585804,
+      "shares_left": 0,
+      "withdrawn_usdc": 125074.585804
+    },
+    {
+      "deposited_usdc": 80000.0,
+      "final_tokens_usdc": 100081.462984,
+      "minted_usdc": 100000.0,
+      "name": "lp-gap",
+      "own_flows": {
+        "deposit:ok": 1,
+        "request:FundingStale": 5,
+        "request:ok": 1,
+        "withdraw:LpFlowWindowClosed": 14
+      },
+      "persona": "gap",
+      "pnl_usdc": 81.462984,
+      "shares_left": 0,
+      "withdrawn_usdc": 80081.462984
+    },
+    {
+      "deposited_usdc": 50000.0,
+      "final_tokens_usdc": 50050.914365,
+      "minted_usdc": 50000.0,
+      "name": "lp-lapse",
+      "own_flows": {
+        "deposit:ok": 1,
+        "request:ok": 1
+      },
+      "persona": "lapse",
+      "pnl_usdc": 50.914365,
+      "shares_left": 0,
+      "withdrawn_usdc": 50050.914365
+    }
+  ],
+  "market_makers": [
+    {
+      "allowance_refills": 1,
+      "avg_gross_notional_usdc": 115073.6315046252,
+      "avg_locked_usdc": 21033.175096062496,
+      "avg_locked_vs_net_only_margin": 30.257307530231262,
+      "avg_net_only_margin_usdc": 695.1436467057562,
+      "close_fees_bps_of_volume": 5.000001215322511,
+      "close_fees_usdc": 118.425384,
+      "fills": 67,
+      "half_spread_bps": 4.0,
+      "inventory_closes": 0,
+      "name": "mm-tight",
+      "pair_closes": 10,
+      "peak_gross_contracts": 2953.516,
+      "peak_locked_usdc": 37967.546888,
+      "pnl_usdc": -212.789432,
+      "quote_contracts": 60,
+      "quote_reposts": 0,
+      "spread_captured_bps_of_volume": 1.3178987702139608,
+      "spread_captured_usdc": 31.214526,
+      "spread_minus_close_fees_usdc": -87.210858,
+      "volume_usdc": 236850.71043
+    },
+    {
+      "allowance_refills": 1,
+      "avg_gross_notional_usdc": 61673.919016663865,
+      "avg_locked_usdc": 11422.322472166668,
+      "avg_locked_vs_net_only_margin": 10.821191171537233,
+      "avg_net_only_margin_usdc": 1055.551305868302,
+      "close_fees_bps_of_volume": 5.000000432546235,
+      "close_fees_usdc": 67.143117,
+      "fills": 12,
+      "half_spread_bps": 10.0,
+      "inventory_closes": 0,
+      "name": "mm-wide",
+      "pair_closes": 0,
+      "peak_gross_contracts": 1823.374,
+      "peak_locked_usdc": 23813.460431,
+      "pnl_usdc": -13.81696,
+      "quote_contracts": 200,
+      "quote_reposts": 1,
+      "spread_captured_bps_of_volume": 5.972144392539904,
+      "spread_captured_usdc": 80.197671,
+      "spread_minus_close_fees_usdc": 13.054554,
+      "volume_usdc": 134286.222383
+    }
+  ],
+  "oracle": {
+    "adversary_moves": [],
+    "end": 70.468737,
+    "gaps": [
+      {
+        "move_pct": 0.38737860192676915,
+        "time": 1794438000
+      },
+      {
+        "move_pct": -0.3482859402308481,
+        "time": 1794524400
+      }
+    ],
+    "jumps": [
+      {
+        "move_pct": 4.584830437050848,
+        "time": 1794478200
+      },
+      {
+        "move_pct": -4.7793098741031566,
+        "time": 1794496800
+      }
+    ],
+    "max": 78.394447,
+    "min": 70.429334,
+    "outages": 3,
+    "start": 75.0,
+    "wide_confidence": 0
+  },
+  "orderbook": {
+    "expired_closed": 72,
+    "match_skips": {
+      "predicted_FillTooSmall": 16
+    },
+    "matches": 82,
+    "orders_cancelled": 163,
+    "orders_placed": 321
+  },
+  "personas": [
+    {
+      "agents": 2,
+      "persona": "market_maker",
+      "pnl_usdc": -226.606392
+    },
+    {
+      "agents": 3,
+      "persona": "momentum",
+      "pnl_usdc": 61.808052
+    },
+    {
+      "agents": 2,
+      "persona": "mean_reversion",
+      "pnl_usdc": -361.932426
+    },
+    {
+      "agents": 2,
+      "persona": "degen",
+      "pnl_usdc": -1939.449225
+    },
+    {
+      "agents": 3,
+      "persona": "limit",
+      "pnl_usdc": -435.399626
+    },
+    {
+      "agents": 2,
+      "persona": "house",
+      "pnl_usdc": -30.38056
+    }
+  ],
+  "pool": {
+    "adl": {
+      "by_kind": {},
+      "events": []
+    },
+    "after_redemption": {
+      "cash_usdc": 1.001021,
+      "lp_shares": 1000000,
+      "nav_redeem_usdc": 1.00102
+    },
+    "bad_debt_cum_usdc": 0.0,
+    "bad_debt_recovered_usdc": 0.0,
+    "cash_end_usdc": 1.001021,
+    "deficits": {
+      "beyond_insurance_usdc": 0.0,
+      "events": [],
+      "lp_absorbed_usdc": 0.0,
+      "pending_usdc": 0.0,
+      "total_usdc": 0.0
+    },
+    "funding_periods_dropped": 0,
+    "haircuts": {},
+    "hourly": [
+      {
+        "pool": {
+          "b_usdc": 1230011.668798,
+          "cap_nav_usdc": 1230011.668798,
+          "cash_usdc": 1230066.752825,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1230012.715808,
+          "nav_redeem_usdc": 1230011.668798,
+          "net_contracts": 264.241,
+          "net_notional_usdc": 19811.526316,
+          "net_over_cap": 0.04026694790497465,
+          "nps": 1000009,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 0.991113,
+          "u_usdc": 54.03702
+        },
+        "time": 1794420000
+      },
+      {
+        "pool": {
+          "b_usdc": 1255033.317287,
+          "cap_nav_usdc": 1230032.644484,
+          "cash_usdc": 1255070.002966,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1255034.363227,
+          "nav_redeem_usdc": 1255033.317287,
+          "net_contracts": 264.241,
+          "net_notional_usdc": 19791.125589,
+          "net_over_cap": 0.04022479744288087,
+          "nps": 1000026,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 0.991113,
+          "u_usdc": 35.639746
+        },
+        "time": 1794423600
+      },
+      {
+        "pool": {
+          "b_usdc": 1254983.113625,
+          "cap_nav_usdc": 1204983.859652,
+          "cash_usdc": 1255151.824794,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1254991.3042,
+          "nav_redeem_usdc": 1254983.113625,
+          "net_contracts": 739.74,
+          "net_notional_usdc": 55360.696888,
+          "net_over_cap": 0.1148577560698369,
+          "nps": 999986,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 2.767216,
+          "u_usdc": 160.520629
+        },
+        "time": 1794427200
+      },
+      {
+        "pool": {
+          "b_usdc": 1254915.743624,
+          "cap_nav_usdc": 1204919.173711,
+          "cash_usdc": 1255367.641934,
+          "drawdown_bps": 2,
+          "nav_mint_usdc": 1254947.980188,
+          "nav_redeem_usdc": 1254915.743624,
+          "net_contracts": 1466.843,
+          "net_notional_usdc": 109883.761437,
+          "net_over_cap": 0.22798990138602365,
+          "nps": 999933,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 5.4909,
+          "u_usdc": 419.661805
+        },
+        "time": 1794430800
+      },
+      {
+        "pool": {
+          "b_usdc": 1254509.893358,
+          "cap_nav_usdc": 1204529.492754,
+          "cash_usdc": 1255319.305615,
+          "drawdown_bps": 5,
+          "nav_mint_usdc": 1254520.218748,
+          "nav_redeem_usdc": 1254509.893358,
+          "net_contracts": 828.731,
+          "net_notional_usdc": 62295.529436,
+          "net_over_cap": 0.1292943215810544,
+          "nps": 999609,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 7.88095,
+          "u_usdc": 799.086938
+        },
+        "time": 1794434400
+      },
+      {
+        "pool": {
+          "b_usdc": 1254270.09651,
+          "cap_nav_usdc": 1204299.249552,
+          "cash_usdc": 1255473.71625,
+          "drawdown_bps": 7,
+          "nav_mint_usdc": 1254280.461898,
+          "nav_redeem_usdc": 1254270.09651,
+          "net_contracts": 828.731,
+          "net_notional_usdc": 62536.849273,
+          "net_over_cap": 0.12981999552076393,
+          "nps": 999418,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 7.88095,
+          "u_usdc": 1193.254423
+        },
+        "time": 1794438000
+      },
+      {
+        "pool": {
+          "b_usdc": 1254378.1046,
+          "cap_nav_usdc": 1204402.954537,
+          "cash_usdc": 1255096.74794,
+          "drawdown_bps": 6,
+          "nav_mint_usdc": 1254378.751642,
+          "nav_redeem_usdc": 1254378.1046,
+          "net_contracts": 207.69,
+          "net_notional_usdc": 15573.572967,
+          "net_over_cap": 0.03232633419806504,
+          "nps": 999504,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 11.868296,
+          "u_usdc": 717.996371
+        },
+        "time": 1794441600
+      },
+      {
+        "pool": {
+          "b_usdc": 1254668.406446,
+          "cap_nav_usdc": 1204681.690589,
+          "cash_usdc": 1255036.837976,
+          "drawdown_bps": 4,
+          "nav_mint_usdc": 1254681.914858,
+          "nav_redeem_usdc": 1254668.406446,
+          "net_contracts": 952.145,
+          "net_notional_usdc": 70935.926032,
+          "net_over_cap": 0.14720885729847358,
+          "nps": 999736,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 14.662507,
+          "u_usdc": 354.923195
+        },
+        "time": 1794445200
+      },
+      {
+        "pool": {
+          "b_usdc": 1254850.801614,
+          "cap_nav_usdc": 1204856.819028,
+          "cash_usdc": 1255317.749538,
+          "drawdown_bps": 2,
+          "nav_mint_usdc": 1254874.672194,
+          "nav_redeem_usdc": 1254850.801614,
+          "net_contracts": 1267.62,
+          "net_notional_usdc": 94154.359184,
+          "net_over_cap": 0.1953642077984785,
+          "nps": 999881,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 16.03126,
+          "u_usdc": 443.077439
+        },
+        "time": 1794448800
+      },
+      {
+        "pool": {
+          "b_usdc": 1254480.686479,
+          "cap_nav_usdc": 1204501.449494,
+          "cash_usdc": 1255434.400435,
+          "drawdown_bps": 5,
+          "nav_mint_usdc": 1254494.623595,
+          "nav_redeem_usdc": 1254480.686479,
+          "net_contracts": 966.681,
+          "net_notional_usdc": 72086.434586,
+          "net_over_cap": 0.1496188207500349,
+          "nps": 999586,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 18.512282,
+          "u_usdc": 939.776939
+        },
+        "time": 1794452400
+      },
+      {
+        "pool": {
+          "b_usdc": 1254282.268897,
+          "cap_nav_usdc": 1124356.659625,
+          "cash_usdc": 1255414.821929,
+          "drawdown_bps": 7,
+          "nav_mint_usdc": 1254288.670109,
+          "nav_redeem_usdc": 1254282.268897,
+          "net_contracts": 654.17,
+          "net_notional_usdc": 48924.818256,
+          "net_over_cap": 0.10878402737508044,
+          "nps": 999428,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 19.683054,
+          "u_usdc": 1126.151911
+        },
+        "time": 1794456000
+      },
+      {
+        "pool": {
+          "b_usdc": 1254357.159295,
+          "cap_nav_usdc": 1124423.792455,
+          "cash_usdc": 1255146.044656,
+          "drawdown_bps": 6,
+          "nav_mint_usdc": 1254365.541963,
+          "nav_redeem_usdc": 1254357.159295,
+          "net_contracts": 750.193,
+          "net_notional_usdc": 55868.995006,
+          "net_over_cap": 0.12421694422709377,
+          "nps": 999488,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 23.688332,
+          "u_usdc": 780.502774
+        },
+        "time": 1794459600
+      },
+      {
+        "pool": {
+          "b_usdc": 1254011.790052,
+          "cap_nav_usdc": 1124114.1985,
+          "cash_usdc": 1255039.130718,
+          "drawdown_bps": 9,
+          "nav_mint_usdc": 1254015.272992,
+          "nav_redeem_usdc": 1254011.790052,
+          "net_contracts": 482.25,
+          "net_notional_usdc": 36109.755876,
+          "net_over_cap": 0.08030713410653535,
+          "nps": 999212,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 25.062647,
+          "u_usdc": 1023.857803
+        },
+        "time": 1794463200
+      },
+      {
+        "pool": {
+          "b_usdc": 1254257.72485,
+          "cap_nav_usdc": 1124334.657989,
+          "cash_usdc": 1255265.07943,
+          "drawdown_bps": 7,
+          "nav_mint_usdc": 1254264.942406,
+          "nav_redeem_usdc": 1254257.72485,
+          "net_contracts": 696.129,
+          "net_notional_usdc": 51839.251533,
+          "net_over_cap": 0.11526650709522816,
+          "nps": 999408,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 26.521645,
+          "u_usdc": 1000.137121
+        },
+        "time": 1794466800
+      },
+      {
+        "pool": {
+          "b_usdc": 1254179.310977,
+          "cap_nav_usdc": 1124264.366666,
+          "cash_usdc": 1255456.731704,
+          "drawdown_bps": 8,
+          "nav_mint_usdc": 1254179.880821,
+          "nav_redeem_usdc": 1254179.310977,
+          "net_contracts": 195.191,
+          "net_notional_usdc": 14591.697225,
+          "net_over_cap": 0.03244721094441426,
+          "nps": 999346,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 29.081059,
+          "u_usdc": 1276.850988
+        },
+        "time": 1794470400
+      },
+      {
+        "pool": {
+          "b_usdc": 1254113.791889,
+          "cap_nav_usdc": 1124205.634413,
+          "cash_usdc": 1255377.218438,
+          "drawdown_bps": 8,
+          "nav_mint_usdc": 1254114.630343,
+          "nav_redeem_usdc": 1254113.791889,
+          "net_contracts": 237.07,
+          "net_notional_usdc": 17679.491457,
+          "net_over_cap": 0.039315519589597336,
+          "nps": 999294,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 31.21749,
+          "u_usdc": 1262.588194
+        },
+        "time": 1794474000
+      },
+      {
+        "pool": {
+          "b_usdc": 1253911.011308,
+          "cap_nav_usdc": 1124023.858985,
+          "cash_usdc": 1255055.183262,
+          "drawdown_bps": 10,
+          "nav_mint_usdc": 1253917.270362,
+          "nav_redeem_usdc": 1253911.011308,
+          "net_contracts": 647.048,
+          "net_notional_usdc": 48364.846387,
+          "net_over_cap": 0.10757077352137732,
+          "nps": 999132,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 34.208783,
+          "u_usdc": 1137.912989
+        },
+        "time": 1794477600
+      },
+      {
+        "pool": {
+          "b_usdc": 1251727.105248,
+          "cap_nav_usdc": 1122066.174193,
+          "cash_usdc": 1256739.344827,
+          "drawdown_bps": 27,
+          "nav_mint_usdc": 1251731.414725,
+          "nav_redeem_usdc": 1251727.105248,
+          "net_contracts": 525.11,
+          "net_notional_usdc": 41031.918438,
+          "net_over_cap": 0.09142045135508724,
+          "nps": 997392,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 39.948291,
+          "u_usdc": 5007.930213
+        },
+        "time": 1794481200
+      },
+      {
+        "pool": {
+          "b_usdc": 1251929.919286,
+          "cap_nav_usdc": 1122247.979613,
+          "cash_usdc": 1256848.454433,
+          "drawdown_bps": 26,
+          "nav_mint_usdc": 1251949.053596,
+          "nav_redeem_usdc": 1251929.919286,
+          "net_contracts": 1108.949,
+          "net_notional_usdc": 86271.216424,
+          "net_over_cap": 0.19218394238889625,
+          "nps": 997554,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 42.229563,
+          "u_usdc": 4899.400954
+        },
+        "time": 1794484800
+      },
+      {
+        "pool": {
+          "b_usdc": 1251886.055322,
+          "cap_nav_usdc": 1122208.659325,
+          "cash_usdc": 1257027.714006,
+          "drawdown_bps": 26,
+          "nav_mint_usdc": 1251928.066392,
+          "nav_redeem_usdc": 1251886.055322,
+          "net_contracts": 1642.742,
+          "net_notional_usdc": 127867.989994,
+          "net_over_cap": 0.28485787587602385,
+          "nps": 997519,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 45.705137,
+          "u_usdc": 5099.647737
+        },
+        "time": 1794488400
+      },
+      {
+        "pool": {
+          "b_usdc": 1251670.498648,
+          "cap_nav_usdc": 1122015.431223,
+          "cash_usdc": 1257110.328252,
+          "drawdown_bps": 28,
+          "nav_mint_usdc": 1251705.54533,
+          "nav_redeem_usdc": 1251670.498648,
+          "net_contracts": 1499.107,
+          "net_notional_usdc": 116891.066399,
+          "net_over_cap": 0.2604488832020528,
+          "nps": 997347,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 46.267501,
+          "u_usdc": 5404.783041
+        },
+        "time": 1794492000
+      },
+      {
+        "pool": {
+          "b_usdc": 1251578.927138,
+          "cap_nav_usdc": 1121933.345205,
+          "cash_usdc": 1256791.033615,
+          "drawdown_bps": 28,
+          "nav_mint_usdc": 1251585.034834,
+          "nav_redeem_usdc": 1251578.927138,
+          "net_contracts": 625.568,
+          "net_notional_usdc": 48815.522016,
+          "net_over_cap": 0.10877545048605453,
+          "nps": 997274,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 50.261493,
+          "u_usdc": 5205.998886
+        },
+        "time": 1794495600
+      },
+      {
+        "pool": {
+          "b_usdc": 1253818.740484,
+          "cap_nav_usdc": 1123941.146091,
+          "cash_usdc": 1257688.264721,
+          "drawdown_bps": 11,
+          "nav_mint_usdc": 1253823.217111,
+          "nav_redeem_usdc": 1253818.740484,
+          "net_contracts": 548.678,
+          "net_notional_usdc": 40792.714153,
+          "net_over_cap": 0.09073587681809367,
+          "nps": 999059,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 54.552396,
+          "u_usdc": 3865.047717
+        },
+        "time": 1794499200
+      },
+      {
+        "pool": {
+          "b_usdc": 1253552.199448,
+          "cap_nav_usdc": 1123702.214875,
+          "cash_usdc": 1258064.099246,
+          "drawdown_bps": 13,
+          "nav_mint_usdc": 1253568.18279,
+          "nav_redeem_usdc": 1253552.199448,
+          "net_contracts": 1034.765,
+          "net_notional_usdc": 77230.383207,
+          "net_over_cap": 0.17182128455533716,
+          "nps": 998846,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 56.361454,
+          "u_usdc": 4495.916597
+        },
+        "time": 1794502800
+      },
+      {
+        "pool": {
+          "b_usdc": 1253409.928896,
+          "cap_nav_usdc": 1123574.681506,
+          "cash_usdc": 1258012.175416,
+          "drawdown_bps": 14,
+          "nav_mint_usdc": 1253410.773136,
+          "nav_redeem_usdc": 1253409.928896,
+          "net_contracts": 237.938,
+          "net_notional_usdc": 17734.994118,
+          "net_over_cap": 0.03946109326313013,
+          "nps": 998733,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 63.31935,
+          "u_usdc": 4601.402417
+        },
+        "time": 1794506400
+      },
+      {
+        "pool": {
+          "b_usdc": 1253477.597644,
+          "cap_nav_usdc": 1123635.340745,
+          "cash_usdc": 1258112.325971,
+          "drawdown_bps": 13,
+          "nav_mint_usdc": 1253480.099162,
+          "nav_redeem_usdc": 1253477.597644,
+          "net_contracts": 410.404,
+          "net_notional_usdc": 30472.899607,
+          "net_over_cap": 0.06779979790150525,
+          "nps": 998787,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 65.328137,
+          "u_usdc": 4632.226948
+        },
+        "time": 1794510000
+      },
+      {
+        "pool": {
+          "b_usdc": 1228730.250363,
+          "cap_nav_usdc": 1123838.612419,
+          "cash_usdc": 1233417.09207,
+          "drawdown_bps": 11,
+          "nav_mint_usdc": 1228732.083865,
+          "nav_redeem_usdc": 1228730.250363,
+          "net_contracts": 352.526,
+          "net_notional_usdc": 26000.851252,
+          "net_over_cap": 0.05783937961526926,
+          "nps": 998967,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 70.771742,
+          "u_usdc": 4685.008358
+        },
+        "time": 1794513600
+      },
+      {
+        "pool": {
+          "b_usdc": 1228721.403478,
+          "cap_nav_usdc": 1123830.520756,
+          "cash_usdc": 1233849.075872,
+          "drawdown_bps": 12,
+          "nav_mint_usdc": 1228722.363876,
+          "nav_redeem_usdc": 1228721.403478,
+          "net_contracts": 255.069,
+          "net_notional_usdc": 18820.064916,
+          "net_over_cap": 0.04186588762365111,
+          "nps": 998960,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 72.028804,
+          "u_usdc": 5126.712153
+        },
+        "time": 1794517200
+      },
+      {
+        "pool": {
+          "b_usdc": 1228722.64898,
+          "cap_nav_usdc": 1103852.49704,
+          "cash_usdc": 1233907.2992,
+          "drawdown_bps": 12,
+          "nav_mint_usdc": 1228727.345034,
+          "nav_redeem_usdc": 1228722.64898,
+          "net_contracts": 564.447,
+          "net_notional_usdc": 41595.719958,
+          "net_over_cap": 0.09420579305101827,
+          "nps": 998961,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 74.561872,
+          "u_usdc": 5179.954335
+        },
+        "time": 1794520800
+      },
+      {
+        "pool": {
+          "b_usdc": 1228867.910051,
+          "cap_nav_usdc": 1103982.995811,
+          "cash_usdc": 1234289.445306,
+          "drawdown_bps": 10,
+          "nav_mint_usdc": 1228870.463841,
+          "nav_redeem_usdc": 1228867.910051,
+          "net_contracts": 416.96,
+          "net_notional_usdc": 30619.961705,
+          "net_over_cap": 0.06933974939194192,
+          "nps": 999079,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 75.110562,
+          "u_usdc": 5418.98163
+        },
+        "time": 1794524400
+      },
+      {
+        "pool": {
+          "b_usdc": 1228720.286829,
+          "cap_nav_usdc": 1103850.374945,
+          "cash_usdc": 1234524.78472,
+          "drawdown_bps": 12,
+          "nav_mint_usdc": 1228723.820541,
+          "nav_redeem_usdc": 1228720.286829,
+          "net_contracts": -489.811,
+          "net_notional_usdc": 36068.706337,
+          "net_over_cap": 0.08168839535611233,
+          "nps": 998959,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 78.953013,
+          "u_usdc": 5800.96435
+        },
+        "time": 1794528000
+      },
+      {
+        "pool": {
+          "b_usdc": 1228673.767601,
+          "cap_nav_usdc": 1103808.583279,
+          "cash_usdc": 1234718.021097,
+          "drawdown_bps": 12,
+          "nav_mint_usdc": 1228678.818778,
+          "nav_redeem_usdc": 1228673.767601,
+          "net_contracts": -586.051,
+          "net_notional_usdc": 43092.143666,
+          "net_over_cap": 0.09759876920414375,
+          "nps": 998922,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 79.308163,
+          "u_usdc": 6039.202488
+        },
+        "time": 1794531600
+      },
+      {
+        "pool": {
+          "b_usdc": 1228538.845503,
+          "cap_nav_usdc": 1103687.372772,
+          "cash_usdc": 1234320.22292,
+          "drawdown_bps": 13,
+          "nav_mint_usdc": 1228539.3854,
+          "nav_redeem_usdc": 1228538.845503,
+          "net_contracts": 192.11,
+          "net_notional_usdc": 14043.676898,
+          "net_over_cap": 0.03181081265505505,
+          "nps": 998812,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 87.515589,
+          "u_usdc": 5780.837675
+        },
+        "time": 1794535200
+      },
+      {
+        "pool": {
+          "b_usdc": 1228585.839847,
+          "cap_nav_usdc": 1103729.59127,
+          "cash_usdc": 1234904.768873,
+          "drawdown_bps": 13,
+          "nav_mint_usdc": 1228587.641596,
+          "nav_redeem_usdc": 1228585.839847,
+          "net_contracts": -351.255,
+          "net_notional_usdc": 25642.369145,
+          "net_over_cap": 0.05808118525547267,
+          "nps": 998850,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 90.9447,
+          "u_usdc": 6317.12745
+        },
+        "time": 1794538800
+      },
+      {
+        "pool": {
+          "b_usdc": 1228714.637889,
+          "cap_nav_usdc": 1103845.300084,
+          "cash_usdc": 1235290.153056,
+          "drawdown_bps": 12,
+          "nav_mint_usdc": 1228722.61222,
+          "nav_redeem_usdc": 1228714.637889,
+          "net_contracts": 740.573,
+          "net_notional_usdc": 53836.425981,
+          "net_over_cap": 0.12192928206720448,
+          "nps": 998955,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 94.933806,
+          "u_usdc": 6567.541021
+        },
+        "time": 1794542400
+      },
+      {
+        "pool": {
+          "b_usdc": 1228854.091263,
+          "cap_nav_usdc": 1103970.581371,
+          "cash_usdc": 1235862.09347,
+          "drawdown_bps": 10,
+          "nav_mint_usdc": 1228879.761364,
+          "nav_redeem_usdc": 1228854.091263,
+          "net_contracts": 1329.728,
+          "net_notional_usdc": 96522.454302,
+          "net_over_cap": 0.21858022290351842,
+          "nps": 999068,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 100.011463,
+          "u_usdc": 6982.332295
+        },
+        "time": 1794546000
+      },
+      {
+        "pool": {
+          "b_usdc": 1228956.517238,
+          "cap_nav_usdc": 1104062.598205,
+          "cash_usdc": 1236271.794937,
+          "drawdown_bps": 10,
+          "nav_mint_usdc": 1228968.603166,
+          "nav_redeem_usdc": 1228956.517238,
+          "net_contracts": 913.086,
+          "net_notional_usdc": 66179.731855,
+          "net_over_cap": 0.1498550262516725,
+          "nps": 999151,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 101.541882,
+          "u_usdc": 7303.191956
+        },
+        "time": 1794549600
+      },
+      {
+        "pool": {
+          "b_usdc": 1229192.795361,
+          "cap_nav_usdc": 1104274.864331,
+          "cash_usdc": 1236814.797181,
+          "drawdown_bps": 8,
+          "nav_mint_usdc": 1229204.769383,
+          "nav_redeem_usdc": 1229192.795361,
+          "net_contracts": 910.45,
+          "net_notional_usdc": 65756.842458,
+          "net_over_cap": 0.14886882917922184,
+          "nps": 999344,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 105.826201,
+          "u_usdc": 7610.027977
+        },
+        "time": 1794553200
+      },
+      {
+        "pool": {
+          "b_usdc": 1229205.453348,
+          "cap_nav_usdc": 1104286.235937,
+          "cash_usdc": 1237407.459861,
+          "drawdown_bps": 8,
+          "nav_mint_usdc": 1229207.269596,
+          "nav_redeem_usdc": 1229205.453348,
+          "net_contracts": 354.703,
+          "net_notional_usdc": 25597.093046,
+          "net_over_cap": 0.05794940707623817,
+          "nps": 999354,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 110.099441,
+          "u_usdc": 8200.190452
+        },
+        "time": 1794556800
+      },
+      {
+        "pool": {
+          "b_usdc": 1229411.290183,
+          "cap_nav_usdc": 1104471.154401,
+          "cash_usdc": 1237706.619546,
+          "drawdown_bps": 6,
+          "nav_mint_usdc": 1229420.846884,
+          "nav_redeem_usdc": 1229411.290183,
+          "net_contracts": 816.133,
+          "net_notional_usdc": 58546.356015,
+          "net_over_cap": 0.13252124281768157,
+          "nps": 999521,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 112.644103,
+          "u_usdc": 8285.772851
+        },
+        "time": 1794560400
+      },
+      {
+        "pool": {
+          "b_usdc": 1229362.732201,
+          "cap_nav_usdc": 1104427.531172,
+          "cash_usdc": 1238111.569211,
+          "drawdown_bps": 6,
+          "nav_mint_usdc": 1229386.920812,
+          "nav_redeem_usdc": 1229362.732201,
+          "net_contracts": 1297.78,
+          "net_notional_usdc": 93190.727982,
+          "net_over_cap": 0.21094803722229644,
+          "nps": 999482,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 119.306393,
+          "u_usdc": 8724.648598
+        },
+        "time": 1794564000
+      },
+      {
+        "pool": {
+          "b_usdc": 1229653.959294,
+          "cap_nav_usdc": 1104689.162024,
+          "cash_usdc": 1238544.743435,
+          "drawdown_bps": 4,
+          "nav_mint_usdc": 1229675.891839,
+          "nav_redeem_usdc": 1229653.959294,
+          "net_contracts": 1237.78,
+          "net_notional_usdc": 88594.672879,
+          "net_over_cap": 0.20049683640572194,
+          "nps": 999718,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 119.524532,
+          "u_usdc": 8868.851797
+        },
+        "time": 1794567600
+      },
+      {
+        "pool": {
+          "b_usdc": 1230011.838119,
+          "cap_nav_usdc": 1105010.67106,
+          "cash_usdc": 1239016.960563,
+          "drawdown_bps": 1,
+          "nav_mint_usdc": 1230052.947367,
+          "nav_redeem_usdc": 1230011.838119,
+          "net_contracts": 1696.737,
+          "net_notional_usdc": 121140.854162,
+          "net_over_cap": 0.27407168395440384,
+          "nps": 1000009,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 124.445673,
+          "u_usdc": 8964.013403
+        },
+        "time": 1794571200
+      },
+      {
+        "pool": {
+          "b_usdc": 1230520.168995,
+          "cap_nav_usdc": 1105467.342309,
+          "cash_usdc": 1239796.19925,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1230553.365979,
+          "nav_redeem_usdc": 1230520.168995,
+          "net_contracts": 1528.266,
+          "net_notional_usdc": 108608.596688,
+          "net_over_cap": 0.2456169271838194,
+          "nps": 1000423,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 125.75054,
+          "u_usdc": 9242.83348
+        },
+        "time": 1794574800
+      },
+      {
+        "pool": {
+          "b_usdc": 1230669.514465,
+          "cap_nav_usdc": 1105601.510398,
+          "cash_usdc": 1239582.336262,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1230694.677524,
+          "nav_redeem_usdc": 1230669.514465,
+          "net_contracts": 1331.337741,
+          "net_notional_usdc": 94501.657237,
+          "net_over_cap": 0.2136883324331314,
+          "nps": 1000544,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 134.071837,
+          "u_usdc": 8887.658905
+        },
+        "time": 1794578400
+      },
+      {
+        "pool": {
+          "b_usdc": 1231185.126251,
+          "cap_nav_usdc": 1106064.722628,
+          "cash_usdc": 1240230.15941,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1231203.684928,
+          "nav_redeem_usdc": 1231185.126251,
+          "net_contracts": 1146.460741,
+          "net_notional_usdc": 80937.559097,
+          "net_over_cap": 0.1829403773603164,
+          "nps": 1000963,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 137.841675,
+          "u_usdc": 9026.474647
+        },
+        "time": 1794582000
+      },
+      {
+        "pool": {
+          "b_usdc": 1231083.204461,
+          "cap_nav_usdc": 1105973.15874,
+          "cash_usdc": 1240840.618544,
+          "drawdown_bps": 1,
+          "nav_mint_usdc": 1231091.966634,
+          "nav_redeem_usdc": 1231083.204461,
+          "net_contracts": 787.080741,
+          "net_notional_usdc": 55660.278408,
+          "net_over_cap": 0.12581742596586157,
+          "nps": 1000880,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 139.113163,
+          "u_usdc": 9748.652083
+        },
+        "time": 1794585600
+      },
+      {
+        "pool": {
+          "b_usdc": 1231252.12383,
+          "cap_nav_usdc": 1106124.911511,
+          "cash_usdc": 1241103.752581,
+          "drawdown_bps": 0,
+          "nav_mint_usdc": 1231268.355696,
+          "nav_redeem_usdc": 1231252.12383,
+          "net_contracts": 1073.164741,
+          "net_notional_usdc": 75624.563892,
+          "net_over_cap": 0.17092229617334664,
+          "nps": 1001018,
+          "pending_bad_debt_usdc": 0.0,
+          "treasury_usdc": 142.091772,
+          "u_usdc": 9835.397056
+        },
+        "time": 1794589200
+      }
+    ],
+    "house_opens": 36,
+    "liquidation_stages": {
+      "stage1_partial": 1
+    },
+    "lp_flow_events": [
+      {
+        "lp": "lp-steady",
+        "pending": 0,
+        "shares": 99999999999,
+        "tick": 1,
+        "time": 1794416700,
+        "what": "lp_deposit"
+      },
+      {
+        "lp": "lp-gap",
+        "pending": 0,
+        "shares": 79999999999,
+        "tick": 1,
+        "time": 1794416700,
+        "what": "lp_deposit"
+      },
+      {
+        "lp": "lp-lapse",
+        "pending": 0,
+        "shares": 49999999999,
+        "tick": 1,
+        "time": 1794416700,
+        "what": "lp_deposit"
+      },
+      {
+        "lp": "lp-lapse",
+        "pending": 24999999999,
+        "shares": 49999999999,
+        "tick": 13,
+        "time": 1794420300,
+        "what": "lp_request"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 0,
+        "shares": 124999542564,
+        "tick": 17,
+        "time": 1794421500,
+        "what": "lp_deposit"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 24999908512,
+        "shares": 124999542564,
+        "tick": 35,
+        "time": 1794426900,
+        "what": "lp_request"
+      },
+      {
+        "lp": "lp-gap",
+        "pending": 79999999999,
+        "shares": 79999999999,
+        "tick": 132,
+        "time": 1794456000,
+        "what": "lp_request"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 0,
+        "shares": 99999634052,
+        "tick": 323,
+        "time": 1794513300,
+        "what": "lp_withdraw"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 19999926810,
+        "shares": 99999634052,
+        "tick": 343,
+        "time": 1794519300,
+        "what": "lp_request"
+      },
+      {
+        "lp": "protocol-seed",
+        "pending": 999999000000,
+        "shares": 999999000000,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_request"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 0,
+        "shares": 99999634052,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_cancel"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 99999634052,
+        "shares": 99999634052,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_request"
+      },
+      {
+        "lp": "lp-gap",
+        "pending": 0,
+        "shares": 79999999999,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_cancel"
+      },
+      {
+        "lp": "lp-gap",
+        "pending": 79999999999,
+        "shares": 79999999999,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_request"
+      },
+      {
+        "lp": "lp-lapse",
+        "pending": 0,
+        "shares": 49999999999,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_cancel"
+      },
+      {
+        "lp": "lp-lapse",
+        "pending": 49999999999,
+        "shares": 49999999999,
+        "tick": 577,
+        "time": 1794949800,
+        "what": "lp_request"
+      },
+      {
+        "lp": "protocol-seed",
+        "pending": 0,
+        "shares": 0,
+        "tick": 577,
+        "time": 1795044600,
+        "what": "lp_withdraw"
+      },
+      {
+        "lp": "lp-steady",
+        "pending": 0,
+        "shares": 0,
+        "tick": 577,
+        "time": 1795044600,
+        "what": "lp_withdraw"
+      },
+      {
+        "lp": "lp-gap",
+        "pending": 0,
+        "shares": 0,
+        "tick": 577,
+        "time": 1795044600,
+        "what": "lp_withdraw"
+      },
+      {
+        "lp": "lp-lapse",
+        "pending": 0,
+        "shares": 0,
+        "tick": 577,
+        "time": 1795044600,
+        "what": "lp_withdraw"
+      }
+    ],
+    "lp_flows": 20,
+    "lp_shares_end": 1000000,
+    "min_nav_redeem_usdc": 1228514.235069,
+    "nav_redeem_end_usdc": 1231252.127081,
+    "nav_redeem_start_usdc": 1230011.668798,
+    "nps_end": 1001018,
+    "nps_start": 1000009,
+    "open_fees_usdc": 447.9198,
+    "params": "PoolParams { skew_scale: 2500000000000, insurance_target: 250000000000, insurance_claim_cap_per_window: 0, liq_min_remaining_notional: 100000000, k_net_bps: 4000, hard_net_bps: 6000, per_account_cap_bps: 2500, weekend_lp_loss_bps: 1000, weekend_gap_bps: 0, weekend_cap_window_secs: 86400, withdrawal_delay_secs: 86400, withdrawal_claim_window_secs: 259200, lp_reopen_quiet_secs: 1800, adl_net_target_bps: 2000, adl_exposure_score_floor_bps: 0, dd_freeze_bps: 1000, dd_adl_bps: 1500, dd_withdraw_block_bps: 0, redeem_loss_haircut_bps: 5000, open_fee_bps: 5, max_impact_bps: 100, liq_penalty_bps: 200, liq_keeper_share_bps: 2000, backstop_threshold_bps: 6667, min_liq_slice_bps: 2000, treasury_fee_bps: 1000, lp_loss_cap_window_bps: 500, profit_close_quiet_secs: 300 }",
+    "peak_drawdown_bps": 29,
+    "peak_net_notional_usdc": 144115.862757,
+    "peak_net_over_b": 0.11717672178733703,
+    "peak_net_over_cap_nav": 0.32608000701964757,
+    "pool_cash_insufficient": {},
+    "settle_pnl": {
+      "count": 992,
+      "usdc": 21797.37348
+    },
+    "swept_usdc": 0.0,
+    "treasury_usdc": 165.338043,
+    "weekend_bound_breaks": {},
+    "weekly_closes": [
+      {
+        "b_at_close_usdc": 1231252.127081,
+        "bound": 0.0,
+        "carried_excess_usdc": 0.0,
+        "close_time": 1794607200,
+        "criterion_applies": true,
+        "criterion_ok": true,
+        "deficit_beyond_insurance_before_usdc": 0.0,
+        "deficits_beyond_insurance_usdc": 0.0,
+        "drawdown": 0.0,
+        "excess_explained_by": null,
+        "excess_unexplained_steps": null,
+        "g": 0.2,
+        "g_net_over_b": 0.0,
+        "in_unwind": true,
+        "insurance_at_close_usdc": 1530.706151,
+        "net_contracts": 0.0,
+        "net_notional_at_close_usdc": 0.0,
+        "nps_at_close": 1001018,
+        "nps_at_reopen": 1001018,
+        "pending_bad_debt_at_close_usdc": 0.0,
+        "reopen_gap_pct": 0.0,
+        "reopen_price": 70.468737,
+        "reopen_time": 1794783600,
+        "week": {
+          "adl_mode0": 0,
+          "adl_mode1": 0,
+          "deficits_beyond_insurance_usdc": 0.0,
+          "deficits_usdc": 0.0,
+          "haircuts_usdc": 0.0,
+          "liquidations": 1,
+          "lp_flows": 9,
+          "nav_redeem_at_close_usdc": 1231252.127081,
+          "nav_redeem_start_usdc": 1230011.668798,
+          "peak_drawdown_bps": 29
+        }
+      }
+    ],
+    "written_off_usdc": 0.0
+  },
+  "probes": {
+    "lp_withdraw_expired": {
+      "checked": 1,
+      "last": "required perps_core:WithdrawalExpired, chain: perps_core:WithdrawalExpired",
+      "not_reached": {},
+      "ok": 1
+    },
+    "lp_withdraw_in_q": {
+      "checked": 1,
+      "last": "required perps_core:LpFlowWindowClosed, chain: perps_core:LpFlowWindowClosed",
+      "not_reached": {},
+      "ok": 1
+    }
+  },
+  "quotes": {
+    "posts": 9,
+    "taker_found_no_quote": 0,
+    "updates": 1095
+  },
+  "runtime": {
+    "account_in_use_retries": 0,
+    "failed_transactions": 46,
+    "transactions": 3613,
+    "wall_secs": 67.250767534
+  },
+  "samples": [
+    {
+      "cumulative_funding": 7497,
+      "free_usdc": 222571.518515,
+      "in_session": true,
+      "insurance_usdc": 8.920018,
+      "long_oi": 264.241,
+      "market_makers": [
+        {
+          "free_usdc": 60000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-tight",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 5355.85455,
+      "open_positions": 1,
+      "oracle": 74.975217,
+      "pool": {
+        "b_usdc": 1230011.668798,
+        "cap_nav_usdc": 1230011.668798,
+        "cash_usdc": 1230066.752825,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1230012.715808,
+        "nav_redeem_usdc": 1230011.668798,
+        "net_contracts": 264.241,
+        "net_notional_usdc": 19811.526316,
+        "net_over_cap": 0.04026694790497465,
+        "nps": 1000009,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 0.991113,
+        "u_usdc": 54.03702
+      },
+      "short_oi": 0.0,
+      "surplus_usdc": 1230022.626935,
+      "tick": 12,
+      "time": 1794420000,
+      "vault_usdc": 1457950.0
+    },
+    {
+      "cumulative_funding": 12215,
+      "free_usdc": 220044.029977,
+      "in_session": true,
+      "insurance_usdc": 8.920018,
+      "long_oi": 339.542,
+      "market_makers": [
+        {
+          "free_usdc": 60000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-tight",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 7861.695672,
+      "open_positions": 3,
+      "oracle": 74.898012,
+      "pool": {
+        "b_usdc": 1255033.317287,
+        "cap_nav_usdc": 1230032.644484,
+        "cash_usdc": 1255070.002966,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1255034.363227,
+        "nav_redeem_usdc": 1255033.317287,
+        "net_contracts": 264.241,
+        "net_notional_usdc": 19791.125589,
+        "net_over_cap": 0.04022479744288087,
+        "nps": 1000026,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 0.991113,
+        "u_usdc": 35.639746
+      },
+      "short_oi": 75.301,
+      "surplus_usdc": 1255044.274351,
+      "tick": 24,
+      "time": 1794423600,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 16031,
+      "free_usdc": 203461.126543,
+      "in_session": true,
+      "insurance_usdc": 24.90496,
+      "long_oi": 1175.224,
+      "market_makers": [
+        {
+          "free_usdc": 58423.821217,
+          "gross_contracts": 105.499,
+          "locked_usdc": 1575.802343,
+          "name": "mm-tight",
+          "net_contracts": 105.499,
+          "net_only_margin_usdc": 789.5339120453
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 24469.897112,
+      "open_positions": 17,
+      "oracle": 74.838047,
+      "pool": {
+        "b_usdc": 1254983.113625,
+        "cap_nav_usdc": 1204983.859652,
+        "cash_usdc": 1255151.824794,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1254991.3042,
+        "nav_redeem_usdc": 1254983.113625,
+        "net_contracts": 739.74,
+        "net_notional_usdc": 55360.696888,
+        "net_over_cap": 0.1148577560698369,
+        "nps": 999986,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 2.767216,
+        "u_usdc": 160.520629
+      },
+      "short_oi": 435.484,
+      "surplus_usdc": 1255018.976345,
+      "tick": 36,
+      "time": 1794427200,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 20151,
+      "free_usdc": 184530.569316,
+      "in_session": true,
+      "insurance_usdc": 49.418125,
+      "long_oi": 2173.218,
+      "market_makers": [
+        {
+          "free_usdc": 57151.948507,
+          "gross_contracts": 190.382,
+          "locked_usdc": 2843.607173,
+          "name": "mm-tight",
+          "net_contracts": 20.616,
+          "net_only_margin_usdc": 154.43804318399998
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 43416.54152,
+      "open_positions": 29,
+      "oracle": 74.91174,
+      "pool": {
+        "b_usdc": 1254915.743624,
+        "cap_nav_usdc": 1204919.173711,
+        "cash_usdc": 1255367.641934,
+        "drawdown_bps": 2,
+        "nav_mint_usdc": 1254947.980188,
+        "nav_redeem_usdc": 1254915.743624,
+        "net_contracts": 1466.843,
+        "net_notional_usdc": 109883.761437,
+        "net_over_cap": 0.22798990138602365,
+        "nps": 999933,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 5.4909,
+        "u_usdc": 419.661805
+      },
+      "short_oi": 706.375,
+      "surplus_usdc": 1255002.889164,
+      "tick": 48,
+      "time": 1794430800,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 20151,
+      "free_usdc": 181726.59752,
+      "in_session": false,
+      "insurance_usdc": 70.928614,
+      "long_oi": 2020.79,
+      "market_makers": [
+        {
+          "free_usdc": 53000.150385,
+          "gross_contracts": 466.183,
+          "locked_usdc": 6972.07122,
+          "name": "mm-tight",
+          "net_contracts": -135.185,
+          "net_only_margin_usdc": 1016.1827114854999
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 46624.374238,
+      "open_positions": 35,
+      "oracle": 75.169783,
+      "pool": {
+        "b_usdc": 1254509.893358,
+        "cap_nav_usdc": 1204529.492754,
+        "cash_usdc": 1255319.305615,
+        "drawdown_bps": 5,
+        "nav_mint_usdc": 1254520.218748,
+        "nav_redeem_usdc": 1254509.893358,
+        "net_contracts": 828.731,
+        "net_notional_usdc": 62295.529436,
+        "net_over_cap": 0.1292943215810544,
+        "nps": 999609,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 7.88095,
+        "u_usdc": 799.086938
+      },
+      "short_oi": 1192.059,
+      "surplus_usdc": 1254599.028242,
+      "tick": 60,
+      "time": 1794434400,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 22037,
+      "free_usdc": 181726.59752,
+      "in_session": true,
+      "insurance_usdc": 70.928614,
+      "long_oi": 2020.79,
+      "market_makers": [
+        {
+          "free_usdc": 53000.150385,
+          "gross_contracts": 466.183,
+          "locked_usdc": 6972.07122,
+          "name": "mm-tight",
+          "net_contracts": -135.185,
+          "net_only_margin_usdc": 1020.1191905375
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 46864.131089,
+      "open_positions": 35,
+      "oracle": 75.460975,
+      "pool": {
+        "b_usdc": 1254270.09651,
+        "cap_nav_usdc": 1204299.249552,
+        "cash_usdc": 1255473.71625,
+        "drawdown_bps": 7,
+        "nav_mint_usdc": 1254280.461898,
+        "nav_redeem_usdc": 1254270.09651,
+        "net_contracts": 828.731,
+        "net_notional_usdc": 62536.849273,
+        "net_over_cap": 0.12981999552076393,
+        "nps": 999418,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 7.88095,
+        "u_usdc": 1193.254423
+      },
+      "short_oi": 1192.059,
+      "surplus_usdc": 1254359.271391,
+      "tick": 72,
+      "time": 1794438000,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 22561,
+      "free_usdc": 189401.301215,
+      "in_session": true,
+      "insurance_usdc": 106.814757,
+      "long_oi": 1436.173,
+      "market_makers": [
+        {
+          "free_usdc": 52095.281757,
+          "gross_contracts": 526.183,
+          "locked_usdc": 7795.422849,
+          "name": "mm-tight",
+          "net_contracts": -75.185,
+          "net_only_margin_usdc": 563.7724895055
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 39051.264155,
+      "open_positions": 36,
+      "oracle": 74.984703,
+      "pool": {
+        "b_usdc": 1254378.1046,
+        "cap_nav_usdc": 1204402.954537,
+        "cash_usdc": 1255096.74794,
+        "drawdown_bps": 6,
+        "nav_mint_usdc": 1254378.751642,
+        "nav_redeem_usdc": 1254378.1046,
+        "net_contracts": 207.69,
+        "net_notional_usdc": 15573.572967,
+        "net_over_cap": 0.03232633419806504,
+        "nps": 999504,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 11.868296,
+        "u_usdc": 717.996371
+      },
+      "short_oi": 1228.483,
+      "surplus_usdc": 1254497.43463,
+      "tick": 84,
+      "time": 1794441600,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 25168,
+      "free_usdc": 190060.420866,
+      "in_session": true,
+      "insurance_usdc": 131.962708,
+      "long_oi": 1802.318,
+      "market_makers": [
+        {
+          "free_usdc": 49984.568698,
+          "gross_contracts": 667.327,
+          "locked_usdc": 9876.514028,
+          "name": "mm-tight",
+          "net_contracts": -188.837,
+          "net_only_margin_usdc": 1406.857932766
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 38061.039139,
+      "open_positions": 38,
+      "oracle": 74.50118,
+      "pool": {
+        "b_usdc": 1254668.406446,
+        "cap_nav_usdc": 1204681.690589,
+        "cash_usdc": 1255036.837976,
+        "drawdown_bps": 4,
+        "nav_mint_usdc": 1254681.914858,
+        "nav_redeem_usdc": 1254668.406446,
+        "net_contracts": 952.145,
+        "net_notional_usdc": 70935.926032,
+        "net_over_cap": 0.14720885729847358,
+        "nps": 999736,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 14.662507,
+        "u_usdc": 354.923195
+      },
+      "short_oi": 850.173,
+      "surplus_usdc": 1254828.539995,
+      "tick": 96,
+      "time": 1794445200,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 28436,
+      "free_usdc": 187583.762285,
+      "in_session": true,
+      "insurance_usdc": 144.281507,
+      "long_oi": 2072.822,
+      "market_makers": [
+        {
+          "free_usdc": 48843.241022,
+          "gross_contracts": 743.758,
+          "locked_usdc": 10960.78745,
+          "name": "mm-tight",
+          "net_contracts": -187.43,
+          "net_only_margin_usdc": 1392.164177098
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 40331.252847,
+      "open_positions": 47,
+      "oracle": 74.276486,
+      "pool": {
+        "b_usdc": 1254850.801614,
+        "cap_nav_usdc": 1204856.819028,
+        "cash_usdc": 1255317.749538,
+        "drawdown_bps": 2,
+        "nav_mint_usdc": 1254874.672194,
+        "nav_redeem_usdc": 1254850.801614,
+        "net_contracts": 1267.62,
+        "net_notional_usdc": 94154.359184,
+        "net_over_cap": 0.1953642077984785,
+        "nps": 999881,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 16.03126,
+        "u_usdc": 443.077439
+      },
+      "short_oi": 805.202,
+      "surplus_usdc": 1255034.984868,
+      "tick": 108,
+      "time": 1794448800,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 30449,
+      "free_usdc": 177210.838466,
+      "in_session": true,
+      "insurance_usdc": 166.610714,
+      "long_oi": 2255.371,
+      "market_makers": [
+        {
+          "free_usdc": 48843.241022,
+          "gross_contracts": 743.758,
+          "locked_usdc": 10928.831685,
+          "name": "mm-tight",
+          "net_contracts": -187.43,
+          "net_only_margin_usdc": 1397.6855275239998
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 51059.415026,
+      "open_positions": 49,
+      "oracle": 74.571068,
+      "pool": {
+        "b_usdc": 1254480.686479,
+        "cap_nav_usdc": 1204501.449494,
+        "cash_usdc": 1255434.400435,
+        "drawdown_bps": 5,
+        "nav_mint_usdc": 1254494.623595,
+        "nav_redeem_usdc": 1254480.686479,
+        "net_contracts": 966.681,
+        "net_notional_usdc": 72086.434586,
+        "net_over_cap": 0.1496188207500349,
+        "nps": 999586,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 18.512282,
+        "u_usdc": 939.776939
+      },
+      "short_oi": 1288.69,
+      "surplus_usdc": 1254679.746508,
+      "tick": 120,
+      "time": 1794452400,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 32019,
+      "free_usdc": 181156.152794,
+      "in_session": true,
+      "insurance_usdc": 177.14768,
+      "long_oi": 1942.86,
+      "market_makers": [
+        {
+          "free_usdc": 48843.241022,
+          "gross_contracts": 743.758,
+          "locked_usdc": 10919.096303,
+          "name": "mm-tight",
+          "net_contracts": -187.43,
+          "net_only_margin_usdc": 1401.7730384500003
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 46024.361656,
+      "open_positions": 45,
+      "oracle": 74.78915,
+      "pool": {
+        "b_usdc": 1254282.268897,
+        "cap_nav_usdc": 1124356.659625,
+        "cash_usdc": 1255414.821929,
+        "drawdown_bps": 7,
+        "nav_mint_usdc": 1254288.670109,
+        "nav_redeem_usdc": 1254282.268897,
+        "net_contracts": 654.17,
+        "net_notional_usdc": 48924.818256,
+        "net_over_cap": 0.10878402737508044,
+        "nps": 999428,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 19.683054,
+        "u_usdc": 1126.151911
+      },
+      "short_oi": 1288.69,
+      "surplus_usdc": 1254485.500755,
+      "tick": 132,
+      "time": 1794456000,
+      "vault_usdc": 1481666.015205
+    },
+    {
+      "cumulative_funding": 32465,
+      "free_usdc": 179839.794826,
+      "in_session": true,
+      "insurance_usdc": 213.195215,
+      "long_oi": 1742.137,
+      "market_makers": [
+        {
+          "free_usdc": 48843.241022,
+          "gross_contracts": 743.758,
+          "locked_usdc": 10912.76869,
+          "name": "mm-tight",
+          "net_contracts": -187.43,
+          "net_only_margin_usdc": 1395.844233947
+        },
+        {
+          "free_usdc": 40000.0,
+          "gross_contracts": 0.0,
+          "locked_usdc": 0.0,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 39432.215043,
+      "open_positions": 40,
+      "oracle": 74.472829,
+      "pool": {
+        "b_usdc": 1254357.159295,
+        "cap_nav_usdc": 1124423.792455,
+        "cash_usdc": 1255146.044656,
+        "drawdown_bps": 6,
+        "nav_mint_usdc": 1254365.541963,
+        "nav_redeem_usdc": 1254357.159295,
+        "net_contracts": 750.193,
+        "net_notional_usdc": 55868.995006,
+        "net_over_cap": 0.12421694422709377,
+        "nps": 999488,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 23.688332,
+        "u_usdc": 780.502774
+      },
+      "short_oi": 991.944,
+      "surplus_usdc": 1254602.425439,
+      "tick": 144,
+      "time": 1794459600,
+      "vault_usdc": 1473874.435308
+    },
+    {
+      "cumulative_funding": 33663,
+      "free_usdc": 186276.075455,
+      "in_session": true,
+      "insurance_usdc": 225.564074,
+      "long_oi": 1738.191,
+      "market_makers": [
+        {
+          "free_usdc": 48430.545184,
+          "gross_contracts": 771.216,
+          "locked_usdc": 11317.546967,
+          "name": "mm-tight",
+          "net_contracts": -214.888,
+          "net_only_margin_usdc": 1609.0312536072001
+        },
+        {
+          "free_usdc": 37006.74388,
+          "gross_contracts": 200.0,
+          "locked_usdc": 2993.25612,
+          "name": "mm-wide",
+          "net_contracts": 200.0,
+          "net_only_margin_usdc": 1497.5533799999998
+        }
+      ],
+      "open_claims_usdc": 42408.024905,
+      "open_positions": 38,
+      "oracle": 74.877669,
+      "pool": {
+        "b_usdc": 1254011.790052,
+        "cap_nav_usdc": 1124114.1985,
+        "cash_usdc": 1255039.130718,
+        "drawdown_bps": 9,
+        "nav_mint_usdc": 1254015.272992,
+        "nav_redeem_usdc": 1254011.790052,
+        "net_contracts": 482.25,
+        "net_notional_usdc": 36109.755876,
+        "net_over_cap": 0.08030713410653535,
+        "nps": 999212,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 25.062647,
+        "u_usdc": 1023.857803
+      },
+      "short_oi": 1255.941,
+      "surplus_usdc": 1254265.89964,
+      "tick": 156,
+      "time": 1794463200,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 35003,
+      "free_usdc": 172106.087386,
+      "in_session": true,
+      "insurance_usdc": 238.695067,
+      "long_oi": 2249.631,
+      "market_makers": [
+        {
+          "free_usdc": 47529.75747,
+          "gross_contracts": 831.247,
+          "locked_usdc": 12218.334681,
+          "name": "mm-tight",
+          "net_contracts": -210.389,
+          "net_only_margin_usdc": 1566.7223015709
+        },
+        {
+          "free_usdc": 34008.03044,
+          "gross_contracts": 400.0,
+          "locked_usdc": 5918.75756,
+          "name": "mm-wide",
+          "net_contracts": 0.0,
+          "net_only_margin_usdc": 0.0
+        }
+      ],
+      "open_claims_usdc": 56313.753581,
+      "open_positions": 48,
+      "oracle": 74.467881,
+      "pool": {
+        "b_usdc": 1254257.72485,
+        "cap_nav_usdc": 1124334.657989,
+        "cash_usdc": 1255265.07943,
+        "drawdown_bps": 7,
+        "nav_mint_usdc": 1254264.942406,
+        "nav_redeem_usdc": 1254257.72485,
+        "net_contracts": 696.129,
+        "net_notional_usdc": 51839.251533,
+        "net_over_cap": 0.11526650709522816,
+        "nps": 999408,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 26.521645,
+        "u_usdc": 1000.137121
+      },
+      "short_oi": 1553.502,
+      "surplus_usdc": 1254530.159033,
+      "tick": 168,
+      "time": 1794466800,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 35302,
+      "free_usdc": 159577.133575,
+      "in_session": true,
+      "insurance_usdc": 261.729826,
+      "long_oi": 2488.101,
+      "market_makers": [
+        {
+          "free_usdc": 46636.242342,
+          "gross_contracts": 891.247,
+          "locked_usdc": 13106.737905,
+          "name": "mm-tight",
+          "net_contracts": -150.389,
+          "net_only_margin_usdc": 1124.2479181666001
+        },
+        {
+          "free_usdc": 31031.111,
+          "gross_contracts": 600.0,
+          "locked_usdc": 8895.677,
+          "name": "mm-wide",
+          "net_contracts": 200.0,
+          "net_only_margin_usdc": 1495.11988
+        }
+      ],
+      "open_claims_usdc": 68902.174805,
+      "open_positions": 52,
+      "oracle": 74.755994,
+      "pool": {
+        "b_usdc": 1254179.310977,
+        "cap_nav_usdc": 1124264.366666,
+        "cash_usdc": 1255456.731704,
+        "drawdown_bps": 8,
+        "nav_mint_usdc": 1254179.880821,
+        "nav_redeem_usdc": 1254179.310977,
+        "net_contracts": 195.191,
+        "net_notional_usdc": 14591.697225,
+        "net_over_cap": 0.03244721094441426,
+        "nps": 999346,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 29.081059,
+        "u_usdc": 1276.850988
+      },
+      "short_oi": 2292.91,
+      "surplus_usdc": 1254470.69162,
+      "tick": 180,
+      "time": 1794470400,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 35674,
+      "free_usdc": 168561.513714,
+      "in_session": true,
+      "insurance_usdc": 280.957715,
+      "long_oi": 2223.86,
+      "market_makers": [
+        {
+          "free_usdc": 46636.242342,
+          "gross_contracts": 891.247,
+          "locked_usdc": 13106.737905,
+          "name": "mm-tight",
+          "net_contracts": -150.389,
+          "net_only_margin_usdc": 1121.5257268776
+        },
+        {
+          "free_usdc": 31031.111,
+          "gross_contracts": 600.0,
+          "locked_usdc": 8883.646,
+          "name": "mm-wide",
+          "net_contracts": 200.0,
+          "net_only_margin_usdc": 1491.4996800000001
+        }
+      ],
+      "open_claims_usdc": 59961.680816,
+      "open_positions": 49,
+      "oracle": 74.574984,
+      "pool": {
+        "b_usdc": 1254113.791889,
+        "cap_nav_usdc": 1124205.634413,
+        "cash_usdc": 1255377.218438,
+        "drawdown_bps": 8,
+        "nav_mint_usdc": 1254114.630343,
+        "nav_redeem_usdc": 1254113.791889,
+        "net_contracts": 237.07,
+        "net_notional_usdc": 17679.491457,
+        "net_over_cap": 0.039315519589597336,
+        "nps": 999294,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 31.21749,
+        "u_usdc": 1262.588194
+      },
+      "short_oi": 1986.79,
+      "surplus_usdc": 1254426.80547,
+      "tick": 192,
+      "time": 1794474000,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 37019,
+      "free_usdc": 181193.300662,
+      "in_session": true,
+      "insurance_usdc": 307.879387,
+      "long_oi": 2027.787,
+      "market_makers": [
+        {
+          "free_usdc": 46636.242342,
+          "gross_contracts": 891.247,
+          "locked_usdc": 13105.683099,
+          "name": "mm-tight",
+          "net_contracts": -150.389,
+          "net_only_margin_usdc": 1124.1114852658
+        },
+        {
+          "free_usdc": 31031.111,
+          "gross_contracts": 600.0,
+          "locked_usdc": 8883.646,
+          "name": "mm-wide",
+          "net_contracts": 200.0,
+          "net_only_margin_usdc": 1494.93844
+        }
+      ],
+      "open_claims_usdc": 47497.340876,
+      "open_positions": 44,
+      "oracle": 74.746922,
+      "pool": {
+        "b_usdc": 1253911.011308,
+        "cap_nav_usdc": 1124023.858985,
+        "cash_usdc": 1255055.183262,
+        "drawdown_bps": 10,
+        "nav_mint_usdc": 1253917.270362,
+        "nav_redeem_usdc": 1253911.011308,
+        "net_contracts": 647.048,
+        "net_notional_usdc": 48364.846387,
+        "net_over_cap": 0.10757077352137732,
+        "nps": 999132,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 34.208783,
+        "u_usdc": 1137.912989
+      },
+      "short_oi": 1380.739,
+      "surplus_usdc": 1254259.358462,
+      "tick": 204,
+      "time": 1794477600,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 38112,
+      "free_usdc": 177326.856827,
+      "in_session": true,
+      "insurance_usdc": 359.53507,
+      "long_oi": 2075.743,
+      "market_makers": [
+        {
+          "free_usdc": 40021.687335,
+          "gross_contracts": 1313.513,
+          "locked_usdc": 18090.942013,
+          "name": "mm-tight",
+          "net_contracts": -92.655,
+          "net_only_margin_usdc": 724.0030475265
+        },
+        {
+          "free_usdc": 30496.251925,
+          "gross_contracts": 634.166,
+          "locked_usdc": 8733.854075,
+          "name": "mm-wide",
+          "net_contracts": 165.834,
+          "net_only_margin_usdc": 1295.8212873942
+        }
+      ],
+      "open_claims_usdc": 53492.245184,
+      "open_positions": 55,
+      "oracle": 78.139663,
+      "pool": {
+        "b_usdc": 1251727.105248,
+        "cap_nav_usdc": 1122066.174193,
+        "cash_usdc": 1256739.344827,
+        "drawdown_bps": 27,
+        "nav_mint_usdc": 1251731.414725,
+        "nav_redeem_usdc": 1251727.105248,
+        "net_contracts": 525.11,
+        "net_notional_usdc": 41031.918438,
+        "net_over_cap": 0.09142045135508724,
+        "nps": 997392,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 39.948291,
+        "u_usdc": 5007.930213
+      },
+      "short_oi": 1550.633,
+      "surplus_usdc": 1252130.897989,
+      "tick": 216,
+      "time": 1794481200,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 40368,
+      "free_usdc": 172700.732966,
+      "in_session": true,
+      "insurance_usdc": 380.066543,
+      "long_oi": 2453.196,
+      "market_makers": [
+        {
+          "free_usdc": 40021.687335,
+          "gross_contracts": 1313.513,
+          "locked_usdc": 18014.602153,
+          "name": "mm-tight",
+          "net_contracts": -92.655,
+          "net_only_margin_usdc": 720.8139921435001
+        },
+        {
+          "free_usdc": 30496.251925,
+          "gross_contracts": 634.166,
+          "locked_usdc": 8733.854075,
+          "name": "mm-wide",
+          "net_contracts": 165.834,
+          "net_only_margin_usdc": 1290.1135132818001
+        }
+      ],
+      "open_claims_usdc": 57877.917442,
+      "open_positions": 58,
+      "oracle": 77.795477,
+      "pool": {
+        "b_usdc": 1251929.919286,
+        "cap_nav_usdc": 1122247.979613,
+        "cash_usdc": 1256848.454433,
+        "drawdown_bps": 26,
+        "nav_mint_usdc": 1251949.053596,
+        "nav_redeem_usdc": 1251929.919286,
+        "net_contracts": 1108.949,
+        "net_notional_usdc": 86271.216424,
+        "net_over_cap": 0.19218394238889625,
+        "nps": 997554,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 42.229563,
+        "u_usdc": 4899.400954
+      },
+      "short_oi": 1344.247,
+      "surplus_usdc": 1252371.349592,
+      "tick": 228,
+      "time": 1794484800,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 43092,
+      "free_usdc": 158583.647873,
+      "in_session": true,
+      "insurance_usdc": 411.346725,
+      "long_oi": 3166.609,
+      "market_makers": [
+        {
+          "free_usdc": 40021.687335,
+          "gross_contracts": 1313.513,
+          "locked_usdc": 18003.061753,
+          "name": "mm-tight",
+          "net_contracts": -92.655,
+          "net_only_margin_usdc": 721.2093324975
+        },
+        {
+          "free_usdc": 30496.251925,
+          "gross_contracts": 634.166,
+          "locked_usdc": 8733.854075,
+          "name": "mm-wide",
+          "net_contracts": 165.834,
+          "net_only_margin_usdc": 1290.8210937929998
+        }
+      ],
+      "open_claims_usdc": 71981.233975,
+      "open_positions": 61,
+      "oracle": 77.838145,
+      "pool": {
+        "b_usdc": 1251886.055322,
+        "cap_nav_usdc": 1122208.659325,
+        "cash_usdc": 1257027.714006,
+        "drawdown_bps": 26,
+        "nav_mint_usdc": 1251928.066392,
+        "nav_redeem_usdc": 1251886.055322,
+        "net_contracts": 1642.742,
+        "net_notional_usdc": 127867.989994,
+        "net_over_cap": 0.28485787587602385,
+        "nps": 997519,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 45.705137,
+        "u_usdc": 5099.647737
+      },
+      "short_oi": 1523.867,
+      "surplus_usdc": 1252385.118152,
+      "tick": 240,
+      "time": 1794488400,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 45665,
+      "free_usdc": 160112.087574,
+      "in_session": true,
+      "insurance_usdc": 416.408017,
+      "long_oi": 3022.974,
+      "market_makers": [
+        {
+          "free_usdc": 40021.687335,
+          "gross_contracts": 1313.513,
+          "locked_usdc": 17991.223153,
+          "name": "mm-tight",
+          "net_contracts": -92.655,
+          "net_only_margin_usdc": 722.4662253690001
+        },
+        {
+          "free_usdc": 30496.251925,
+          "gross_contracts": 634.166,
+          "locked_usdc": 8733.854075,
+          "name": "mm-wide",
+          "net_contracts": 165.834,
+          "net_only_margin_usdc": 1293.0706817532
+        }
+      ],
+      "open_claims_usdc": 69439.826217,
+      "open_positions": 59,
+      "oracle": 77.973798,
+      "pool": {
+        "b_usdc": 1251670.498648,
+        "cap_nav_usdc": 1122015.431223,
+        "cash_usdc": 1257110.328252,
+        "drawdown_bps": 28,
+        "nav_mint_usdc": 1251705.54533,
+        "nav_redeem_usdc": 1251670.498648,
+        "net_contracts": 1499.107,
+        "net_notional_usdc": 116891.066399,
+        "net_over_cap": 0.2604488832020528,
+        "nps": 997347,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 46.267501,
+        "u_usdc": 5404.783041
+      },
+      "short_oi": 1523.867,
+      "surplus_usdc": 1252168.220752,
+      "tick": 252,
+      "time": 1794492000,
+      "vault_usdc": 1481720.134543
+    },
+    {
+      "cumulative_funding": 46991,
+      "free_usdc": 177768.805235,
+      "in_session": true,
+      "insurance_usdc": 452.353987,
+      "long_oi": 2073.987,
+      "market_makers": [
+        {
+          "free_usdc": 40021.687335,
+          "gross_contracts": 1313.513,
+          "locked_usdc": 17991.223153,
+          "name": "mm-tight",
+          "net_contracts": -92.655,
+          "net_only_margin_usdc": 723.023267229
+        },
+        {
+          "free_usdc": 30496.251925,
+          "gross_contracts": 634.166,
+          "locked_usdc": 8733.854075,
+          "name": "mm-wide",
+          "net_contracts": 165.834,
+          "net_only_margin_usdc": 1294.0676757612
+        }
+      ],
+      "open_claims_usdc": 53093.544539,
+      "open_positions": 52,
+      "oracle": 78.033918,
+      "pool": {
+        "b_usdc": 1251578.927138,
+        "cap_nav_usdc": 1121933.345205,
+        "cash_usdc": 1256791.033615,
+        "drawdown_bps": 28,
+        "nav_mint_usdc": 1251585.034834,
+        "nav_redeem_usdc": 1251578.927138,
+        "net_contracts": 625.568,
+        "net_notional_usdc": 48815.522016,
+        "net_over_cap": 0.10877545048605453,
+        "nps": 997274,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 50.261493,
+        "u_usdc": 5205.998886
+      },
+      "short_oi": 1448.419,
+      "surplus_usdc": 1252087.650226,
+      "tick": 264,
+      "time": 1794495600,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 48106,
+      "free_usdc": 181525.765046,
+      "in_session": true,
+      "insurance_usdc": 490.972204,
+      "long_oi": 2053.444,
+      "market_makers": [
+        {
+          "free_usdc": 34371.478844,
+          "gross_contracts": 1693.672,
+          "locked_usdc": 22772.46923,
+          "name": "mm-tight",
+          "net_contracts": 47.504,
+          "net_only_margin_usdc": 353.1792951599999
+        },
+        {
+          "free_usdc": 27706.772054,
+          "gross_contracts": 821.523,
+          "locked_usdc": 11478.028546,
+          "name": "mm-wide",
+          "net_contracts": -21.523,
+          "net_only_margin_usdc": 160.0176399825
+        }
+      ],
+      "open_claims_usdc": 47055.493329,
+      "open_positions": 53,
+      "oracle": 74.347275,
+      "pool": {
+        "b_usdc": 1253818.740484,
+        "cap_nav_usdc": 1123941.146091,
+        "cash_usdc": 1257688.264721,
+        "drawdown_bps": 11,
+        "nav_mint_usdc": 1253823.217111,
+        "nav_redeem_usdc": 1253818.740484,
+        "net_contracts": 548.678,
+        "net_notional_usdc": 40792.714153,
+        "net_over_cap": 0.09073587681809367,
+        "nps": 999059,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 54.552396,
+        "u_usdc": 3865.047717
+      },
+      "short_oi": 1504.766,
+      "surplus_usdc": 1254368.741625,
+      "tick": 276,
+      "time": 1794499200,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 49524,
+      "free_usdc": 151106.263738,
+      "in_session": true,
+      "insurance_usdc": 507.25373,
+      "long_oi": 3283.061,
+      "market_makers": [
+        {
+          "free_usdc": 34371.478844,
+          "gross_contracts": 1693.672,
+          "locked_usdc": 22752.53753,
+          "name": "mm-tight",
+          "net_contracts": 47.504,
+          "net_only_margin_usdc": 354.5493057696
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 14330.409738,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1613.1903849707999
+        }
+      ],
+      "open_claims_usdc": 77711.938413,
+      "open_positions": 70,
+      "oracle": 74.635674,
+      "pool": {
+        "b_usdc": 1253552.199448,
+        "cap_nav_usdc": 1123702.214875,
+        "cash_usdc": 1258064.099246,
+        "drawdown_bps": 13,
+        "nav_mint_usdc": 1253568.18279,
+        "nav_redeem_usdc": 1253552.199448,
+        "net_contracts": 1034.765,
+        "net_notional_usdc": 77230.383207,
+        "net_over_cap": 0.17182128455533716,
+        "nps": 998846,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 56.361454,
+        "u_usdc": 4495.916597
+      },
+      "short_oi": 2248.296,
+      "surplus_usdc": 1254131.797849,
+      "tick": 288,
+      "time": 1794502800,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 49822,
+      "free_usdc": 149953.051152,
+      "in_session": true,
+      "insurance_usdc": 569.874827,
+      "long_oi": 2856.229,
+      "market_makers": [
+        {
+          "free_usdc": 34371.478844,
+          "gross_contracts": 1693.672,
+          "locked_usdc": 22715.10707,
+          "name": "mm-tight",
+          "net_contracts": 47.504,
+          "net_only_margin_usdc": 354.0767597295999
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 14234.011976,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1611.0403124257998
+        }
+      ],
+      "open_claims_usdc": 78952.981643,
+      "open_positions": 68,
+      "oracle": 74.536199,
+      "pool": {
+        "b_usdc": 1253409.928896,
+        "cap_nav_usdc": 1123574.681506,
+        "cash_usdc": 1258012.175416,
+        "drawdown_bps": 14,
+        "nav_mint_usdc": 1253410.773136,
+        "nav_redeem_usdc": 1253409.928896,
+        "net_contracts": 237.938,
+        "net_notional_usdc": 17734.994118,
+        "net_over_cap": 0.03946109326313013,
+        "nps": 998733,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 63.31935,
+        "u_usdc": 4601.402417
+      },
+      "short_oi": 2618.291,
+      "surplus_usdc": 1254043.967205,
+      "tick": 300,
+      "time": 1794506400,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 50341,
+      "free_usdc": 150147.331063,
+      "in_session": true,
+      "insurance_usdc": 587.953926,
+      "long_oi": 2974.354,
+      "market_makers": [
+        {
+          "free_usdc": 32614.708855,
+          "gross_contracts": 1811.797,
+          "locked_usdc": 24434.642422,
+          "name": "mm-tight",
+          "net_contracts": -70.621,
+          "net_only_margin_usdc": 524.3678529201
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 14219.748976,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1604.8755535301998
+        }
+      ],
+      "open_claims_usdc": 78669.287835,
+      "open_positions": 69,
+      "oracle": 74.250981,
+      "pool": {
+        "b_usdc": 1253477.597644,
+        "cap_nav_usdc": 1123635.340745,
+        "cash_usdc": 1258112.325971,
+        "drawdown_bps": 13,
+        "nav_mint_usdc": 1253480.099162,
+        "nav_redeem_usdc": 1253477.597644,
+        "net_contracts": 410.404,
+        "net_notional_usdc": 30472.899607,
+        "net_over_cap": 0.06779979790150525,
+        "nps": 998787,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 65.328137,
+        "u_usdc": 4632.226948
+      },
+      "short_oi": 2563.95,
+      "surplus_usdc": 1254133.381102,
+      "tick": 312,
+      "time": 1794510000,
+      "vault_usdc": 1482950.0
+    },
+    {
+      "cumulative_funding": 50783,
+      "free_usdc": 142911.516129,
+      "in_session": true,
+      "insurance_usdc": 636.946409,
+      "long_oi": 3142.146,
+      "market_makers": [
+        {
+          "free_usdc": 30833.945323,
+          "gross_contracts": 1931.797,
+          "locked_usdc": 26150.543674,
+          "name": "mm-tight",
+          "net_contracts": 49.379,
+          "net_only_margin_usdc": 364.198962336
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 14023.884376,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1594.1734769280001
+        }
+      ],
+      "open_claims_usdc": 85625.558605,
+      "open_positions": 76,
+      "oracle": 73.75584,
+      "pool": {
+        "b_usdc": 1228730.250363,
+        "cap_nav_usdc": 1123838.612419,
+        "cash_usdc": 1233417.09207,
+        "drawdown_bps": 11,
+        "nav_mint_usdc": 1228732.083865,
+        "nav_redeem_usdc": 1228730.250363,
+        "net_contracts": 352.526,
+        "net_notional_usdc": 26000.851252,
+        "net_over_cap": 0.05783937961526926,
+        "nps": 998967,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 70.771742,
+        "u_usdc": 4685.008358
+      },
+      "short_oi": 2789.62,
+      "surplus_usdc": 1229439.801873,
+      "tick": 324,
+      "time": 1794513600,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 51078,
+      "free_usdc": 144252.144777,
+      "in_session": true,
+      "insurance_usdc": 648.259996,
+      "long_oi": 3069.164,
+      "market_makers": [
+        {
+          "free_usdc": 29219.242813,
+          "gross_contracts": 2041.081,
+          "locked_usdc": 27441.07568,
+          "name": "mm-tight",
+          "net_contracts": 134.689,
+          "net_only_margin_usdc": 993.7921595378999
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 14023.884376,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1594.7866933961998
+        }
+      ],
+      "open_claims_usdc": 84282.079294,
+      "open_positions": 78,
+      "oracle": 73.784211,
+      "pool": {
+        "b_usdc": 1228721.403478,
+        "cap_nav_usdc": 1123830.520756,
+        "cash_usdc": 1233849.075872,
+        "drawdown_bps": 12,
+        "nav_mint_usdc": 1228722.363876,
+        "nav_redeem_usdc": 1228721.403478,
+        "net_contracts": 255.069,
+        "net_notional_usdc": 18820.064916,
+        "net_over_cap": 0.04186588762365111,
+        "nps": 998960,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 72.028804,
+        "u_usdc": 5126.712153
+      },
+      "short_oi": 2814.095,
+      "surplus_usdc": 1229442.652536,
+      "tick": 336,
+      "time": 1794517200,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 51078,
+      "free_usdc": 137147.559593,
+      "in_session": false,
+      "insurance_usdc": 671.057615,
+      "long_oi": 3154.425,
+      "market_makers": [
+        {
+          "free_usdc": 27820.310142,
+          "gross_contracts": 2135.983,
+          "locked_usdc": 28770.265851,
+          "name": "mm-tight",
+          "net_contracts": 109.591,
+          "net_only_margin_usdc": 807.6075425760998
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 13995.575576,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1592.8124523682
+        }
+      ],
+      "open_claims_usdc": 84483.25677,
+      "open_positions": 84,
+      "oracle": 73.692871,
+      "pool": {
+        "b_usdc": 1228722.64898,
+        "cap_nav_usdc": 1103852.49704,
+        "cash_usdc": 1233907.2992,
+        "drawdown_bps": 12,
+        "nav_mint_usdc": 1228727.345034,
+        "nav_redeem_usdc": 1228722.64898,
+        "net_contracts": 564.447,
+        "net_notional_usdc": 41595.719958,
+        "net_over_cap": 0.09420579305101827,
+        "nps": 998961,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 74.561872,
+        "u_usdc": 5179.954335
+      },
+      "short_oi": 2589.978,
+      "surplus_usdc": 1229472.96437,
+      "tick": 348,
+      "time": 1794520800,
+      "vault_usdc": 1451103.780733
+    },
+    {
+      "cumulative_funding": 51738,
+      "free_usdc": 144020.655467,
+      "in_session": true,
+      "insurance_usdc": 675.995833,
+      "long_oi": 3006.938,
+      "market_makers": [
+        {
+          "free_usdc": 27820.310142,
+          "gross_contracts": 2135.983,
+          "locked_usdc": 28770.265851,
+          "name": "mm-tight",
+          "net_contracts": 109.591,
+          "net_only_margin_usdc": 804.7947580519
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 13895.649976,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1587.2649085678
+        }
+      ],
+      "open_claims_usdc": 82535.601063,
+      "open_positions": 82,
+      "oracle": 73.436209,
+      "pool": {
+        "b_usdc": 1228867.910051,
+        "cap_nav_usdc": 1103982.995811,
+        "cash_usdc": 1234289.445306,
+        "drawdown_bps": 10,
+        "nav_mint_usdc": 1228870.463841,
+        "nav_redeem_usdc": 1228867.910051,
+        "net_contracts": 416.96,
+        "net_notional_usdc": 30619.961705,
+        "net_over_cap": 0.06933974939194192,
+        "nps": 999079,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 75.110562,
+        "u_usdc": 5418.98163
+      },
+      "short_oi": 2589.978,
+      "surplus_usdc": 1229621.57008,
+      "tick": 360,
+      "time": 1794524400,
+      "vault_usdc": 1456177.82661
+    },
+    {
+      "cumulative_funding": 51223,
+      "free_usdc": 135636.239145,
+      "in_session": true,
+      "insurance_usdc": 710.57792,
+      "long_oi": 2954.354,
+      "market_makers": [
+        {
+          "free_usdc": 26937.210966,
+          "gross_contracts": 2195.983,
+          "locked_usdc": 29543.784981,
+          "name": "mm-tight",
+          "net_contracts": 49.591,
+          "net_only_margin_usdc": 365.17824547280003
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 13895.649976,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1591.6266325135998
+        }
+      ],
+      "open_claims_usdc": 92827.28613,
+      "open_positions": 85,
+      "oracle": 73.638008,
+      "pool": {
+        "b_usdc": 1228720.286829,
+        "cap_nav_usdc": 1103850.374945,
+        "cash_usdc": 1234524.78472,
+        "drawdown_bps": 12,
+        "nav_mint_usdc": 1228723.820541,
+        "nav_redeem_usdc": 1228720.286829,
+        "net_contracts": -489.811,
+        "net_notional_usdc": 36068.706337,
+        "net_over_cap": 0.08168839535611233,
+        "nps": 998959,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 78.953013,
+        "u_usdc": 5800.96435
+      },
+      "short_oi": 3444.165,
+      "surplus_usdc": 1229513.351332,
+      "tick": 372,
+      "time": 1794528000,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 50562,
+      "free_usdc": 137369.407809,
+      "in_session": true,
+      "insurance_usdc": 713.774278,
+      "long_oi": 2858.114,
+      "market_makers": [
+        {
+          "free_usdc": 26937.210966,
+          "gross_contracts": 2195.983,
+          "locked_usdc": 29388.247101,
+          "name": "mm-tight",
+          "net_contracts": 49.591,
+          "net_only_margin_usdc": 364.6410460062
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 13895.649976,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1589.2852526844
+        }
+      ],
+      "open_claims_usdc": 91135.567714,
+      "open_positions": 84,
+      "oracle": 73.529682,
+      "pool": {
+        "b_usdc": 1228673.767601,
+        "cap_nav_usdc": 1103808.583279,
+        "cash_usdc": 1234718.021097,
+        "drawdown_bps": 12,
+        "nav_mint_usdc": 1228678.818778,
+        "nav_redeem_usdc": 1228673.767601,
+        "net_contracts": -586.051,
+        "net_notional_usdc": 43092.143666,
+        "net_over_cap": 0.09759876920414375,
+        "nps": 998922,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 79.308163,
+        "u_usdc": 6039.202488
+      },
+      "short_oi": 3444.165,
+      "surplus_usdc": 1229471.901084,
+      "tick": 384,
+      "time": 1794531600,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 50781,
+      "free_usdc": 149738.870277,
+      "in_session": true,
+      "insurance_usdc": 787.641191,
+      "long_oi": 2900.117,
+      "market_makers": [
+        {
+          "free_usdc": 24848.789959,
+          "gross_contracts": 2338.756,
+          "locked_usdc": 31290.522449,
+          "name": "mm-tight",
+          "net_contracts": -44.512,
+          "net_only_margin_usdc": 325.3928197728
+        },
+        {
+          "free_usdc": 24804.063416,
+          "gross_contracts": 1016.142,
+          "locked_usdc": 13784.725576,
+          "name": "mm-wide",
+          "net_contracts": -216.142,
+          "net_only_margin_usdc": 1580.0470626198
+        }
+      ],
+      "open_claims_usdc": 78823.464292,
+      "open_positions": 77,
+      "oracle": 73.102269,
+      "pool": {
+        "b_usdc": 1228538.845503,
+        "cap_nav_usdc": 1103687.372772,
+        "cash_usdc": 1234320.22292,
+        "drawdown_bps": 13,
+        "nav_mint_usdc": 1228539.3854,
+        "nav_redeem_usdc": 1228538.845503,
+        "net_contracts": 192.11,
+        "net_notional_usdc": 14043.676898,
+        "net_over_cap": 0.03181081265505505,
+        "nps": 998812,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 87.515589,
+        "u_usdc": 5780.837675
+      },
+      "short_oi": 2708.007,
+      "surplus_usdc": 1229414.542038,
+      "tick": 396,
+      "time": 1794535200,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 50416,
+      "free_usdc": 131236.263602,
+      "in_session": true,
+      "insurance_usdc": 818.503226,
+      "long_oi": 3159.675,
+      "market_makers": [
+        {
+          "free_usdc": 23973.381319,
+          "gross_contracts": 2398.756,
+          "locked_usdc": 31810.297776,
+          "name": "mm-tight",
+          "net_contracts": 15.488,
+          "net_only_margin_usdc": 113.0657252736
+        },
+        {
+          "free_usdc": 18963.306176,
+          "gross_contracts": 1416.142,
+          "locked_usdc": 19529.066416,
+          "name": "mm-wide",
+          "net_contracts": 183.858,
+          "net_only_margin_usdc": 1342.2028743126
+        }
+      ],
+      "open_claims_usdc": 97243.523631,
+      "open_positions": 86,
+      "oracle": 73.002147,
+      "pool": {
+        "b_usdc": 1228585.839847,
+        "cap_nav_usdc": 1103729.59127,
+        "cash_usdc": 1234904.768873,
+        "drawdown_bps": 13,
+        "nav_mint_usdc": 1228587.641596,
+        "nav_redeem_usdc": 1228585.839847,
+        "net_contracts": -351.255,
+        "net_notional_usdc": 25642.369145,
+        "net_over_cap": 0.05808118525547267,
+        "nps": 998850,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 90.9447,
+        "u_usdc": 6317.12745
+      },
+      "short_oi": 3510.93,
+      "surplus_usdc": 1229497.089374,
+      "tick": 408,
+      "time": 1794538800,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 51070,
+      "free_usdc": 126851.725517,
+      "in_session": true,
+      "insurance_usdc": 854.405204,
+      "long_oi": 3836.361,
+      "market_makers": [
+        {
+          "free_usdc": 23973.381319,
+          "gross_contracts": 2398.756,
+          "locked_usdc": 31710.995469,
+          "name": "mm-tight",
+          "net_contracts": 15.488,
+          "net_only_margin_usdc": 112.5910025856
+        },
+        {
+          "free_usdc": 18963.306176,
+          "gross_contracts": 1416.142,
+          "locked_usdc": 19337.513616,
+          "name": "mm-wide",
+          "net_contracts": 183.858,
+          "net_only_margin_usdc": 1336.5674427546
+        }
+      ],
+      "open_claims_usdc": 100928.618319,
+      "open_positions": 92,
+      "oracle": 72.695637,
+      "pool": {
+        "b_usdc": 1228714.637889,
+        "cap_nav_usdc": 1103845.300084,
+        "cash_usdc": 1235290.153056,
+        "drawdown_bps": 12,
+        "nav_mint_usdc": 1228722.61222,
+        "nav_redeem_usdc": 1228714.637889,
+        "net_contracts": 740.573,
+        "net_notional_usdc": 53836.425981,
+        "net_over_cap": 0.12192928206720448,
+        "nps": 998955,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 94.933806,
+        "u_usdc": 6567.541021
+      },
+      "short_oi": 3095.788,
+      "surplus_usdc": 1229671.951042,
+      "tick": 420,
+      "time": 1794542400,
+      "vault_usdc": 1457452.294878
+    },
+    {
+      "cumulative_funding": 52376,
+      "free_usdc": 124109.718519,
+      "in_session": true,
+      "insurance_usdc": 900.10416,
+      "long_oi": 4314.473,
+      "market_makers": [
+        {
+          "free_usdc": 22259.116903,
+          "gross_contracts": 2516.432,
+          "locked_usdc": 33332.270025,
+          "name": "mm-tight",
+          "net_contracts": 13.164,
+          "net_only_margin_usdc": 95.55499985160002
+        },
+        {
+          "free_usdc": 18523.057641,
+          "gross_contracts": 1446.396,
+          "locked_usdc": 19610.276551,
+          "name": "mm-wide",
+          "net_contracts": 214.112,
+          "net_only_margin_usdc": 1554.1987335328001
+        }
+      ],
+      "open_claims_usdc": 103987.281283,
+      "open_positions": 94,
+      "oracle": 72.588119,
+      "pool": {
+        "b_usdc": 1228854.091263,
+        "cap_nav_usdc": 1103970.581371,
+        "cash_usdc": 1235862.09347,
+        "drawdown_bps": 10,
+        "nav_mint_usdc": 1228879.761364,
+        "nav_redeem_usdc": 1228854.091263,
+        "net_contracts": 1329.728,
+        "net_notional_usdc": 96522.454302,
+        "net_over_cap": 0.21858022290351842,
+        "nps": 999068,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 100.011463,
+        "u_usdc": 6982.332295
+      },
+      "short_oi": 2984.745,
+      "surplus_usdc": 1229879.876805,
+      "tick": 432,
+      "time": 1794546000,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 53245,
+      "free_usdc": 127889.353826,
+      "in_session": true,
+      "insurance_usdc": 913.877949,
+      "long_oi": 3983.654,
+      "market_makers": [
+        {
+          "free_usdc": 22259.116903,
+          "gross_contracts": 2516.432,
+          "locked_usdc": 33062.447985,
+          "name": "mm-tight",
+          "net_contracts": 13.164,
+          "net_only_margin_usdc": 95.41160308319998
+        },
+        {
+          "free_usdc": 18523.057641,
+          "gross_contracts": 1446.396,
+          "locked_usdc": 19610.276551,
+          "name": "mm-wide",
+          "net_contracts": 214.112,
+          "net_only_margin_usdc": 1551.8663901055997
+        }
+      ],
+      "open_claims_usdc": 100103.499968,
+      "open_positions": 92,
+      "oracle": 72.479188,
+      "pool": {
+        "b_usdc": 1228956.517238,
+        "cap_nav_usdc": 1104062.598205,
+        "cash_usdc": 1236271.794937,
+        "drawdown_bps": 10,
+        "nav_mint_usdc": 1228968.603166,
+        "nav_redeem_usdc": 1228956.517238,
+        "net_contracts": 913.086,
+        "net_notional_usdc": 66179.731855,
+        "net_over_cap": 0.1498550262516725,
+        "nps": 999151,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 101.541882,
+        "u_usdc": 7303.191956
+      },
+      "short_oi": 3070.568,
+      "surplus_usdc": 1229984.022813,
+      "tick": 444,
+      "time": 1794549600,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 54256,
+      "free_usdc": 135635.45913,
+      "in_session": true,
+      "insurance_usdc": 952.436857,
+      "long_oi": 3689.813,
+      "market_makers": [
+        {
+          "free_usdc": 21391.032439,
+          "gross_contracts": 2576.432,
+          "locked_usdc": 33679.066568,
+          "name": "mm-tight",
+          "net_contracts": -46.836,
+          "net_only_margin_usdc": 338.2709070636
+        },
+        {
+          "free_usdc": 18523.057641,
+          "gross_contracts": 1446.396,
+          "locked_usdc": 19451.230951,
+          "name": "mm-wide",
+          "net_contracts": 214.112,
+          "net_only_margin_usdc": 1546.4143063712002
+        }
+      ],
+      "open_claims_usdc": 92078.385205,
+      "open_positions": 89,
+      "oracle": 72.224551,
+      "pool": {
+        "b_usdc": 1229192.795361,
+        "cap_nav_usdc": 1104274.864331,
+        "cash_usdc": 1236814.797181,
+        "drawdown_bps": 8,
+        "nav_mint_usdc": 1229204.769383,
+        "nav_redeem_usdc": 1229192.795361,
+        "net_contracts": 910.45,
+        "net_notional_usdc": 65756.842458,
+        "net_over_cap": 0.14886882917922184,
+        "nps": 999344,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 105.826201,
+        "u_usdc": 7610.027977
+      },
+      "short_oi": 2779.363,
+      "surplus_usdc": 1230263.032272,
+      "tick": 456,
+      "time": 1794553200,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 54544,
+      "free_usdc": 124795.135756,
+      "in_session": true,
+      "insurance_usdc": 990.896037,
+      "long_oi": 3817.873,
+      "market_makers": [
+        {
+          "free_usdc": 21391.032439,
+          "gross_contracts": 2576.432,
+          "locked_usdc": 33378.057186,
+          "name": "mm-tight",
+          "net_contracts": -46.836,
+          "net_only_margin_usdc": 337.9913476632
+        },
+        {
+          "free_usdc": 18523.057641,
+          "gross_contracts": 1446.396,
+          "locked_usdc": 19293.562311,
+          "name": "mm-wide",
+          "net_contracts": 214.112,
+          "net_only_margin_usdc": 1545.1362932544
+        }
+      ],
+      "open_claims_usdc": 102873.475954,
+      "open_positions": 93,
+      "oracle": 72.164862,
+      "pool": {
+        "b_usdc": 1229205.453348,
+        "cap_nav_usdc": 1104286.235937,
+        "cash_usdc": 1237407.459861,
+        "drawdown_bps": 8,
+        "nav_mint_usdc": 1229207.269596,
+        "nav_redeem_usdc": 1229205.453348,
+        "net_contracts": 354.703,
+        "net_notional_usdc": 25597.093046,
+        "net_over_cap": 0.05794940707623817,
+        "nps": 999354,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 110.099441,
+        "u_usdc": 8200.190452
+      },
+      "short_oi": 3463.17,
+      "surplus_usdc": 1230308.264897,
+      "tick": 468,
+      "time": 1794556800,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 55333,
+      "free_usdc": 125901.121759,
+      "in_session": true,
+      "insurance_usdc": 1013.798021,
+      "long_oi": 3901.857,
+      "market_makers": [
+        {
+          "free_usdc": 18472.320577,
+          "gross_contracts": 2778.854,
+          "locked_usdc": 36195.553371,
+          "name": "mm-tight",
+          "net_contracts": 35.586,
+          "net_only_margin_usdc": 255.28077226979997
+        },
+        {
+          "free_usdc": 18523.057641,
+          "gross_contracts": 1446.396,
+          "locked_usdc": 19094.098111,
+          "name": "mm-wide",
+          "net_contracts": 214.112,
+          "net_only_margin_usdc": 1535.9601166816
+        }
+      ],
+      "open_claims_usdc": 99747.936303,
+      "open_positions": 94,
+      "oracle": 71.736293,
+      "pool": {
+        "b_usdc": 1229411.290183,
+        "cap_nav_usdc": 1104471.154401,
+        "cash_usdc": 1237706.619546,
+        "drawdown_bps": 6,
+        "nav_mint_usdc": 1229420.846884,
+        "nav_redeem_usdc": 1229411.290183,
+        "net_contracts": 816.133,
+        "net_notional_usdc": 58546.356015,
+        "net_over_cap": 0.13252124281768157,
+        "nps": 999521,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 112.644103,
+        "u_usdc": 8285.772851
+      },
+      "short_oi": 3085.724,
+      "surplus_usdc": 1230547.28883,
+      "tick": 480,
+      "time": 1794560400,
+      "vault_usdc": 1456196.346892
+    },
+    {
+      "cumulative_funding": 56553,
+      "free_usdc": 123360.911379,
+      "in_session": true,
+      "insurance_usdc": 1073.758681,
+      "long_oi": 4292.956,
+      "market_makers": [
+        {
+          "free_usdc": 16832.054193,
+          "gross_contracts": 2893.516,
+          "locked_usdc": 37510.36895,
+          "name": "mm-tight",
+          "net_contracts": 30.248,
+          "net_only_margin_usdc": 217.20423646479998
+        },
+        {
+          "free_usdc": 15986.569731,
+          "gross_contracts": 1623.374,
+          "locked_usdc": 21362.244421,
+          "name": "mm-wide",
+          "net_contracts": 330.078,
+          "net_only_margin_usdc": 2370.2175338478
+        }
+      ],
+      "open_claims_usdc": 104035.979532,
+      "open_positions": 99,
+      "oracle": 71.807801,
+      "pool": {
+        "b_usdc": 1229362.732201,
+        "cap_nav_usdc": 1104427.531172,
+        "cash_usdc": 1238111.569211,
+        "drawdown_bps": 6,
+        "nav_mint_usdc": 1229386.920812,
+        "nav_redeem_usdc": 1229362.732201,
+        "net_contracts": 1297.78,
+        "net_notional_usdc": 93190.727982,
+        "net_over_cap": 0.21094803722229644,
+        "nps": 999482,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 119.306393,
+        "u_usdc": 8724.648598
+      },
+      "short_oi": 2995.176,
+      "surplus_usdc": 1230579.985696,
+      "tick": 492,
+      "time": 1794564000,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 57769,
+      "free_usdc": 121525.706648,
+      "in_session": true,
+      "insurance_usdc": 1075.721936,
+      "long_oi": 4300.21,
+      "market_makers": [
+        {
+          "free_usdc": 16832.054193,
+          "gross_contracts": 2893.516,
+          "locked_usdc": 37333.152551,
+          "name": "mm-tight",
+          "net_contracts": 30.248,
+          "net_only_margin_usdc": 216.50145140800007
+        },
+        {
+          "free_usdc": 15986.569731,
+          "gross_contracts": 1623.374,
+          "locked_usdc": 21347.444074,
+          "name": "mm-wide",
+          "net_contracts": 330.078,
+          "net_only_margin_usdc": 2362.548468588
+        }
+      ],
+      "open_claims_usdc": 105580.031855,
+      "open_positions": 100,
+      "oracle": 71.57546,
+      "pool": {
+        "b_usdc": 1229653.959294,
+        "cap_nav_usdc": 1104689.162024,
+        "cash_usdc": 1238544.743435,
+        "drawdown_bps": 4,
+        "nav_mint_usdc": 1229675.891839,
+        "nav_redeem_usdc": 1229653.959294,
+        "net_contracts": 1237.78,
+        "net_notional_usdc": 88594.672879,
+        "net_over_cap": 0.20049683640572194,
+        "nps": 999718,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 119.524532,
+        "u_usdc": 8868.851797
+      },
+      "short_oi": 3062.43,
+      "surplus_usdc": 1230871.138104,
+      "tick": 504,
+      "time": 1794567600,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 59339,
+      "free_usdc": 117991.211851,
+      "in_session": true,
+      "insurance_usdc": 1120.012222,
+      "long_oi": 4685.711,
+      "market_makers": [
+        {
+          "free_usdc": 15974.748849,
+          "gross_contracts": 2953.516,
+          "locked_usdc": 37967.546888,
+          "name": "mm-tight",
+          "net_contracts": -29.752,
+          "net_only_margin_usdc": 212.418465148
+        },
+        {
+          "free_usdc": 15986.569731,
+          "gross_contracts": 1623.374,
+          "locked_usdc": 21205.868874,
+          "name": "mm-wide",
+          "net_contracts": 330.078,
+          "net_only_margin_usdc": 2356.6369366470003
+        }
+      ],
+      "open_claims_usdc": 108688.259708,
+      "open_positions": 103,
+      "oracle": 71.396365,
+      "pool": {
+        "b_usdc": 1230011.838119,
+        "cap_nav_usdc": 1105010.67106,
+        "cash_usdc": 1239016.960563,
+        "drawdown_bps": 1,
+        "nav_mint_usdc": 1230052.947367,
+        "nav_redeem_usdc": 1230011.838119,
+        "net_contracts": 1696.737,
+        "net_notional_usdc": 121140.854162,
+        "net_over_cap": 0.27407168395440384,
+        "nps": 1000009,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 124.445673,
+        "u_usdc": 8964.013403
+      },
+      "short_oi": 2988.974,
+      "surplus_usdc": 1231297.405048,
+      "tick": 516,
+      "time": 1794571200,
+      "vault_usdc": 1457976.876607
+    },
+    {
+      "cumulative_funding": 60618,
+      "free_usdc": 113274.915589,
+      "in_session": true,
+      "insurance_usdc": 1131.756038,
+      "long_oi": 4764.189,
+      "market_makers": [
+        {
+          "free_usdc": 15974.748849,
+          "gross_contracts": 2953.516,
+          "locked_usdc": 37862.217567,
+          "name": "mm-tight",
+          "net_contracts": -29.752,
+          "net_only_margin_usdc": 211.43720848559997
+        },
+        {
+          "free_usdc": 13134.133091,
+          "gross_contracts": 1823.374,
+          "locked_usdc": 23813.460431,
+          "name": "mm-wide",
+          "net_contracts": 130.078,
+          "net_only_margin_usdc": 924.4195081133998
+        }
+      ],
+      "open_claims_usdc": 112449.615675,
+      "open_positions": 104,
+      "oracle": 71.066553,
+      "pool": {
+        "b_usdc": 1230520.168995,
+        "cap_nav_usdc": 1105467.342309,
+        "cash_usdc": 1239796.19925,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1230553.365979,
+        "nav_redeem_usdc": 1230520.168995,
+        "net_contracts": 1528.266,
+        "net_notional_usdc": 108608.596688,
+        "net_over_cap": 0.2456169271838194,
+        "nps": 1000423,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 125.75054,
+        "u_usdc": 9242.83348
+      },
+      "short_oi": 3235.923,
+      "surplus_usdc": 1231810.872344,
+      "tick": 528,
+      "time": 1794574800,
+      "vault_usdc": 1457535.403608
+    },
+    {
+      "cumulative_funding": 62179,
+      "free_usdc": 139747.181837,
+      "in_session": true,
+      "insurance_usdc": 1249.309869,
+      "long_oi": 3665.036741,
+      "market_makers": [
+        {
+          "free_usdc": 30537.58823,
+          "gross_contracts": 1873.881,
+          "locked_usdc": 23938.520449,
+          "name": "mm-tight",
+          "net_contracts": 90.613,
+          "net_only_margin_usdc": 643.1935641466
+        },
+        {
+          "free_usdc": 13134.133091,
+          "gross_contracts": 1823.374,
+          "locked_usdc": 23727.489631,
+          "name": "mm-wide",
+          "net_contracts": 130.078,
+          "net_only_margin_usdc": 923.3259293596
+        }
+      ],
+      "open_claims_usdc": 86140.970194,
+      "open_positions": 83,
+      "oracle": 70.982482,
+      "pool": {
+        "b_usdc": 1230669.514465,
+        "cap_nav_usdc": 1105601.510398,
+        "cash_usdc": 1239582.336262,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1230694.677524,
+        "nav_redeem_usdc": 1230669.514465,
+        "net_contracts": 1331.337741,
+        "net_notional_usdc": 94501.657237,
+        "net_over_cap": 0.2136883324331314,
+        "nps": 1000544,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 134.071837,
+        "u_usdc": 8887.658905
+      },
+      "short_oi": 2333.699,
+      "surplus_usdc": 1232078.059068,
+      "tick": 540,
+      "time": 1794578400,
+      "vault_usdc": 1457966.211099
+    },
+    {
+      "cumulative_funding": 63449,
+      "free_usdc": 135870.487022,
+      "in_session": true,
+      "insurance_usdc": 1283.238455,
+      "long_oi": 3730.015741,
+      "market_makers": [
+        {
+          "free_usdc": 29317.658531,
+          "gross_contracts": 1959.735,
+          "locked_usdc": 24933.536251,
+          "name": "mm-tight",
+          "net_contracts": 176.467,
+          "net_only_margin_usdc": 1245.8174737453
+        },
+        {
+          "free_usdc": 13134.133091,
+          "gross_contracts": 1823.374,
+          "locked_usdc": 23364.283459,
+          "name": "mm-wide",
+          "net_contracts": 130.078,
+          "net_only_margin_usdc": 918.3215295202
+        }
+      ],
+      "open_claims_usdc": 89470.959188,
+      "open_positions": 82,
+      "oracle": 70.597759,
+      "pool": {
+        "b_usdc": 1231185.126251,
+        "cap_nav_usdc": 1106064.722628,
+        "cash_usdc": 1240230.15941,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1231203.684928,
+        "nav_redeem_usdc": 1231185.126251,
+        "net_contracts": 1146.460741,
+        "net_notional_usdc": 80937.559097,
+        "net_over_cap": 0.1829403773603164,
+        "nps": 1000963,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 137.841675,
+        "u_usdc": 9026.474647
+      },
+      "short_oi": 2583.555,
+      "surplus_usdc": 1232624.764889,
+      "tick": 552,
+      "time": 1794582000,
+      "vault_usdc": 1457966.211099
+    },
+    {
+      "cumulative_funding": 64226,
+      "free_usdc": 129742.19652,
+      "in_session": true,
+      "insurance_usdc": 1294.681854,
+      "long_oi": 3774.377741,
+      "market_makers": [
+        {
+          "free_usdc": 28844.539415,
+          "gross_contracts": 1993.264,
+          "locked_usdc": 25120.386832,
+          "name": "mm-tight",
+          "net_contracts": 209.996,
+          "net_only_margin_usdc": 1485.0364410528
+        },
+        {
+          "free_usdc": 13134.133091,
+          "gross_contracts": 1823.374,
+          "locked_usdc": 23331.669709,
+          "name": "mm-wide",
+          "net_contracts": 130.078,
+          "net_only_margin_usdc": 919.8773794704
+        }
+      ],
+      "open_claims_usdc": 95698.253076,
+      "open_positions": 86,
+      "oracle": 70.717368,
+      "pool": {
+        "b_usdc": 1231083.204461,
+        "cap_nav_usdc": 1105973.15874,
+        "cash_usdc": 1240840.618544,
+        "drawdown_bps": 1,
+        "nav_mint_usdc": 1231091.966634,
+        "nav_redeem_usdc": 1231083.204461,
+        "net_contracts": 787.080741,
+        "net_notional_usdc": 55660.278408,
+        "net_over_cap": 0.12581742596586157,
+        "nps": 1000880,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 139.113163,
+        "u_usdc": 9748.652083
+      },
+      "short_oi": 2987.297,
+      "surplus_usdc": 1232525.761503,
+      "tick": 564,
+      "time": 1794585600,
+      "vault_usdc": 1457966.211099
+    },
+    {
+      "cumulative_funding": 65353,
+      "free_usdc": 133870.77597,
+      "in_session": true,
+      "insurance_usdc": 1321.489353,
+      "long_oi": 3722.908741,
+      "market_makers": [
+        {
+          "free_usdc": 28844.539415,
+          "gross_contracts": 1993.264,
+          "locked_usdc": 25025.459161,
+          "name": "mm-tight",
+          "net_contracts": 209.996,
+          "net_only_margin_usdc": 1479.8152895052003
+        },
+        {
+          "free_usdc": 13134.133091,
+          "gross_contracts": 1823.374,
+          "locked_usdc": 23171.521435,
+          "name": "mm-wide",
+          "net_contracts": 130.078,
+          "net_only_margin_usdc": 916.6432371486001
+        }
+      ],
+      "open_claims_usdc": 91363.498485,
+      "open_positions": 85,
+      "oracle": 70.468737,
+      "pool": {
+        "b_usdc": 1231252.12383,
+        "cap_nav_usdc": 1106124.911511,
+        "cash_usdc": 1241103.752581,
+        "drawdown_bps": 0,
+        "nav_mint_usdc": 1231268.355696,
+        "nav_redeem_usdc": 1231252.12383,
+        "net_contracts": 1073.164741,
+        "net_notional_usdc": 75624.563892,
+        "net_over_cap": 0.17092229617334664,
+        "nps": 1001018,
+        "pending_bad_debt_usdc": 0.0,
+        "treasury_usdc": 142.091772,
+        "u_usdc": 9835.397056
+      },
+      "short_oi": 2649.744,
+      "surplus_usdc": 1232731.936644,
+      "tick": 576,
+      "time": 1794589200,
+      "vault_usdc": 1457966.211099
+    }
+  ],
+  "solvency": {
+    "failed_checks": 0,
+    "first_insolvent_tick": null,
+    "insolvent_ticks": 0,
+    "min_surplus_minus_insurance_usdc": 166.339064,
+    "min_surplus_usdc": 1697.045215,
+    "rule": "vault - free collateral - every open position's claim at the solvency haircut >= 0, or bad debt pending (docs/lp-pool.md §16.7); fatal unless --lenient-solvency",
+    "stuck_free_collateral_usdc": 0.0,
+    "ticks_insurance_not_backed": 0
+  },
+  "unwind_failures": 0,
+  "violation_count": 0,
+  "violations": [],
+  "volume": {
+    "house": {
+      "fills": 36,
+      "notional_usdc": 895839.56273
+    },
+    "mm_registry": {
+      "fills": 79,
+      "notional_usdc": 371136.932813
+    },
+    "orderbook": {
+      "fills": 82,
+      "notional_usdc": 387812.460319
+    }
+  }
+}

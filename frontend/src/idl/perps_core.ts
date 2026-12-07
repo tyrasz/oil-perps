@@ -2226,6 +2226,58 @@ export type PerpsCore = {
       ]
     },
     {
+      "name": "orderCancelled",
+      "discriminator": [
+        108,
+        56,
+        128,
+        68,
+        168,
+        113,
+        168,
+        239
+      ]
+    },
+    {
+      "name": "orderCommitted",
+      "discriminator": [
+        120,
+        115,
+        67,
+        82,
+        131,
+        215,
+        13,
+        83
+      ]
+    },
+    {
+      "name": "orderExecuted",
+      "discriminator": [
+        74,
+        135,
+        231,
+        5,
+        168,
+        106,
+        194,
+        117
+      ]
+    },
+    {
+      "name": "orderNotFilled",
+      "discriminator": [
+        148,
+        238,
+        198,
+        193,
+        208,
+        196,
+        39,
+        54
+      ]
+    },
+    {
       "name": "poolDonated",
       "discriminator": [
         44,
@@ -2841,6 +2893,81 @@ export type PerpsCore = {
       "code": 6096,
       "name": "oracleChangeTimelocked",
       "msg": "Oracle feed change is still timelocked"
+    },
+    {
+      "code": 6097,
+      "name": "orderNotReady",
+      "msg": "Order target time has not been reached"
+    },
+    {
+      "code": 6098,
+      "name": "pastExecDeadline",
+      "msg": "Order execution deadline has passed"
+    },
+    {
+      "code": 6099,
+      "name": "beforeExecDeadline",
+      "msg": "Order cannot be cancelled before its execution deadline"
+    },
+    {
+      "code": 6100,
+      "name": "priceOutsideOrderWindow",
+      "msg": "Oracle update is outside the order's publish window"
+    },
+    {
+      "code": 6101,
+      "name": "closePending",
+      "msg": "A close order is already pending for this position"
+    },
+    {
+      "code": 6102,
+      "name": "clockBehindFeed",
+      "msg": "Cluster clock is behind the oracle feed by more than min_delay_secs"
+    },
+    {
+      "code": 6103,
+      "name": "priceBoundRequired",
+      "msg": "Opening orders need an acceptable price"
+    },
+    {
+      "code": 6104,
+      "name": "orderNonceMismatch",
+      "msg": "Order nonce must be the user's order_nonce + 1"
+    },
+    {
+      "code": 6105,
+      "name": "maxCollateralExceeded",
+      "msg": "Margin at the fill price exceeds the order's max collateral"
+    },
+    {
+      "code": 6106,
+      "name": "positionNotOpen",
+      "msg": "Position is not open"
+    },
+    {
+      "code": 6107,
+      "name": "referralAccountsRequired",
+      "msg": "Referral accounts for this order are missing or do not match"
+    },
+    {
+      "code": 6108,
+      "name": "oraclePriceBeforeFill",
+      "msg": "Oracle price is older than the position's last fill"
+    },
+    {
+      "code": 6109,
+      "name": "withdrawalClaimPending",
+      "msg": "A withdrawal claim order is pending"
+    },
+    {
+      "code": 6110,
+      "name": "lpOrderRequired",
+      "msg": "Only the seed deposit is immediate; later LP deposits need an order"
+    },
+    {
+      "code": 6111,
+      "name": "invalidOrderParams",
+      "msg": "Invalid order parameters"
     }
   ],
   "types": [
@@ -3380,6 +3507,10 @@ export type PerpsCore = {
           {
             "name": "bump",
             "type": "u8"
+          },
+          {
+            "name": "claimNonce",
+            "type": "u64"
           }
         ]
       }
@@ -3634,6 +3765,46 @@ export type PerpsCore = {
           {
             "name": "pendingOracleAt",
             "type": "i64"
+          },
+          {
+            "name": "minDelaySecs",
+            "type": "u32"
+          },
+          {
+            "name": "publishWindowSecs",
+            "type": "u32"
+          },
+          {
+            "name": "keeperFee",
+            "type": "u64"
+          },
+          {
+            "name": "liqMaxAgeSecs",
+            "type": "u32"
+          },
+          {
+            "name": "pausedAt",
+            "type": "i64"
+          },
+          {
+            "name": "pendingLongOi",
+            "type": "u64"
+          },
+          {
+            "name": "pendingShortOi",
+            "type": "u64"
+          },
+          {
+            "name": "pendingBuySize",
+            "type": "u64"
+          },
+          {
+            "name": "pendingSellSize",
+            "type": "u64"
+          },
+          {
+            "name": "confAdverseFill",
+            "type": "bool"
           }
         ]
       }
@@ -3682,6 +3853,44 @@ export type PerpsCore = {
               "set below the current OI, and then only blocks increases."
             ],
             "type": "u64"
+          },
+          {
+            "name": "minDelaySecs",
+            "docs": [
+              "`MIN_MIN_DELAY_SECS..=MAX_MIN_DELAY_SECS` (1..=30)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "publishWindowSecs",
+            "docs": [
+              "`MIN_PUBLISH_WINDOW_SECS..=MAX_PUBLISH_WINDOW_SECS` (5..=40), and the",
+              "window in force plus `EXEC_GRACE_SECS` must stay below",
+              "`funding_interval`."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "keeperFee",
+            "docs": [
+              "`MIN_KEEPER_FEE..=MAX_KEEPER_FEE` (1 base unit to 5 USDC): 0 keeps,",
+              "so a fee of 0 cannot be set here. Each order snapshots it at commit."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "liqMaxAgeSecs",
+            "docs": [
+              "`MIN_LIQ_MAX_AGE_SECS..=MAX_LIQ_MAX_AGE_SECS` (1..=60)."
+            ],
+            "type": "u32"
+          },
+          {
+            "name": "confAdverseFill",
+            "docs": [
+              "Overwritten on every call, like the risk fields above."
+            ],
+            "type": "bool"
           }
         ]
       }
@@ -3798,6 +4007,300 @@ export type PerpsCore = {
           {
             "name": "effectiveAt",
             "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "orderCancelled",
+      "docs": [
+        "The order was closed without reading a price: the whole reserve went",
+        "back (`refund`), no keeper fee. `by` signed the cancelling transaction.",
+        "`cause` is one of the `OrderCancelled::CAUSE_*` values."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "order",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "by",
+            "type": "pubkey"
+          },
+          {
+            "name": "cause",
+            "type": "u8"
+          },
+          {
+            "name": "refund",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "orderCommitted",
+      "docs": [
+        "A `PendingOrder` was created. `position` is the Position the order opens",
+        "or closes, or the LpPosition for LP kinds."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "order",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "side",
+            "type": "u8"
+          },
+          {
+            "name": "size",
+            "type": "u64"
+          },
+          {
+            "name": "leverage",
+            "type": "u32"
+          },
+          {
+            "name": "acceptablePrice",
+            "type": "u64"
+          },
+          {
+            "name": "maxCollateral",
+            "type": "u64"
+          },
+          {
+            "name": "minSharesOut",
+            "type": "u64"
+          },
+          {
+            "name": "reserved",
+            "type": "u64"
+          },
+          {
+            "name": "keeperFee",
+            "type": "u64"
+          },
+          {
+            "name": "anchorPublishTime",
+            "docs": [
+              "p_c: the pinned feed's publish_time at commit"
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "committedAt",
+            "type": "i64"
+          },
+          {
+            "name": "targetTime",
+            "type": "i64"
+          },
+          {
+            "name": "execDeadline",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "orderExecuted",
+      "docs": [
+        "The order filled at the qualifying update (`prev_publish_time < t* <=",
+        "publish_time`). `fill_price` is the update's price after the",
+        "confidence-adverse adjustment when the market has it on (else the",
+        "price); `exec_price` adds the skew premium (the mark for LP kinds).",
+        "`keeper_fee` was paid to `executor`; `refund` is the unused reserve",
+        "returned to the owner's collateral balance."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "order",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "executor",
+            "type": "pubkey"
+          },
+          {
+            "name": "targetTime",
+            "type": "i64"
+          },
+          {
+            "name": "publishTime",
+            "type": "i64"
+          },
+          {
+            "name": "prevPublishTime",
+            "type": "i64"
+          },
+          {
+            "name": "oraclePrice",
+            "type": "u64"
+          },
+          {
+            "name": "conf",
+            "type": "u64"
+          },
+          {
+            "name": "fillPrice",
+            "type": "u64"
+          },
+          {
+            "name": "execPrice",
+            "type": "u64"
+          },
+          {
+            "name": "keeperFee",
+            "type": "u64"
+          },
+          {
+            "name": "refund",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "orderNotFilled",
+      "docs": [
+        "The qualifying update was found but the order did not fill. `reason` is",
+        "the `PerpsError` code of the failed check (6000 + its index in",
+        "errors.rs, e.g. SlippageExceeded, MaxCollateralExceeded, MarketClosed),",
+        "so every existing error table names it. `trader_caused` misses (the",
+        "price bound, the collateral bound, dust) pay `keeper_fee` to the",
+        "executor; any other miss pays nothing. `exec_price` is the would-be",
+        "execution price, 0 if not reached. `refund` is what went back to the",
+        "owner's collateral balance."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "order",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "executor",
+            "type": "pubkey"
+          },
+          {
+            "name": "reason",
+            "type": "u32"
+          },
+          {
+            "name": "traderCaused",
+            "type": "bool"
+          },
+          {
+            "name": "targetTime",
+            "type": "i64"
+          },
+          {
+            "name": "publishTime",
+            "type": "i64"
+          },
+          {
+            "name": "oraclePrice",
+            "type": "u64"
+          },
+          {
+            "name": "execPrice",
+            "type": "u64"
+          },
+          {
+            "name": "keeperFee",
+            "type": "u64"
+          },
+          {
+            "name": "refund",
+            "type": "u64"
           }
         ]
       }
@@ -4085,6 +4588,14 @@ export type PerpsCore = {
           {
             "name": "openedPrice",
             "type": "u64"
+          },
+          {
+            "name": "closeOrderNonce",
+            "type": "u64"
+          },
+          {
+            "name": "lastFillPublishTime",
+            "type": "i64"
           }
         ]
       }
@@ -4298,6 +4809,9 @@ export type PerpsCore = {
           },
           {
             "name": "liquidated"
+          },
+          {
+            "name": "opening"
           }
         ]
       }
@@ -4526,6 +5040,18 @@ export type PerpsCore = {
           },
           {
             "name": "houseEntryNotional",
+            "type": "u64"
+          },
+          {
+            "name": "orderNonce",
+            "type": "u64"
+          },
+          {
+            "name": "reservedCollateral",
+            "type": "u64"
+          },
+          {
+            "name": "pendingHouseNotional",
             "type": "u64"
           }
         ]
