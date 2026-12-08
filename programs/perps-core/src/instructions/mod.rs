@@ -23,8 +23,10 @@ pub mod settle_close;
 pub mod adl;
 pub mod oracle_admin;
 pub mod commit_order;
+pub mod commit_close;
 pub mod execute_order;
 pub mod cancel_expired;
+pub mod lp_orders;
 
 pub use initialize_market::*;
 pub use initialize_user::*;
@@ -51,5 +53,7 @@ pub use settle_close::*;
 pub use adl::*;
 pub use oracle_admin::*;
 pub use commit_order::*;
+pub use commit_close::*;
 pub use execute_order::*;
 pub use cancel_expired::*;
+pub use lp_orders::*;

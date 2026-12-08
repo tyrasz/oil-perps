@@ -1,7 +1,9 @@
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
 use crate::pool_math;
-use crate::state::{Market, Peak, PoolParams, Side, UserAccount, MAX_MIN_DELAY_SECS, MAX_PUBLISH_WINDOW_SECS};
+use crate::state::{
+    Market, Peak, PoolParams, Position, PositionStatus, Side, UserAccount, MAX_MIN_DELAY_SECS, MAX_PUBLISH_WINDOW_SECS,
+};
 
 /// Seconds after the publish window during which a qualifying update can
 /// still be executed: `exec_deadline = t* + publish_window_secs + this`
@@ -48,10 +50,19 @@ pub enum OrderKind {
 ///
 /// The fields from 301 are the pool terms an open's fill depends on, as
 /// commit saw them (D57 (13)): the skew pricing, the drawdown freeze line
-/// and the drawdown peak. Execution decides the fill under these, so
-/// neither a matured params proposal applied in the executor's transaction
-/// (apply_pool_params is permissionless) nor a peak touched after t* at a
-/// later price can change the outcome.
+/// and the drawdown peak. Execution decides the fill under these, so a peak
+/// touched after t* at a later price cannot change the outcome. No params
+/// change can take effect while an order is live (`params_for_order`), so
+/// the params snapshot equals the pool's at execution; it stays as the
+/// record of what the commit checked. A close records none of them. An LP
+/// claim records the drawdown peak the same way, for its drawdown block
+/// (instructions/lp_orders.rs).
+///
+/// LP kinds (D57 (8)): `position` is the LpPosition; `size` is a deposit's
+/// amount or a claim's pending shares; `reserved` is a deposit's `amount +
+/// keeper_fee`, or a claim's `min(keeper_fee, free balance)` (the claim
+/// pays the rest of its fee from the payout); side, leverage, the price and
+/// margin bounds, the referral and the skew snapshot stay zero.
 #[account]
 #[derive(Default)]
 pub struct PendingOrder {                    // offset
@@ -66,7 +77,7 @@ pub struct PendingOrder {                    // offset
     pub position: Pubkey,                    //  95  the Position this order opens or closes, or the LpPosition
     pub acceptable_price: u64,               // 127  worst fill (6 decimals); required for opens, 0 = none for closes
     pub max_collateral: u64,                 // 135  opens: the most margin the trader will post
-    pub reserved: u64,                       // 143  moved from collateral_balance into reserved_collateral at commit
+    pub reserved: u64,                       // 143  moved from collateral_balance into reserved_collateral at commit; closes: min(keeper_fee, balance)
     pub keeper_fee: u64,                     // 151  Market.keeper_fee at commit
     pub feed_id: [u8; 32],                   // 159  Market.pyth_feed_id at commit
     pub oracle_program: Pubkey,              // 191  Market.oracle_program at commit
@@ -82,8 +93,8 @@ pub struct PendingOrder {                    // offset
     pub skew_scale: u64,                     // 301  opens: PoolParams.skew_scale at commit
     pub max_impact_bps: u16,                 // 309  opens: PoolParams.max_impact_bps at commit
     pub dd_freeze_bps: u16,                  // 311  opens: PoolParams.dd_freeze_bps at commit
-    pub nps_peak: u64,                       // 313  opens: the drawdown peak as commit's touch would leave it
-    pub nps_peak_at: i64,                    // 321  opens: when that peak was set
+    pub nps_peak: u64,                       // 313  opens, LP claims: the drawdown peak as commit's touch would leave it; LpDeposit: 0
+    pub nps_peak_at: i64,                    // 321  opens, LP claims: when that peak was set
 }                                            // 329..365 padding (36), D57 (13)
 
 impl PendingOrder {
@@ -134,9 +145,11 @@ impl PendingOrder {
 
     /// The params an open order's fill is decided under: the pool's `pool`
     /// with the fill-relevant ones as commit snapshotted them (the open fee,
-    /// the skew pricing and the drawdown freeze line, D57 (13)). Nothing the
-    /// fill reads from params comes from `pool`: the exposure caps it
-    /// would read are not checked at execution (D57 (1)).
+    /// the skew pricing and the drawdown freeze line, D57 (13)). Nothing that
+    /// decides the fill comes from `pool`: the exposure caps it would read
+    /// are not checked at execution (D57 (1)). What does (the haircut in the
+    /// reported NAV, the fee split) cannot have changed since the commit
+    /// (`params_for_order`).
     pub fn fill_params(&self, pool: &PoolParams) -> PoolParams {
         PoolParams {
             open_fee_bps: self.open_fee_bps,
@@ -148,9 +161,18 @@ impl PendingOrder {
     }
 
     /// The drawdown peak commit snapshotted, which execution touches at t*
-    /// with the t* valuation (D57 (13)).
+    /// with the t* valuation (D57 (13)): an open's for its freeze, an LP
+    /// claim's for its drawdown block.
     pub fn peak(&self) -> Peak {
         Peak { nps: self.nps_peak, at: self.nps_peak_at }
+    }
+
+    /// Whether a close order still closes `p`: Open, and its pending close is
+    /// this order. A full liquidation or ADL, close_settled_position and any
+    /// other close clear `close_order_nonce` (D57 (11)), so the order is then
+    /// void and resolves with no price and no fee.
+    pub fn still_closes(&self, p: &Position) -> bool {
+        p.status == PositionStatus::Open && p.close_order_nonce == self.nonce
     }
 }
 
@@ -212,6 +234,40 @@ pub fn release_open(m: &mut Market, user: &mut UserAccount, side: Side, size: u6
     *oi = oi.checked_sub(size).ok_or(PerpsError::BucketUnderflow)?;
     *flow = flow.checked_sub(size).ok_or(PerpsError::BucketUnderflow)?;
     user.pending_house_notional = user.pending_house_notional.checked_sub(bound).ok_or(PerpsError::BucketUnderflow)?;
+    Ok(())
+}
+
+/// The direction of the trade that closes a position on `side`: closing a
+/// long sells, closing a short buys.
+pub fn closing_trade(side: Side) -> Side {
+    match side {
+        Side::Long => Side::Short,
+        Side::Short => Side::Long,
+    }
+}
+
+/// Reserve a close order's net headroom at commit (cap option A, D57 (1)):
+/// `size` of pending sells for a long's close, of pending buys for a short's
+/// (`closing_trade`). A close reserves no OI, which it only lowers, and no
+/// house notional, which it only lowers.
+pub fn reserve_close(m: &mut Market, side: Side, size: u64) -> Result<()> {
+    let flow = match closing_trade(side) {
+        Side::Long => &mut m.pending_buy_size,
+        Side::Short => &mut m.pending_sell_size,
+    };
+    *flow = flow.checked_add(size).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
+}
+
+/// Release what `reserve_close` took, exactly (the order's `size` as
+/// committed, whatever is left of the position), when the order is executed
+/// (filled or not) or cancelled. BucketUnderflow on an invariant violation.
+pub fn release_close(m: &mut Market, side: Side, size: u64) -> Result<()> {
+    let flow = match closing_trade(side) {
+        Side::Long => &mut m.pending_buy_size,
+        Side::Short => &mut m.pending_sell_size,
+    };
+    *flow = flow.checked_sub(size).ok_or(PerpsError::BucketUnderflow)?;
     Ok(())
 }
 
@@ -353,6 +409,22 @@ mod tests {
         assert_eq!(release(&mut u, 8, 0).unwrap_err(), PerpsError::BucketUnderflow.into());
         assert_eq!(release(&mut u, 7, 8).unwrap_err(), PerpsError::BucketUnderflow.into());
         assert_eq!((u.collateral_balance, u.reserved_collateral), (900, 7));
+    }
+
+    /// A close reserves the closing trade's direction only: a long's close
+    /// pending sells, a short's pending buys; released exactly.
+    #[test]
+    fn close_reservations_round_trip() {
+        let mut m = Market { pending_long_oi: 3, pending_short_oi: 4, ..Default::default() };
+        assert!(closing_trade(Side::Long) == Side::Short && closing_trade(Side::Short) == Side::Long);
+        reserve_close(&mut m, Side::Long, 10).unwrap();
+        reserve_close(&mut m, Side::Short, 6).unwrap();
+        assert_eq!((m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size), (3, 4, 6, 10));
+        release_close(&mut m, Side::Long, 10).unwrap();
+        assert_eq!((m.pending_buy_size, m.pending_sell_size), (6, 0));
+        assert_eq!(release_close(&mut m, Side::Short, 7).unwrap_err(), PerpsError::BucketUnderflow.into());
+        release_close(&mut m, Side::Short, 6).unwrap();
+        assert_eq!((m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size), (3, 4, 0, 0));
     }
 
     /// The cap reservation of an open order is released exactly, per side.

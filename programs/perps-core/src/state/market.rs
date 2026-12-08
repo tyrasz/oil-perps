@@ -360,6 +360,32 @@ impl Market {
     pub fn order_exec_deadline(&self, target_time: i64) -> Option<i64> {
         pyth_receiver::exec_deadline(target_time, self.publish_window())
     }
+
+    /// The oracle-rotation rule for an order that can execute until
+    /// `exec_deadline` (D47, D57), as `params_for_order` is for the pool
+    /// params: no feed rotation takes effect while an order is live. Under
+    /// an oracle program that is not a Pyth Receiver, an order executes only
+    /// with the market's pinned account and its snapshot feed id
+    /// (`read_order_update`), so a rotation applied between commit and
+    /// execution leaves no update that can execute it; apply_oracle_feed is
+    /// permissionless, and whoever applied it after seeing the price at t*
+    /// would choose no fill. Every commit calls this after it computes the
+    /// deadline: a rotation due before the deadline (`exec_deadline >
+    /// pending_oracle_at`, one already due included) refuses the commit
+    /// (OracleChangePending) until it is applied. execute needs the clock
+    /// before `exec_deadline` and apply_oracle_feed at or after
+    /// `pending_oracle_at`, so a later rotation cannot land before the
+    /// execution. propose_oracle_feed applies at once only while `lp_shares
+    /// == 0`, when no order can be live (`params_for_order`). On every
+    /// oracle program alike, though a Receiver market's orders would survive
+    /// a rotation: one rule, and rotations are rare.
+    pub fn oracle_for_order(&self, exec_deadline: i64) -> Result<()> {
+        require!(
+            self.pending_oracle_at == 0 || exec_deadline <= self.pending_oracle_at,
+            crate::errors::PerpsError::OracleChangePending
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn ceil_div(a: u128, b: u128) -> u128 {
@@ -696,6 +722,19 @@ mod tests {
             let o = crate::state::PendingOrder { target_time: t, exec_deadline: deadline, ..Default::default() };
             assert_eq!(o.publish_deadline() - o.target_time, m.publish_window());
         }
+    }
+
+    /// No feed rotation can land while an order is live: a rotation due
+    /// before the deadline, or already due, refuses the commit.
+    #[test]
+    fn oracle_for_order_refuses_a_rotation_due_before_the_deadline() {
+        let pending = crate::errors::PerpsError::OracleChangePending.into();
+        assert!(Market::default().oracle_for_order(1_000).is_ok());
+        let m = Market { pending_oracle_at: 1_000, ..Default::default() };
+        assert!(m.oracle_for_order(999).is_ok());
+        assert!(m.oracle_for_order(1_000).is_ok());
+        assert_eq!(m.oracle_for_order(1_001).unwrap_err(), pending);
+        assert_eq!(m.oracle_for_order(i64::MAX).unwrap_err(), pending);
     }
 
     #[test]

@@ -1266,6 +1266,10 @@ pub fn settle_pnl(st: &mut St, p: &mut Position, o: &OracleView, now: i64) -> Re
     if p.status != PositionStatus::Open {
         return Err(core("PositionAlreadyClosed"));
     }
+    // Not while a close order is pending, unless settled (D57)
+    if p.close_order_nonce != 0 && !settled(&st.m) {
+        return Err(core("ClosePending"));
+    }
     let mark = mark_price(&st.m, o, now)?;
     let f = st.m.cumulative_funding;
     let total = realized(p, mark, f);
@@ -1400,6 +1404,10 @@ pub fn adl(st: &mut St, p: &mut Position, u: &mut UserAccount, mode: u8, size: u
     }
     if mode > ADL_EXPOSURE {
         return Err(core("InvalidAdlMode"));
+    }
+    // Deficit mode waits for a pending close order, unless settled (D57)
+    if mode == ADL_DEFICIT && !settled(&st.m) && p.close_order_nonce != 0 {
+        return Err(core("ClosePending"));
     }
     if mode == ADL_EXPOSURE {
         if !authorized {
@@ -2016,5 +2024,22 @@ mod tests {
         let x = deficit_slice(&p, 100_000_000, 0, 1_000_000_000_000, 70_000_000, 0);
         assert!(slice_profit(&p, x, 70_000_000, 0) >= 100_000_000);
         assert!(x < p.size / 5);
+    }
+
+    /// D57: settle_position_pnl and a deficit-mode ADL refuse a position
+    /// with a pending close order (ClosePending) before touching anything;
+    /// a settled market's pending closes are void, so neither refuses there.
+    #[test]
+    fn a_pending_close_holds_off_settles_and_deficit_adl() {
+        let mut st = St { m: oil(), pool: pool(PoolParams::neutral(), 1_000_000_000_000) };
+        let p = Position { side: Side::Short, size: 100_000_000, entry_price: 80_000_000, collateral: 1_000_000_000, close_order_nonce: 3, ..Default::default() };
+        let o = OracleView { price: 70_000_000, conf: 0, published_at: 0 };
+        let pending = Err(core("ClosePending"));
+        assert_eq!(settle_pnl(&mut st, &mut p.clone(), &o, 0).map(|_| ()), pending);
+        let mut u = UserAccount::default();
+        assert_eq!(adl(&mut st, &mut p.clone(), &mut u, ADL_DEFICIT, 0, false, &o, 0).map(|_| ()), pending);
+        st.m.settlement_price = 70_000_000;
+        assert_ne!(settle_pnl(&mut st, &mut p.clone(), &o, 0).map(|_| ()), pending);
+        assert_ne!(adl(&mut st, &mut p.clone(), &mut u, ADL_DEFICIT, 0, false, &o, 0).map(|_| ()), pending);
     }
 }

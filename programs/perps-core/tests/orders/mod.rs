@@ -16,14 +16,20 @@
 //! - a reservation costs what it reserves: commit refuses bounds that could
 //!   not fill near the pinned price;
 //! - the fill is decided under the pool terms the commit snapshotted (D57
-//!   (13)): no params proposal applied and no peak touched afterwards moves
-//!   it;
+//!   (13)): no peak touched afterwards moves it, and no params proposal can
+//!   take effect while it is live (close.rs,
+//!   pool_params_apply_is_deterministic);
 //! - a pause or settlement cancels pending opens with no fee, and
 //!   cancel_expired takes over at the deadline, never before.
 //!
 //! The harness's bucket watcher checks, after every transaction, that the
 //! reserves and the pending OI, net and house-notional reservations equal
 //! the sums over the live orders (support/market_env.rs).
+//!
+//! Close orders (commit_close, execute_order's close branch) and the
+//! pool-params rule are in close.rs.
+
+mod close;
 
 use crate::support::*;
 use anchor_lang::error::ErrorCode as AnchorError;
@@ -125,7 +131,8 @@ async fn rents(base: &mut Base) -> (u64, u64) {
     (r.minimum_balance(PendingOrder::LEN), r.minimum_balance(Position::LEN))
 }
 
-/// Before execute: bad debt waits for ADL.
+/// Before execute: bad debt waits for ADL (booked after the commit, see
+/// the case loop).
 fn adl_pending(p: &mut LpPool) {
     p.pending_bad_debt_short = 1;
 }
@@ -713,7 +720,14 @@ async fn misses_charge_the_fee_only_when_the_trader_caused_them() {
         let order = commit_open(&mut base, &alice, side, 100 * CONTRACT, 10_000, usd(a), maxc).await.unwrap();
         let o = load_order(&mut base, order).await;
         if let Some(f) = before_execute {
-            patch::<LpPool>(&mut base, lp_pool, f).await;
+            // Booked at the commit's clock: debt whose write-off is already
+            // due is written off by the execution first (close.rs,
+            // bad_debt_due_for_write_off_cannot_flip_an_order)
+            patch::<LpPool>(&mut base, lp_pool, |p| {
+                f(p);
+                p.pending_since_short = t;
+            })
+            .await;
         }
         qualify_at(&mut base, order, px).await;
         let (free, kept, lamports0) = (balance(&mut base, &alice).await, balance(&mut base, &keeper).await, lamports(&mut base, alice.key()).await);
@@ -873,54 +887,6 @@ async fn a_freeze_at_execution_uses_the_commits_peak() {
     let update = post_update(&mut base, &view, PYTH_RECEIVER_PRO);
     let ix = execute_order_ix(&base, &keeper.key(), off, &o, update, true);
     outcome_in(&send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap()).filled();
-    assert_buckets(&mut base).await;
-}
-
-/// Review finding: a params proposal whose timelock had passed but that
-/// nobody had applied let the executor choose the params a fill sees,
-/// apply_pool_params being permissionless: [apply, execute] priced the
-/// second of two identical orders with the new skew over its bound, a free
-/// miss when self-executed. An order now fills under the skew pricing its
-/// commit snapshotted, whether or not the proposal is applied first; an
-/// order committed after the apply prices with the new params.
-#[tokio::test]
-async fn params_applied_after_the_commit_move_nothing() {
-    let (mut base, alice, keeper) = setup(fees()).await;
-    let alice2 = trader(&mut base, 200_000 * USDC).await;
-    let admin = base.admin.insecure_clone();
-    propose_pool_params(&mut base, &admin, skewed()).await.unwrap();
-    let at = pool(&mut base).await.pending_params_at;
-    set_time(&mut base, at + 10).await;
-
-    // Two identical longs of 10,000 bounded at $75.05: the same t*
-    let n = next_nonce(&mut base, &alice2.key()).await;
-    let ixs = [
-        commit_order_ix(&base, &alice2.key(), open_params(n, LONG, 10_000 * CONTRACT, 10_000, usd(75.05), 80_000 * USDC)),
-        commit_order_ix(&base, &alice2.key(), open_params(n + 1, LONG, 10_000 * CONTRACT, 10_000, usd(75.05), 80_000 * USDC)),
-    ];
-    send(&mut base.ctx, &ixs, &[&alice2.kp]).await.unwrap();
-    let (o1k, o2k) = (order_pda(&alice2.key(), &base.market, n), order_pda(&alice2.key(), &base.market, n + 1));
-    let (o1, o2) = (load_order(&mut base, o1k).await, load_order(&mut base, o2k).await);
-    assert_eq!((o1.skew_scale, o2.skew_scale), (0, 0));
-    set_clock(&mut base, o1.target_time).await;
-    let update = qualifying_update(&mut base, &o1).await;
-    let x1 = execute_order_ix(&base, &alice2.key(), o1k, &o1, update, false);
-    let e1 = outcome_in(&send_logs(&mut base.ctx, &[x1], &[&alice2.kp]).await.unwrap()).filled();
-    assert_eq!(e1.exec_price, usd(75.0));
-
-    // [apply, execute order 2]: the pool now prices skew, order 2 does not
-    let apply = crate::support::ix(perps_core::ID, perps_core::accounts::ApplyPoolParams { market: base.market, lp_pool: base.lp_pool }, perps_core::instruction::ApplyPoolParams {});
-    let x2 = execute_order_ix(&base, &alice2.key(), o2k, &o2, update, false);
-    let e2 = outcome_in(&send_logs(&mut base.ctx, &[apply, x2], &[&alice2.kp]).await.unwrap()).filled();
-    assert_eq!(pool(&mut base).await.params.skew_scale, skewed().skew_scale);
-    assert_eq!((e2.exec_price, e2.fill_price), (e1.exec_price, e1.fill_price));
-
-    // Committed after the apply: the new skew prices it over its bound
-    let late = commit_open(&mut base, &alice, LONG, 10 * CONTRACT, 10_000, usd(75.0), 100 * USDC).await.unwrap();
-    assert_eq!(load_order(&mut base, late).await.skew_scale, skewed().skew_scale);
-    let e = execute_at(&mut base, &keeper, late).await.not_filled();
-    assert_eq!(e.reason, perr(PerpsError::SlippageExceeded));
-    assert!(e.exec_price > usd(75.0), "{}", e.exec_price);
     assert_buckets(&mut base).await;
 }
 
@@ -1343,9 +1309,9 @@ async fn orders_fit_the_compute_budget() {
 /// The keeper's second transaction (critique: feasibility): the compute
 /// budget pair, a post_update-shaped instruction (the Receiver, 7 accounts,
 /// 342 bytes, the update account as a second signer), execute_order with
-/// every account, a slot for milestone 6's referrer account, and the two
-/// closing instructions fit one 1,232-byte v0 transaction without a lookup
-/// table.
+/// every account (an open's: the program id in the referrer slot), and the
+/// two closing instructions fit one 1,232-byte v0 transaction without a
+/// lookup table. A close with a referral: close.rs.
 #[tokio::test]
 async fn execute_fits_the_post_update_transaction() {
     let (mut base, alice, keeper) = setup(fees()).await;
@@ -1368,10 +1334,9 @@ async fn execute_fits_the_post_update_transaction() {
         ],
         data: vec![0; 342],
     };
-    let mut execute = execute_order_ix(&base, &k, order, &o, update.pubkey(), true);
-    // Milestone 6's referrer_user
-    execute.accounts.push(AccountMeta::new(Pubkey::new_unique(), false));
+    let execute = execute_order_ix(&base, &k, order, &o, update.pubkey(), true);
     assert_eq!(execute.accounts.len(), 10);
+    assert_eq!(execute.accounts[9].pubkey, perps_core::ID);
     let reclaim = Instruction { program_id: PYTH_RECEIVER_PRO, accounts: vec![AccountMeta::new(k, true), AccountMeta::new(update.pubkey(), false)], data: vec![0; 8] };
     let close_vaa = Instruction { program_id: wormhole, accounts: vec![AccountMeta::new(k, true), AccountMeta::new(encoded_vaa, false)], data: vec![0; 8] };
     let ixs = [

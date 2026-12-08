@@ -7,8 +7,8 @@
 use anchor_lang::{AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas};
 use perps_core::errors::PerpsError;
 use perps_core::instructions::{
-    CommitOrderParams, InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams, VenueApprovalParams,
-    VenueParams,
+    CommitCloseParams, CommitOrderParams, InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams,
+    VenueApprovalParams, VenueParams,
 };
 use perps_core::events::{OrderCancelled, OrderExecuted, OrderNotFilled};
 use perps_core::state::{
@@ -180,9 +180,10 @@ pub async fn send(ctx: &mut ProgramTestContext, ixs: &[Instruction], signers: &[
 // - the delayed-order reservations (docs/lp-pool.md D57) == the sums over the
 //   live PendingOrders any transaction has named: each user's
 //   `reserved_collateral` (Σ `reserved`) and `pending_house_notional` (Σ an
-//   open's notional bound), and the market's `pending_long_oi` /
-//   `pending_short_oi` and `pending_buy_size` / `pending_sell_size` (Σ open
-//   sizes per side).
+//   open's notional bound), the market's `pending_long_oi` /
+//   `pending_short_oi` (Σ open sizes per side) and `pending_buy_size` /
+//   `pending_sell_size` (Σ the sizes of opens and closes trading that way:
+//   a long's open and a short's close buy).
 //
 // A test that writes those sums directly (`patch`) turns this part off for
 // that pool.
@@ -271,6 +272,12 @@ mod bucket_watch {
                 match o.side {
                     Side::Long => { long_oi += o.size as u128; buys += o.size as u128; }
                     Side::Short => { short_oi += o.size as u128; sells += o.size as u128; }
+                }
+            } else if o.kind == OrderKind::Close {
+                // A long's close sells, a short's buys: the size committed
+                match o.side {
+                    Side::Long => sells += o.size as u128,
+                    Side::Short => buys += o.size as u128,
                 }
             }
         }
@@ -1298,11 +1305,15 @@ pub async fn adl(base: &mut Base, signer: Option<&Keypair>, owner: &Pubkey, posi
     }
 }
 
+pub fn write_off_ix(base: &Base, signer: &Pubkey) -> Instruction {
+    perps_ix(perps_core::accounts::WriteOffBadDebt { signer: *signer, market: base.market, lp_pool: base.lp_pool },
+        perps_core::instruction::WriteOffBadDebt {})
+}
+
 /// write_off_bad_debt, cranked by the test payer.
 pub async fn write_off(base: &mut Base) -> Result<(), BanksClientError> {
     let signer = base.ctx.payer.pubkey();
-    let ix = perps_ix(perps_core::accounts::WriteOffBadDebt { signer, market: base.market, lp_pool: base.lp_pool },
-        perps_core::instruction::WriteOffBadDebt {});
+    let ix = write_off_ix(base, &signer);
     send(&mut base.ctx, &[ix], &[]).await
 }
 
@@ -1410,12 +1421,15 @@ pub async fn commit_open(base: &mut Base, t: &Trader, side: u8, size: u64, lever
 
 /// execute_order of `o` (at `order`) by `executor`, reading `price_update`.
 /// `keeper_fee`: pass the executor's UserAccount for the fee (else the
-/// program id stands in for the optional account).
+/// program id stands in for the optional account). A close with a referral
+/// gets the referrer's UserAccount in `referrer_user` (D57 (9)); every other
+/// order the program id there.
 pub fn execute_order_ix(base: &Base, executor: &Pubkey, order: Pubkey, o: &PendingOrder, price_update: Pubkey, keeper_fee: bool) -> Instruction {
     perps_ix(perps_core::accounts::ExecuteOrder {
         executor: *executor, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
         lp_pool: base.lp_pool, position: o.position, order, price_update,
         keeper_fee_account: keeper_fee.then(|| user_pda(executor, &base.market)),
+        referrer_user: (o.referrer != Pubkey::default()).then(|| user_pda(&o.referrer, &base.market)),
     }, perps_core::instruction::ExecuteOrder {})
 }
 
@@ -1505,6 +1519,76 @@ pub async fn execute_at_logs(base: &mut Base, keeper: &Trader, order: Pubkey) ->
     let update = qualifying_update(base, &o).await;
     let ix = execute_order_ix(base, &keeper.key(), order, &o, update, keeper.key() != o.owner);
     send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap()
+}
+
+// --- close orders (docs/lp-pool.md D57) ------------------------------------------
+
+/// `[b"user_referral", owner]`.
+pub fn user_referral_pda(owner: &Pubkey) -> Pubkey {
+    pda(&[b"user_referral", owner.as_ref()], &perps_core::ID)
+}
+
+/// `[b"referral_code", code]`.
+pub fn referral_code_pda(code: &[u8; 8]) -> Pubkey {
+    pda(&[b"referral_code", code.as_ref()], &perps_core::ID)
+}
+
+pub fn close_params(nonce: u64, acceptable_price: u64) -> CommitCloseParams {
+    CommitCloseParams { nonce, acceptable_price }
+}
+
+/// commit_close of `owner`'s `position`, passing `referral_code` (None: the
+/// program id in the optional slot). The owner's UserReferral PDA is always
+/// passed.
+pub fn commit_close_ix(base: &Base, owner: &Pubkey, position: Pubkey, params: CommitCloseParams, referral_code: Option<Pubkey>) -> Instruction {
+    perps_ix(perps_core::accounts::CommitClose {
+        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, lp_pool: base.lp_pool, position,
+        pyth_price_feed: base.oracle, order: order_pda(owner, &base.market, params.nonce),
+        user_referral: user_referral_pda(owner), referral_code, system_program: system_program::ID,
+    }, perps_core::instruction::CommitClose { params })
+}
+
+/// commit_close at `owner`'s next nonce, with the referral code their
+/// UserReferral names (if any), and the order's address.
+pub async fn commit_close_ix_for(base: &mut Base, owner: &Pubkey, position: Pubkey, acceptable_price: u64) -> (Instruction, Pubkey) {
+    let nonce = next_nonce(base, owner).await;
+    let code = try_load::<perps_core::state::UserReferral>(base, user_referral_pda(owner)).await.map(|r| r.referral_code);
+    let ix = commit_close_ix(base, owner, position, close_params(nonce, acceptable_price), code);
+    (ix, order_pda(owner, &base.market, nonce))
+}
+
+/// Commit a close of `position` for `t`; returns the order.
+pub async fn commit_close(base: &mut Base, t: &Trader, position: Pubkey, acceptable_price: u64) -> Result<Pubkey, BanksClientError> {
+    let (ix, order) = commit_close_ix_for(base, &t.key(), position, acceptable_price).await;
+    send(&mut base.ctx, &[ix], &[&t.kp]).await?;
+    Ok(order)
+}
+
+/// Close `pos` through an order: commit for `t` with the acceptable price
+/// `a` (0 = none), then `t` executes it at its target time with the
+/// qualifying update (no keeper fee, so the owner's balance moves by the
+/// payout alone). Asserts the collateral deltas: on a fill the free balance
+/// rises by `PositionClosed.payout` and the whole reserve comes back; on a
+/// miss, by the reserve alone. Returns the outcome.
+pub async fn close_via_order(base: &mut Base, t: &Trader, pos: Pubkey, a: u64) -> Outcome {
+    let before = user(base, &t.key()).await;
+    let order = commit_close(base, t, pos, a).await.unwrap();
+    let logs = execute_at_logs(base, t, order).await;
+    let after = user(base, &t.key()).await;
+    let outcome = outcome_in(&logs);
+    let closed = events_in::<perps_core::events::PositionClosed>(&logs);
+    assert_eq!(after.reserved_collateral, before.reserved_collateral, "the close's reserve came back");
+    match &outcome {
+        Outcome::Filled(e) => {
+            assert_eq!((e.keeper_fee, closed.len()), (0, 1));
+            assert_eq!(after.collateral_balance, before.collateral_balance + closed[0].payout);
+        }
+        Outcome::NotFilled(_) | Outcome::Cancelled(_) => {
+            assert!(closed.is_empty());
+            assert_eq!(after.collateral_balance, before.collateral_balance);
+        }
+    }
+    outcome
 }
 
 // --- venues -----------------------------------------------------------------------

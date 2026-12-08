@@ -343,6 +343,12 @@ pub enum PerpsError {
 
     #[msg("Invalid order parameters")]
     InvalidOrderParams,
+
+    #[msg("A pool parameter change takes effect before this order's execution deadline")]
+    PoolParamsChangePending,
+
+    #[msg("An oracle feed change takes effect before this order's execution deadline")]
+    OracleChangePending,
 }
 
 #[cfg(test)]
@@ -373,6 +379,8 @@ mod tests {
             (E::WithdrawalClaimPending, 6109),
             (E::LpOrderRequired, 6110),
             (E::InvalidOrderParams, 6111),
+            (E::PoolParamsChangePending, 6112),
+            (E::OracleChangePending, 6113),
         ];
         for (e, want) in appended {
             assert_eq!(code(e), want, "{}", e);

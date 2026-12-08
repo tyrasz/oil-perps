@@ -42,6 +42,9 @@ mod liq_freshness;
 // Delayed open orders: commit_order, execute_order, cancel_expired (D57)
 #[path = "orders/mod.rs"]
 mod orders;
+// LP orders: commit_lp_deposit, commit_lp_withdraw, execute_lp_order, cancel_expired_lp (D57 (8))
+#[path = "lp_orders/mod.rs"]
+mod lp_orders;
 
 const USDC: u64 = 1_000_000;
 /// Stands in for the Pyth program: owner of every test price feed.

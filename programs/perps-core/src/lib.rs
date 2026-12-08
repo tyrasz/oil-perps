@@ -266,11 +266,35 @@ pub mod perps_core {
         instructions::commit_order::handler(ctx, params)
     }
 
+    pub fn commit_close(ctx: Context<CommitClose>, params: CommitCloseParams) -> Result<()> {
+        instructions::commit_close::handler(ctx, params)
+    }
+
     pub fn execute_order(ctx: Context<ExecuteOrder>) -> Result<()> {
         instructions::execute_order::handler(ctx)
     }
 
     pub fn cancel_expired(ctx: Context<CancelExpired>) -> Result<()> {
         instructions::cancel_expired::handler(ctx)
+    }
+
+    // LP orders (docs/lp-pool.md D57 (8)): the LP commits a deposit or the
+    // claim of a matured withdrawal request through its UserAccount; anyone
+    // executes with the qualifying Pyth update before the deadline, or
+    // cancels at or after it
+    pub fn commit_lp_deposit(ctx: Context<CommitLpDeposit>, nonce: u64, amount: u64, min_shares_out: u64) -> Result<()> {
+        instructions::lp_orders::commit_lp_deposit(ctx, nonce, amount, min_shares_out)
+    }
+
+    pub fn commit_lp_withdraw(ctx: Context<CommitLpWithdraw>, nonce: u64) -> Result<()> {
+        instructions::lp_orders::commit_lp_withdraw(ctx, nonce)
+    }
+
+    pub fn execute_lp_order(ctx: Context<ExecuteLpOrder>) -> Result<()> {
+        instructions::lp_orders::execute_lp_order(ctx)
+    }
+
+    pub fn cancel_expired_lp(ctx: Context<CancelExpiredLp>) -> Result<()> {
+        instructions::lp_orders::cancel_expired_lp(ctx)
     }
 }

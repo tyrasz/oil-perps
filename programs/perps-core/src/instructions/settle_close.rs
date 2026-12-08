@@ -18,12 +18,12 @@
 
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
-use crate::instructions::house_open::acceptable_ok;
+use crate::instructions::house_open::{acceptable_ok, reserved_net};
 use crate::pool_math;
 use crate::session;
 use crate::state::{
-    absorb_deficit, apply_payout, distribute_fee, pool_remove, pool_view, skew_price, touch_peak, ExecutionSource, LpPool, Market,
-    Payout, PoolView, Position, PositionStatus, Side, UserAccount,
+    absorb_deficit, apply_payout, closing_trade, distribute_fee, pool_remove, pool_view, touch_peak, ExecutionSource, LpPool,
+    Market, Payout, PoolView, Position, PositionStatus, Side, UserAccount,
 };
 
 /// What a close realized. `fee` is what was collected (`fee_c`), after any
@@ -68,6 +68,10 @@ pub enum CloseMiss {
     /// close_position and close_settled_position close at the settlement
     /// price instead (`close_exec_price`).
     Settled,
+    /// The price cannot be used: the execution price is not positive, or an
+    /// order's qualifying update was refused by `validate_price` or gives no
+    /// confidence-adverse price.
+    OracleRejected,
 }
 
 impl CloseMiss {
@@ -88,8 +92,69 @@ impl CloseMiss {
             CloseMiss::PriceBound => PerpsError::SlippageExceeded,
             CloseMiss::SessionClosed => PerpsError::MarketClosed,
             CloseMiss::Settled => PerpsError::MarketSettled,
+            CloseMiss::OracleRejected => PerpsError::InvalidOraclePrice,
         }
     }
+}
+
+/// Which close-path caps a plan checks (cap option A, D57 (1)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseCaps {
+    /// `reserved_close_caps`: a close that raises the real |net| is judged
+    /// on the worst case for its direction, so it never takes the headroom
+    /// a pending order reserved; one that does not is never refused.
+    /// close_position, and commit_close, which then reserves its own.
+    Reserved,
+    /// None: a close order's execution. Its commit checked the caps on the
+    /// same worst case and reserved the close (see execute_order).
+    Off,
+}
+
+/// `v` with its net moved to cap option A's worst case for closing a
+/// position on `side` (D57 (1)): every pending order trading the same way
+/// fills and none the other way, `net + pending_buy_size` before a short's
+/// close (a buy), `net − pending_sell_size` before a long's (a sell).
+pub fn reserved_close_view(m: &Market, v: &PoolView, side: Side) -> Result<PoolView> {
+    Ok(PoolView { net: reserved_net(m, closing_trade(side), v.net)?, ..*v })
+}
+
+/// Whether closing `size` on `side` raises `|net|`: closing a long sells,
+/// closing a short buys. Equal is not raising, as in `close_caps`.
+pub fn close_raises_net(net: i128, side: Side, size: u64) -> bool {
+    let after = match side {
+        Side::Long => net - size as i128,
+        Side::Short => net + size as i128,
+    };
+    after.unsigned_abs() > net.unsigned_abs()
+}
+
+/// Cap option A's close-path caps (D57 (1)) for a close valued on `v`, the
+/// real valuation. A close that raises the real |net| must fit `close_caps`
+/// on the worst case for its direction (`reserved_close_view`), so it never
+/// takes the headroom a pending order holds. One that does not raise it is
+/// never refused, whatever is pending: an exit that cuts the pool's
+/// exposure must not wait on orders that may never fill, and judging it on
+/// the worst case let any pending order on the same side, a sure-to-miss
+/// one included, hold every such exit shut. The price of that: a pending
+/// order on the close's side can then fill past the net or weekend cap by
+/// at most the size such closes took from the net while it was pending,
+/// with no re-check at its execution (D57 (1)); exposure-mode ADL brings
+/// the net back.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn reserved_close_caps(
+    m: &Market,
+    pool: &LpPool,
+    v: &PoolView,
+    side: Side,
+    size: u64,
+    mark: u64,
+    exec: u64,
+) -> Result<core::result::Result<(), CloseMiss>> {
+    if !close_raises_net(v.net, side, size) {
+        return Ok(Ok(()));
+    }
+    close_caps(m, pool, &reserved_close_view(m, v, side)?, side, size, mark, exec)
 }
 
 /// Close-path caps (§3 "Net (close)" and "Weekend net", D14) as a typed
@@ -103,14 +168,14 @@ impl CloseMiss {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn close_caps(m: &Market, pool: &LpPool, v: &PoolView, side: Side, size: u64, mark: u64, exec: u64) -> Result<core::result::Result<(), CloseMiss>> {
+    if !close_raises_net(v.net, side, size) {
+        return Ok(Ok(()));
+    }
     let s = size as i128;
     let after = match side {
         Side::Long => v.net - s,
         Side::Short => v.net + s,
     };
-    if after.unsigned_abs() <= v.net.unsigned_abs() {
-        return Ok(Ok(()));
-    }
     let nn = pool_math::ceil_u(
         after.unsigned_abs().checked_mul(mark as u128).ok_or(PerpsError::MathOverflow)?,
         1_000_000,
@@ -203,19 +268,34 @@ pub fn close_gates(m: &Market, t_rule: i64) -> core::result::Result<(), CloseMis
 }
 
 /// §4.5 step 1 after `close_gates`: `(mark, exec)` from `oracle`, the price
-/// already read and validated. Settled: both the settlement price, `oracle`
-/// unused. Otherwise `oracle` as the mark, and the skew price of the
-/// closing trade (closing a long sells, closing a short buys) against the
-/// current skew as `exec`; the caps take this exec, with no confidence
-/// adjustment. Then the acceptable price (0 = none) on `exec`. The outer
-/// error is the skew price's own (overflow, or a price that is not
-/// positive).
+/// already read and validated (`close_exec_price_from` with the oracle as
+/// both the mark and the fill base).
 #[inline(never)]
 pub fn close_exec_price(
     m: &Market,
     pool: &LpPool,
     position: &Position,
     oracle: u64,
+    acceptable_price: u64,
+) -> Result<core::result::Result<(u64, u64), CloseMiss>> {
+    close_exec_price_from(m, pool, position, oracle, oracle, acceptable_price)
+}
+
+/// §4.5 step 1 after `close_gates`: `(mark, exec)`. Settled: both the
+/// settlement price, `mark` and `fill_base` unused. Otherwise `mark` (the
+/// validated price) values the pool, and `exec` is the skew price of the
+/// closing trade (closing a long sells, closing a short buys) against the
+/// current skew from `fill_base`: the price, or an order's price moved
+/// against the trader by its confidence (D57 (6)). The caps take this exec.
+/// A non-positive execution price is `OracleRejected`; then the acceptable
+/// price (0 = none) on `exec`. The outer error is overflow only.
+#[inline(never)]
+pub fn close_exec_price_from(
+    m: &Market,
+    pool: &LpPool,
+    position: &Position,
+    mark: u64,
+    fill_base: u64,
     acceptable_price: u64,
 ) -> Result<core::result::Result<(u64, u64), CloseMiss>> {
     let (mark, exec) = if m.is_settled() {
@@ -226,7 +306,13 @@ pub fn close_exec_price(
             Side::Long => -(position.size as i128),
             Side::Short => position.size as i128,
         };
-        (oracle, skew_price(oracle, skew, delta, &pool.params)?)
+        let p = &pool.params;
+        // skew_price's checks, in its order, with a non-positive price as a miss
+        let raw = pool_math::skew_price_raw(fill_base, skew, delta, p.skew_scale, p.max_impact_bps).ok_or(PerpsError::MathOverflow)?;
+        if raw <= 0 {
+            return Ok(Err(CloseMiss::OracleRejected));
+        }
+        (mark, u64::try_from(raw).map_err(|_| error!(PerpsError::MathOverflow))?)
     };
     if !acceptable_ok(position.side == Side::Short, exec, acceptable_price) {
         return Ok(Err(CloseMiss::PriceBound));
@@ -273,7 +359,9 @@ pub struct ClosePlan {
 /// `(discount_bps, reward_bps)` when a valid referral applies. Every check
 /// runs in settle_close's order: the misses, then the arithmetic the apply
 /// relies on. The outer error is arithmetic only (MathOverflow,
-/// BucketUnderflow).
+/// BucketUnderflow). The caps are cap option A's
+/// (`CloseCaps::Reserved`, `reserved_close_caps`); `close_plan_with`
+/// chooses.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn close_plan(
@@ -284,6 +372,22 @@ pub fn close_plan(
     exec: u64,
     rule_time: i64,
     referral: Option<(u16, u16)>,
+) -> Result<core::result::Result<ClosePlan, CloseMiss>> {
+    close_plan_with(m, pool, position, mark, exec, rule_time, referral, CloseCaps::Reserved)
+}
+
+/// `close_plan` with the caps `caps` checks.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn close_plan_with(
+    m: &Market,
+    pool: &LpPool,
+    position: &Position,
+    mark: u64,
+    exec: u64,
+    rule_time: i64,
+    referral: Option<(u16, u16)>,
+    caps: CloseCaps,
 ) -> Result<core::result::Result<ClosePlan, CloseMiss>> {
     let side = position.side;
     let size = position.size;
@@ -301,8 +405,8 @@ pub fn close_plan(
     if p > 0 && in_profit_close_quiet(m, pool, rule_time) {
         return Ok(Err(CloseMiss::ProfitCloseQuiet));
     }
-    if !m.is_settled() {
-        if let Err(x) = close_caps(m, pool, &v, side, size, mark, exec)? {
+    if !m.is_settled() && caps == CloseCaps::Reserved {
+        if let Err(x) = reserved_close_caps(m, pool, &v, side, size, mark, exec)? {
             return Ok(Err(x));
         }
     }
@@ -367,8 +471,8 @@ pub fn close_plan(
 /// accounts: touch the drawdown peak at `clock`, pay the winner, put a
 /// loser's loss in cash and split the fee, or book the deficit; then the
 /// collateral leaves `position_collateral`, the aggregates, OI and the house
-/// notional drop the position, and it is Closed. `clock` stamps every time
-/// written. Its errors are invariant violations only. Returns the plan's
+/// notional drop the position, and it is Closed with no pending close.
+/// `clock` stamps every time written. Its errors are invariant violations only. Returns the plan's
 /// outcome; the caller pays `payout` (and `referral_paid`) out.
 #[inline(never)]
 pub fn close_apply(
@@ -419,8 +523,11 @@ pub fn close_apply(
             .ok_or(PerpsError::BucketUnderflow)?;
     }
 
-    // 7. Position and user
+    // 7. Position and user. A pending close order is void once the position
+    // is closed (D57): its execution or cancellation resolves it unfilled,
+    // with no keeper fee
     position.status = PositionStatus::Closed;
+    position.close_order_nonce = 0;
     position.realized_pnl = position.realized_pnl.saturating_add(to_i64(plan.p_eff - o.fee as i128));
     position.last_updated_at = clock;
     user.realized_pnl = user.realized_pnl.saturating_add(position.realized_pnl);
@@ -764,6 +871,67 @@ mod tests {
         assert!(pool.nps_peak > 1);
     }
 
+    /// Cap option A on the close path (D57 (1)): the plan's caps are judged
+    /// on the worst case for the close's direction, the pending buys before
+    /// a short's close (a buy) and the pending sells before a long's, not
+    /// the other direction's; `CloseCaps::Off` (an order's execution) checks
+    /// none, and the plan is otherwise the same.
+    #[test]
+    fn close_plan_caps_count_the_reservations() {
+        let o = 75 * C6;
+        let (mut m, mut pool, mut user) = (market(), mk_pool(1_000_000 * C6), UserAccount::default());
+        let long = open(&mut m, &mut pool, &mut user, Side::Long, 10, 75, 150);
+        let short = open(&mut m, &mut pool, &mut user, Side::Short, 10, 75, 150);
+        // 0.1% of B ≈ $1,000: 13 contracts of net at $75
+        pool.params.k_net_bps = 10;
+        let plan = |m: &Market, p: &Position, caps: CloseCaps| close_plan_with(m, &pool, p, o, o, 1, None, caps).unwrap().map(|_| ());
+        assert_eq!(plan(&m, &short, CloseCaps::Reserved), Ok(()));
+        // 4 pending buys: closing the short (10, a buy) reaches 14 > 13
+        let buys = Market { pending_buy_size: 4 * C6, ..m.clone() };
+        assert_eq!(plan(&buys, &short, CloseCaps::Reserved), Err(CloseMiss::NetCap));
+        assert_eq!(plan(&buys, &short, CloseCaps::Off), Ok(()));
+        // Pending sells do not count against a buy, nor buys against a sell
+        let sells = Market { pending_sell_size: 4 * C6, ..m.clone() };
+        assert_eq!(plan(&sells, &short, CloseCaps::Reserved), Ok(()));
+        assert_eq!(plan(&buys, &long, CloseCaps::Reserved), Ok(()));
+        assert_eq!(plan(&sells, &long, CloseCaps::Reserved), Err(CloseMiss::NetCap));
+        // The view moves only the net
+        let v = PoolView { net: 5, b: 9, cap_nav: 8, ..Default::default() };
+        assert_eq!(reserved_close_view(&buys, &v, Side::Short).unwrap(), PoolView { net: 5 + 4 * C6 as i128, ..v });
+        assert_eq!(reserved_close_view(&sells, &v, Side::Long).unwrap(), PoolView { net: 5 - 4 * C6 as i128, ..v });
+        assert_eq!(reserved_close_view(&buys, &v, Side::Long).unwrap(), v);
+        // Off leaves the rest of the plan as it is
+        let a = close_plan_with(&m, &pool, &short, o, o, 1, None, CloseCaps::Reserved).unwrap().unwrap();
+        let b = close_plan_with(&m, &pool, &short, o, o, 1, None, CloseCaps::Off).unwrap().unwrap();
+        assert_eq!(a, b);
+    }
+
+    /// Review finding: the worst case let pending orders on the same side
+    /// refuse exits that cut the real net. A close that does not raise the
+    /// real |net| is never refused, whatever is pending; one that does is
+    /// judged on the worst case.
+    #[test]
+    fn closes_that_cut_the_real_net_are_never_refused() {
+        let (mut m, mut pool) = (market(), mk_pool(0));
+        // 0.1% of B = $1,000 of net: 13 contracts at $75
+        pool.params.k_net_bps = 10;
+        let mark = 75 * C6;
+        let v = PoolView { net: 10 * C6 as i128, b: 1_000_000 * C6 as u128, ..Default::default() };
+        let caps = |m: &Market, size: u64| reserved_close_caps(m, &pool, &v, Side::Long, size * C6, mark, mark).unwrap();
+        m.pending_sell_size = 100 * C6;
+        // Net +10 to 0, and to −10 (the same |net|): not refused, though the
+        // pending sells would take the worst case to −100 and −110
+        assert_eq!(caps(&m, 10), Ok(()));
+        assert_eq!(caps(&m, 20), Ok(()));
+        // To −11 raises it: judged on the worst case, −111
+        assert_eq!(caps(&m, 21), Err(CloseMiss::NetCap));
+        // With nothing pending −11 fits; −14 does not
+        m.pending_sell_size = 0;
+        assert_eq!(caps(&m, 21), Ok(()));
+        assert_eq!(caps(&m, 24), Err(CloseMiss::NetCap));
+        assert!(!close_raises_net(10, Side::Long, 20) && close_raises_net(10, Side::Long, 21) && close_raises_net(0, Side::Short, 1));
+    }
+
     /// Mutation findings on the close caps (D14): a close that leaves `|net|`
     /// unchanged is not checked, and the net notional is a ceiling, so a
     /// close whose floored notional just fits B is refused.
@@ -854,9 +1022,17 @@ mod tests {
         let (mark, exec) = close_fill_price(&m4, &poor, &s4, 1, t, 0).unwrap().unwrap();
         assert_eq!((mark, exec), (70 * C6, 70 * C6));
 
+        // OracleRejected: a fill base whose skew price is not positive (a
+        // one-unit price sold into a 100% premium). PoolParams::validate
+        // keeps max_impact_bps at most 10%, so it takes params no proposal
+        // can set; the miss keeps an order's execution total regardless
+        let tiny = LpPool { params: PoolParams { skew_scale: 1, max_impact_bps: 10_000, ..pool.params }, ..pool.clone() };
+        assert_eq!(close_exec_price_from(&m, &tiny, &long, 1, 1, 0).unwrap(), Err(CloseMiss::OracleRejected));
+        assert_eq!(close_exec_price_from(&m, &pool, &long, 1, 1, 0).unwrap(), Ok((1, 1)));
+
         let all = [
             CloseMiss::ProfitCloseQuiet, CloseMiss::NetCap, CloseMiss::WeekendCap, CloseMiss::PoolCash, CloseMiss::PriceBound,
-            CloseMiss::SessionClosed, CloseMiss::Settled,
+            CloseMiss::SessionClosed, CloseMiss::Settled, CloseMiss::OracleRejected,
         ];
         for x in all {
             assert_eq!(x.charges_keeper_fee(), x == CloseMiss::PriceBound, "{:?}", x);
@@ -866,6 +1042,7 @@ mod tests {
         let today: Vec<u32> = [
             PerpsError::ProfitCloseQuiet, PerpsError::PoolExposureLimit, PerpsError::PoolWeekendExposureLimit,
             PerpsError::PoolCashInsufficient, PerpsError::SlippageExceeded, PerpsError::MarketClosed, PerpsError::MarketSettled,
+            PerpsError::InvalidOraclePrice,
         ]
         .into_iter()
         .map(code)

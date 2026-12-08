@@ -172,10 +172,9 @@ pub fn house_sub(user: &mut UserAccount, position: &Position, q: u64, x: u64) ->
 /// Close what is left of the position's bookkeeping after a full exit:
 /// aggregates, OI, house notional, status and the user's lifetime PnL.
 /// A pending close order is void once nothing is left to close (D57 (11)):
-/// the nonce is cleared. Milestone 6 (commit_close) makes `execute_order`
-/// and `cancel_expired` end such an order unfilled, with no keeper fee and
-/// the whole reserve back, on a position that is no longer Open; until
-/// then neither accepts a Close order (InvalidOrderParams).
+/// the nonce is cleared, and `execute_order` and `cancel_expired` (early)
+/// then end the order with no price and no keeper fee, its whole reserve
+/// back (`PendingOrder::still_closes`, OrderCancelled::CAUSE_POSITION_GONE).
 /// A partial stage-1 slice never comes here, so it keeps the pending close,
 /// which then closes the remainder.
 #[inline(never)]

@@ -6,7 +6,7 @@
 
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
-use crate::events::BadDebt;
+use crate::events::{BadDebt, PoolParamsApplied};
 use crate::pool_math;
 use crate::state::{Market, Side};
 
@@ -656,6 +656,64 @@ pub fn add_vesting(pool: &mut LpPool, y: u64, now: i64) -> Result<()> {
     pool.vest_amount = total;
     pool.vest_start = now;
     pool.vest_end = now.checked_add(i64::try_from(left).map_err(|_| error!(PerpsError::MathOverflow))?).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// §5 Params changes, and the rule for orders (D57)
+// ---------------------------------------------------------------------------
+
+/// apply_pool_params' effect, for a proposal whose timelock the caller has
+/// checked: the pending params, re-validated against the market as it is now
+/// (InvalidPoolParams), replace the pool's, the proposal is cleared and
+/// `PoolParamsApplied` is emitted.
+#[inline(never)]
+pub fn apply_pending_params(pool: &mut LpPool, m: &Market) -> Result<()> {
+    let params = pool.pending_params;
+    require!(params.validate(m), PerpsError::InvalidPoolParams);
+    let effective_at = pool.pending_params_at;
+    pool.params = params;
+    pool.pending_params = PoolParams::default();
+    pool.pending_params_at = 0;
+    emit_event!(PoolParamsApplied { params, effective_at });
+    msg!("Pool params applied");
+    Ok(())
+}
+
+/// The pool-params rule for an order committed at `now` that can execute
+/// until `exec_deadline` (docs/lp-pool.md D57): no params change takes
+/// effect while the order is live, so whoever executes it cannot choose the
+/// old or the new params by sending apply_pool_params (permissionless) first.
+/// Every commit calls it before it reads the params:
+///
+/// - a proposal already due (`now >= pending_params_at`) is applied first,
+///   exactly as apply_pool_params does (`apply_pending_params`; an invalid
+///   one refuses the commit with InvalidPoolParams until the admin cancels
+///   it), so the order sees the new params from its commit on;
+/// - a proposal due before the deadline (`exec_deadline > pending_params_at`)
+///   refuses the commit (PoolParamsChangePending) until it is applied;
+/// - otherwise nothing changes.
+///
+/// Why that holds for the order's whole life: execute_order needs the clock
+/// before `exec_deadline`, apply_pool_params needs it at or after
+/// `pending_params_at`, so a proposal due at or after the deadline cannot
+/// land before the execution. A later proposal takes effect at least
+/// `MIN_POOL_TIMELOCK_SECS` (1 day) after it is made, far past any order's
+/// deadline (`MAX_ORDER_LIFETIME_SECS`, 115 s); one made while `lp_shares ==
+/// 0` applies at once, but no order can be live then: commit_order and
+/// commit_lp_deposit need LPs, commit_close an Open position, which only a
+/// fill with LPs creates, commit_lp_withdraw a request on pooled shares,
+/// and the seed's `LP_DEAD_SHARES` keep `lp_shares` above 0 for ever.
+#[inline(never)]
+pub fn params_for_order(pool: &mut LpPool, m: &Market, now: i64, exec_deadline: i64) -> Result<()> {
+    let at = pool.pending_params_at;
+    if at == 0 {
+        return Ok(());
+    }
+    if now >= at {
+        return apply_pending_params(pool, m);
+    }
+    require!(exec_deadline <= at, PerpsError::PoolParamsChangePending);
     Ok(())
 }
 
@@ -1838,5 +1896,43 @@ mod tests {
         let t1 = bucket_total(&pool, &m);
         absorb_deficit(&mut m, &mut pool, key, 1_000, Side::Long, 1_000_000, 1).unwrap();
         assert_eq!(bucket_total(&pool, &m), t1);
+    }
+
+    /// The pool-params rule for orders (D57): nothing pending, a proposal due
+    /// (applied, as apply_pool_params would), one due before the deadline
+    /// (refused, nothing written) and one due at or after it (unchanged).
+    #[test]
+    fn params_for_order_applies_due_params_or_refuses() {
+        let m = oil();
+        let new = PoolParams { open_fee_bps: 7, ..PoolParams::neutral() };
+        let pending = |at: i64| LpPool { params: PoolParams::neutral(), pending_params: new, pending_params_at: at, lp_shares: 1, ..Default::default() };
+        let (now, deadline) = (1_000, 1_050);
+
+        let mut none = LpPool { params: PoolParams::neutral(), ..Default::default() };
+        params_for_order(&mut none, &m, now, deadline).unwrap();
+        assert_eq!(none.params, PoolParams::neutral());
+
+        for at in [now - 1, now] {
+            let mut due = pending(at);
+            params_for_order(&mut due, &m, now, deadline).unwrap();
+            assert_eq!((due.params, due.pending_params, due.pending_params_at), (new, PoolParams::default(), 0), "{}", at);
+        }
+        for at in [now + 1, deadline - 1] {
+            let mut soon = pending(at);
+            let before = soon.clone();
+            assert_eq!(params_for_order(&mut soon, &m, now, deadline).unwrap_err(), PerpsError::PoolParamsChangePending.into());
+            assert_eq!((soon.params, soon.pending_params_at), (before.params, before.pending_params_at));
+        }
+        for at in [deadline, deadline + 1] {
+            let mut later = pending(at);
+            params_for_order(&mut later, &m, now, deadline).unwrap();
+            assert_eq!((later.params, later.pending_params_at), (PoolParams::neutral(), at));
+        }
+        // A due proposal the market no longer accepts refuses, as apply does
+        let mut bad = pending(now);
+        bad.pending_params.k_net_bps = 100_001;
+        assert_eq!(params_for_order(&mut bad, &m, now, deadline).unwrap_err(), PerpsError::InvalidPoolParams.into());
+        // Any later proposal is timelocked past every order's deadline
+        assert!(MIN_POOL_TIMELOCK_SECS > crate::state::MAX_ORDER_LIFETIME_SECS);
     }
 }

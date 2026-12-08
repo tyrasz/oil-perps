@@ -301,7 +301,56 @@ export type PerpsCore = {
         {
           "name": "position",
           "docs": [
-            "The order's Position: an open's `Opening` one, closed here"
+            "The order's Position: an open's `Opening` one, closed here; a close's",
+            "position, whose pending close is cleared if it is this order"
+          ],
+          "writable": true
+        },
+        {
+          "name": "order",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "cancelExpiredLp",
+      "discriminator": [
+        12,
+        247,
+        207,
+        111,
+        183,
+        152,
+        172,
+        60
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "docs": [
+            "Anyone; recorded as `OrderCancelled.by`"
+          ],
+          "signer": true
+        },
+        {
+          "name": "owner",
+          "docs": [
+            "address-checked"
+          ],
+          "writable": true
+        },
+        {
+          "name": "userAccount",
+          "writable": true
+        },
+        {
+          "name": "market"
+        },
+        {
+          "name": "lpPosition",
+          "docs": [
+            "The order's LpPosition: a claim's marker is cleared here"
           ],
           "writable": true
         },
@@ -489,6 +538,199 @@ export type PerpsCore = {
       "args": []
     },
     {
+      "name": "commitClose",
+      "discriminator": [
+        42,
+        98,
+        88,
+        232,
+        18,
+        101,
+        75,
+        99
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "userAccount",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "lpPool",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "pythPriceFeed",
+          "docs": [
+            "the key (InvalidOracleAccount) and the update"
+          ]
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "userReferral",
+          "docs": [
+            "exists, so the owner cannot hide a referral; read only when the",
+            "program owns it (`close_referral`)"
+          ]
+        },
+        {
+          "name": "referralCode",
+          "docs": [
+            "The referral code the owner's `UserReferral` names: required when it",
+            "exists, and checked against its key (ReferralAccountsRequired);",
+            "ignored otherwise."
+          ],
+          "optional": true
+        },
+        {
+          "name": "systemProgram"
+        }
+      ],
+      "args": [
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "commitCloseParams"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "commitLpDeposit",
+      "discriminator": [
+        231,
+        179,
+        124,
+        177,
+        238,
+        93,
+        34,
+        175
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "docs": [
+            "Pays the order's rent, which comes back when the order closes"
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "userAccount",
+          "writable": true
+        },
+        {
+          "name": "market"
+        },
+        {
+          "name": "lpPool",
+          "writable": true
+        },
+        {
+          "name": "lpPosition"
+        },
+        {
+          "name": "pythPriceFeed",
+          "docs": [
+            "checks the key (InvalidOracleAccount) and the update"
+          ]
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "systemProgram"
+        }
+      ],
+      "args": [
+        {
+          "name": "nonce",
+          "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "minSharesOut",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "commitLpWithdraw",
+      "discriminator": [
+        78,
+        35,
+        39,
+        98,
+        107,
+        243,
+        130,
+        6
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "userAccount",
+          "writable": true
+        },
+        {
+          "name": "market"
+        },
+        {
+          "name": "lpPool",
+          "writable": true
+        },
+        {
+          "name": "lpPosition",
+          "writable": true
+        },
+        {
+          "name": "pythPriceFeed",
+          "docs": [
+            "the key (InvalidOracleAccount) and the update"
+          ]
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "systemProgram"
+        }
+      ],
+      "args": [
+        {
+          "name": "nonce",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "commitOrder",
       "discriminator": [
         106,
@@ -515,7 +757,8 @@ export type PerpsCore = {
           "writable": true
         },
         {
-          "name": "lpPool"
+          "name": "lpPool",
+          "writable": true
         },
         {
           "name": "pythPriceFeed",
@@ -706,6 +949,73 @@ export type PerpsCore = {
       ]
     },
     {
+      "name": "executeLpOrder",
+      "discriminator": [
+        147,
+        26,
+        60,
+        225,
+        197,
+        12,
+        82,
+        152
+      ],
+      "accounts": [
+        {
+          "name": "executor",
+          "signer": true
+        },
+        {
+          "name": "owner",
+          "docs": [
+            "address-checked"
+          ],
+          "writable": true
+        },
+        {
+          "name": "userAccount",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "lpPool",
+          "writable": true
+        },
+        {
+          "name": "lpPosition",
+          "docs": [
+            "The order's LpPosition, by address: commit checked its seeds"
+          ],
+          "writable": true
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "priceUpdate",
+          "docs": [
+            "the order's feed id and oracle program; not read on a price-free",
+            "cancellation"
+          ]
+        },
+        {
+          "name": "keeperFeeAccount",
+          "docs": [
+            "The executor's UserAccount in this market, credited the keeper fee.",
+            "Optional: an owner executing their own order passes none (Anchor",
+            "refuses their UserAccount twice with 2040)."
+          ],
+          "writable": true,
+          "optional": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "executeOrder",
       "discriminator": [
         115,
@@ -744,7 +1054,8 @@ export type PerpsCore = {
         {
           "name": "position",
           "docs": [
-            "The order's Position, by address only: an open's is `Opening`"
+            "The order's Position, by address only: an open's is `Opening`, a",
+            "close's any position of the owner, in whatever state it is now"
           ],
           "writable": true
         },
@@ -766,6 +1077,21 @@ export type PerpsCore = {
             "Optional: an owner executing their own order passes none (their",
             "UserAccount is already `user_account`, and Anchor refuses a second",
             "mutable copy with 2040)."
+          ],
+          "writable": true,
+          "optional": true
+        },
+        {
+          "name": "referrerUser",
+          "docs": [
+            "UserAccount in this market, `[b\"user\", order.referrer, market]`,",
+            "required and address-checked (ReferralAccountsRequired), so the",
+            "executor can neither drop the reward nor send it elsewhere. It may be",
+            "uninitialized: the reward then goes into the fee split. Unchecked so",
+            "that it can be; written as a UserAccount only when the program owns",
+            "it, and through `keeper_fee_account` when the referrer executes and",
+            "passes the same account there (Anchor's 2040 check skips unchecked",
+            "accounts). Opens and closes without a referral ignore it."
           ],
           "writable": true,
           "optional": true
@@ -2570,6 +2896,19 @@ export type PerpsCore = {
       ]
     },
     {
+      "name": "referralRewarded",
+      "discriminator": [
+        9,
+        69,
+        68,
+        66,
+        160,
+        28,
+        147,
+        12
+      ]
+    },
+    {
       "name": "treasuryWithdrawn",
       "discriminator": [
         143,
@@ -3156,6 +3495,16 @@ export type PerpsCore = {
       "code": 6111,
       "name": "invalidOrderParams",
       "msg": "Invalid order parameters"
+    },
+    {
+      "code": 6112,
+      "name": "poolParamsChangePending",
+      "msg": "A pool parameter change takes effect before this order's execution deadline"
+    },
+    {
+      "code": 6113,
+      "name": "oracleChangePending",
+      "msg": "An oracle feed change takes effect before this order's execution deadline"
     }
   ],
   "types": [
@@ -3300,6 +3649,32 @@ export type PerpsCore = {
         "fields": [
           {
             "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "commitCloseParams",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "nonce",
+            "docs": [
+              "`UserAccount.order_nonce + 1` (OrderNonceMismatch otherwise): seeds",
+              "the order, becomes the new `order_nonce` and the position's",
+              "`close_order_nonce`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "acceptablePrice",
+            "docs": [
+              "Worst acceptable execution price (6 decimals): a long's close (a",
+              "sell) fills at or above it, a short's (a buy) at or below; 0 = none.",
+              "A fill past it is not filled, with the keeper fee charged."
+            ],
             "type": "u64"
           }
         ]
@@ -4576,10 +4951,19 @@ export type PerpsCore = {
         "",
         "The fields from 301 are the pool terms an open's fill depends on, as",
         "commit saw them (D57 (13)): the skew pricing, the drawdown freeze line",
-        "and the drawdown peak. Execution decides the fill under these, so",
-        "neither a matured params proposal applied in the executor's transaction",
-        "(apply_pool_params is permissionless) nor a peak touched after t* at a",
-        "later price can change the outcome."
+        "and the drawdown peak. Execution decides the fill under these, so a peak",
+        "touched after t* at a later price cannot change the outcome. No params",
+        "change can take effect while an order is live (`params_for_order`), so",
+        "the params snapshot equals the pool's at execution; it stays as the",
+        "record of what the commit checked. A close records none of them. An LP",
+        "claim records the drawdown peak the same way, for its drawdown block",
+        "(instructions/lp_orders.rs).",
+        "",
+        "LP kinds (D57 (8)): `position` is the LpPosition; `size` is a deposit's",
+        "amount or a claim's pending shares; `reserved` is a deposit's `amount +",
+        "keeper_fee`, or a claim's `min(keeper_fee, free balance)` (the claim",
+        "pays the rest of its fee from the payout); side, leverage, the price and",
+        "margin bounds, the referral and the skew snapshot stay zero."
       ],
       "type": {
         "kind": "struct",
@@ -5396,6 +5780,57 @@ export type PerpsCore = {
               "PDA bump"
             ],
             "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "referralRewarded",
+      "docs": [
+        "A close order's referral at its fill (D57 (9)): what close_position adds",
+        "to the `UserReferral` and `ReferralCode` statistics, as an event, since",
+        "execute_order takes neither account. `volume` is the position's",
+        "notional at its entry price, `fee` the close fee after the discount,",
+        "`reward` the referrer's share of what was collected. `credited`: the",
+        "reward went to the referrer's UserAccount in this market; otherwise the",
+        "referrer had none, and the reward went into the fee split with the rest",
+        "of the fee (`distribute_fee`). The owner's discount is the same either",
+        "way. The referral code is the owner's `UserReferral.referral_code`."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "order",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "referrer",
+            "type": "pubkey"
+          },
+          {
+            "name": "volume",
+            "type": "u64"
+          },
+          {
+            "name": "fee",
+            "type": "u64"
+          },
+          {
+            "name": "reward",
+            "type": "u64"
+          },
+          {
+            "name": "credited",
+            "type": "bool"
           }
         ]
       }

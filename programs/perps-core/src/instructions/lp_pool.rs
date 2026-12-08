@@ -373,7 +373,8 @@ pub struct LpCancelWithdrawal<'info> {
     pub lp_position: Box<Account<'info, LpPosition>>,
 }
 
-fn clear_request(pos: &mut LpPosition) {
+/// Clear a withdrawal request (cancelled or paid; an LP claim's fill too).
+pub(crate) fn clear_request(pos: &mut LpPosition) {
     pos.pending_shares = 0;
     pos.requested_value = 0;
     pos.requested_at = 0;
@@ -381,10 +382,13 @@ fn clear_request(pos: &mut LpPosition) {
     pos.claim_window_secs = 0;
 }
 
-/// Needs no price; works on a lapsed request.
+/// Needs no price; works on a lapsed request. Not while a claim order is
+/// pending on it (D57 (8)): the LP would see the price at t* and then keep
+/// the shares; execute_lp_order or cancel_expired_lp clears the claim.
 pub fn lp_cancel_withdrawal(ctx: Context<LpCancelWithdrawal>) -> Result<()> {
     let pos = &mut ctx.accounts.lp_position;
     require!(pos.pending_shares > 0, PerpsError::NoWithdrawalPending);
+    require!(pos.claim_nonce == 0, PerpsError::WithdrawalClaimPending);
     let pool = &mut ctx.accounts.lp_pool;
     let shares = pos.pending_shares;
     pool.pending_withdraw_shares = pool.pending_withdraw_shares.checked_sub(shares).ok_or(PerpsError::BucketUnderflow)?;
@@ -444,8 +448,10 @@ pub fn lp_withdraw(ctx: Context<LpWithdraw>) -> Result<()> {
     let settled = m.is_settled();
     let pos = &mut ctx.accounts.lp_position;
 
-    // 1–2. Request, delay and claim window
+    // 1–2. Request, delay and claim window. A request a claim order is
+    // pending on is that order's to pay or keep (D57 (8))
     require!(pos.pending_shares > 0, PerpsError::NoWithdrawalPending);
+    require!(pos.claim_nonce == 0, PerpsError::WithdrawalClaimPending);
     require!(now >= pos.unlock_at, PerpsError::WithdrawalDelayNotElapsed);
     if !settled && pos.claim_window_secs > 0 {
         let p = &ctx.accounts.lp_pool.params;
@@ -657,7 +663,10 @@ pub struct CloseSettledPosition<'info> {
 /// Anyone may close any position of a settled market at the settlement
 /// price. The equity goes to the owner's free collateral, so the bucket step
 /// is zero-sum and no token account is needed; a deficit goes through the
-/// waterfall; a winner is paid from cash (close losers first).
+/// waterfall; a winner is paid from cash (close losers first). A position
+/// with a pending close order closes here too: close_apply clears its
+/// `close_order_nonce`, and the order then resolves in execute_order or
+/// cancel_expired with no price and no fee (D57).
 pub fn close_settled_position(ctx: Context<CloseSettledPosition>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let position_key = ctx.accounts.position.key();

@@ -136,6 +136,12 @@ pub fn pick_deficit_adl(m: &MarketData, pool: &LpPoolData, positions: &[(Pubkey,
         if pool.opposite_pending(p.side) == 0 {
             continue;
         }
+        // The program refuses a deficit ADL of a position with a pending
+        // close order on an unsettled market (ClosePending, D57): the close
+        // pays the same bad-debt haircut at its target time
+        if p.close_order_nonce != 0 && !m.is_settled() {
+            continue;
+        }
         for size in deficit_sizes(m, pool, &v, p, mark) {
             let Ok(plan) = adl_plan(m, pool, &v, p, ADL_MODE_DEFICIT, size, mark, now) else {
                 continue;
@@ -468,6 +474,10 @@ mod tests {
         // Later both qualify; still a first
         let act = pick_deficit_adl(&m, &pool, &positions, mark, 1 + ADL_FLOOR_DECAY_SECS).unwrap();
         assert_eq!(act.position, positions[0].0);
+        // A pending close keeps a out (ClosePending): b instead
+        let pending = keyed(&[PositionData { close_order_nonce: 2, ..a.clone() }, b.clone()]);
+        let act = pick_deficit_adl(&m, &pool, &pending, mark, 1 + ADL_FLOOR_DECAY_SECS).unwrap();
+        assert_eq!(act.position, pending[1].0);
         // Losers and same-side winners are never picked
         let only_long = keyed(&[open(&mut m.clone(), &mut pool.clone(), SIDE_LONG, 10 * C6, 60 * C6, 100 * C6)]);
         assert!(pick_deficit_adl(&m, &pool, &only_long, mark, 1 + ADL_FLOOR_DECAY_SECS).is_none());

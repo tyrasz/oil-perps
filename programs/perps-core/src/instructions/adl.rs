@@ -107,10 +107,19 @@ pub struct SettlePositionPnl<'info> {
     #[account(mut, seeds = [LpPool::SEED, market.key().as_ref()], bump = lp_pool.bump)]
     pub lp_pool: Box<Account<'info, LpPool>>,
 
+    // Not while a close order is pending on an unsettled market (D57): the
+    // settle re-bases the entry at its own price, and the close at t* then
+    // measures its PnL from there, so whoever settles at a price on the
+    // owner's bad side of the t* price, before or after t*, would turn a
+    // losing close into a "winner" (a quiet-time miss, or a haircut of the
+    // loss already realized). The close moves the loss into cash itself
+    // within MAX_ORDER_LIFETIME_SECS. A settled market's pending closes are
+    // void (execute_order's CAUSE_SETTLED), so nothing is left to move
     #[account(
         mut,
         constraint = position.market == market.key(),
-        constraint = position.status == PositionStatus::Open @ PerpsError::PositionAlreadyClosed
+        constraint = position.status == PositionStatus::Open @ PerpsError::PositionAlreadyClosed,
+        constraint = position.close_order_nonce == 0 || market.is_settled() @ PerpsError::ClosePending
     )]
     pub position: Box<Account<'info, Position>>,
 
@@ -377,9 +386,9 @@ pub fn adl_apply(m: &mut Market, pool: &mut LpPool, v: &PoolView, position: &mut
     if x == q {
         position.status = PositionStatus::Closed;
         // Nothing is left for a pending close order to close: void it, as a
-        // full liquidation does (D57 (11)). A partial slice keeps it, so a
-        // self-signed mode-0 ADL of a dust slice cannot cancel the owner's
-        // own pending close before its deadline
+        // full liquidation does (D57 (11)). A partial slice keeps it. Only
+        // exposure mode, and deficit mode once settled, reach a close-pending
+        // position (adl refuses a permissionless deficit ADL of one)
         position.close_order_nonce = 0;
         user.realized_pnl = user.realized_pnl.saturating_add(position.realized_pnl);
     } else {
@@ -396,6 +405,17 @@ pub fn adl(ctx: Context<AdlPosition>, mode: u8, size: u64) -> Result<()> {
 
     // 1. Mode and signer
     require!(mode == ADL_MODE_DEFICIT || mode == ADL_MODE_EXPOSURE, PerpsError::InvalidAdlMode);
+    // Deficit mode is permissionless, the owner included, and closes at the
+    // price of the moment: on a close-pending position it would let the
+    // owner, after seeing the t* price, swap the close at t* for a later
+    // price, or void it with a full slice (D57). The close pays the same
+    // bad-debt haircut at t* (`quote_profit_raw`'s opposite pending) within
+    // MAX_ORDER_LIFETIME_SECS, so ADL waits for it. Exposure mode (the
+    // pool's keeper or the admin) still may, and on a settled market the
+    // close is void anyway
+    if mode == ADL_MODE_DEFICIT && !a.market.is_settled() {
+        require!(a.position.close_order_nonce == 0, PerpsError::ClosePending);
+    }
     if mode == ADL_MODE_EXPOSURE {
         let s = a.signer.key();
         require!(s == a.lp_pool.adl_keeper || s == a.config.admin, PerpsError::AdlUnauthorized);
@@ -470,6 +490,22 @@ pub fn write_off_bad_debt(ctx: Context<WriteOffBadDebt>) -> Result<()> {
     require!(w > 0, PerpsError::BadDebtNotStale);
     emit_event!(BadDebtWrittenOff { amount: w });
     Ok(())
+}
+
+/// The write-off already due at `now` (§7.4, D36), as write_off_bad_debt
+/// makes it but without its refusals, with the same event. Order commits
+/// and executions run it before they read the pending bad debt (D57): the
+/// LP commits refuse while any is left (PoolAdlPending), and an execution's
+/// ADL freeze and bad-debt haircut then never depend on whether the
+/// executor sent write_off_bad_debt (permissionless) first. Returns the
+/// amount written off.
+#[inline(never)]
+pub fn write_off_due(m: &Market, pool: &mut LpPool, now: i64) -> u64 {
+    let w = write_off_stale(m, pool, now);
+    if w > 0 {
+        emit_event!(BadDebtWrittenOff { amount: w });
+    }
+    w
 }
 
 /// Write off each side whose own pending has been on the books for

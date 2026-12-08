@@ -30,10 +30,16 @@ pub const MIN_SETTLE_LOSS: u64 = 1_000_000;
 pub const MAX_PERIODIC_SETTLES: usize = 10;
 
 /// The loss `settle_position_pnl` would move into cash, if it accepts the
-/// position: `P = pnl(mark) + accrued_funding(F) < 0` (`NothingToSettle`)
-/// and `−P < C` (`SettleWouldBankrupt`). It does not crank funding, so `m`
-/// is the market as stored.
+/// position: no close order pending on an unsettled market (`ClosePending`:
+/// the close realizes the loss itself at its target time, and a settle
+/// would re-base the PnL it measures, D57), `P = pnl(mark) +
+/// accrued_funding(F) < 0` (`NothingToSettle`) and `−P < C`
+/// (`SettleWouldBankrupt`). It does not crank funding, so `m` is the market
+/// as stored.
 pub fn settleable_loss(m: &MarketData, p: &PositionData, mark: u64) -> Option<u64> {
+    if p.close_order_nonce != 0 && !m.is_settled() {
+        return None;
+    }
     let pnl = p.pnl_with_funding(mark, m.cumulative_funding);
     if pnl >= 0 {
         return None;
@@ -286,6 +292,12 @@ mod tests {
         let q = open(&mut m, &mut pool, SIDE_LONG, 10 * C6, 75 * C6, 50 * C6);
         assert_eq!(settleable_loss(&m, &q, 70 * C6), None);
         assert_eq!(settleable_loss(&m, &q, 70 * C6 + 1), Some(49_999_990));
+        // A pending close: ClosePending, unless the market is settled
+        let r = PositionData { close_order_nonce: 3, ..p.clone() };
+        assert_eq!(settleable_loss(&m, &r, 70 * C6), None);
+        m.settlement_price = 70 * C6;
+        assert!(m.is_settled());
+        assert_eq!(settleable_loss(&m, &r, 70 * C6), Some(50 * C6));
     }
 
     #[test]

@@ -329,6 +329,27 @@ pub struct OrderCancelled {
     pub refund: u64,
 }
 
+/// A close order's referral at its fill (D57 (9)): what close_position adds
+/// to the `UserReferral` and `ReferralCode` statistics, as an event, since
+/// execute_order takes neither account. `volume` is the position's
+/// notional at its entry price, `fee` the close fee after the discount,
+/// `reward` the referrer's share of what was collected. `credited`: the
+/// reward went to the referrer's UserAccount in this market; otherwise the
+/// referrer had none, and the reward went into the fee split with the rest
+/// of the fee (`distribute_fee`). The owner's discount is the same either
+/// way. The referral code is the owner's `UserReferral.referral_code`.
+#[event]
+pub struct ReferralRewarded {
+    pub order: Pubkey,
+    pub position: Pubkey,
+    pub owner: Pubkey,
+    pub referrer: Pubkey,
+    pub volume: u64,
+    pub fee: u64,
+    pub reward: u64,
+    pub credited: bool,
+}
+
 impl OrderCancelled {
     /// cancel_expired at or after `exec_deadline`.
     pub const CAUSE_EXPIRED: u8 = 0;

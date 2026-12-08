@@ -27,11 +27,15 @@ pub struct ClosePosition<'info> {
     )]
     pub market: Box<Account<'info, Market>>,
 
+    // A position with a pending close order closes through it (D57):
+    // closing it here would let the owner void that order at will, after
+    // seeing the price at its target time
     #[account(
         mut,
         constraint = position.owner == owner.key() @ PerpsError::Unauthorized,
         constraint = position.market == market.key(),
-        constraint = position.status == PositionStatus::Open @ PerpsError::PositionAlreadyClosed
+        constraint = position.status == PositionStatus::Open @ PerpsError::PositionAlreadyClosed,
+        constraint = position.close_order_nonce == 0 @ PerpsError::ClosePending
     )]
     pub position: Box<Account<'info, Position>>,
 
@@ -136,7 +140,10 @@ pub fn handler(ctx: Context<ClosePosition>, acceptable_price: u64) -> Result<()>
     let notional = ctx.accounts.position.notional_value();
 
     // 2–7. Value, caps, profit or loss, fee, equity, pool (docs/lp-pool.md §4.5).
-    // Funding due is charged first, so a close cannot escape it (D40)
+    // Funding due is charged first, so a close cannot escape it (D40). A
+    // close that raises the real |net| is judged on cap option A's worst
+    // case, with the pending orders trading the same way filled first; one
+    // that does not is never refused (D57 (1), `reserved_close_caps`)
     let a = &mut *ctx.accounts;
     crank_funding(&mut a.market, mark, current_time);
     let o = settle_close(

@@ -4,7 +4,7 @@ use anchor_lang::prelude::*;
 use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use crate::errors::PerpsError;
 use crate::events::{PoolParamsApplied, PoolParamsCancelled, PoolParamsProposed, TreasuryWithdrawn};
-use crate::state::{assert_backed, LpPool, Market, PoolParams, ProtocolConfig, Vault};
+use crate::state::{apply_pending_params, assert_backed, LpPool, Market, PoolParams, ProtocolConfig, Vault};
 
 // ---------------------------------------------------------------------------
 // initialize_pool(params, adl_keeper)
@@ -94,6 +94,8 @@ pub struct ProposePoolParams<'info> {
 
 /// Before the seed (`lp_shares == 0`) the params apply at once. Otherwise they
 /// wait `max(1 d, max delay + max window + 5 d)` so every LP can leave first.
+/// No order is live before the seed, so applying at once there never changes
+/// a pending order's params (`params_for_order`, D57).
 pub fn propose_pool_params(ctx: Context<ProposePoolParams>, params: PoolParams) -> Result<()> {
     require!(params.validate(&ctx.accounts.market), PerpsError::InvalidPoolParams);
     let now = Clock::get()?.unix_timestamp;
@@ -131,21 +133,14 @@ pub struct ApplyPoolParams<'info> {
 }
 
 /// Permissionless once the timelock has passed. Re-validated against the
-/// market as it is now.
+/// market as it is now. Every order commit applies a due proposal the same
+/// way (`params_for_order`, D57), so no params change lands while an order
+/// is live.
 pub fn apply_pool_params(ctx: Context<ApplyPoolParams>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let pool = &mut ctx.accounts.lp_pool;
     require!(pool.pending_params_at != 0 && now >= pool.pending_params_at, PerpsError::ParamsTimelocked);
-    let params = pool.pending_params;
-    require!(params.validate(&ctx.accounts.market), PerpsError::InvalidPoolParams);
-
-    let effective_at = pool.pending_params_at;
-    pool.params = params;
-    pool.pending_params = PoolParams::default();
-    pool.pending_params_at = 0;
-    emit_event!(PoolParamsApplied { params, effective_at });
-    msg!("Pool params applied");
-    Ok(())
+    apply_pending_params(pool, &ctx.accounts.market)
 }
 
 #[derive(Accounts)]

@@ -101,7 +101,7 @@ export const PERPS_ERRORS: [string, string][] = [
   ['OracleFeedIdMismatch', 'Oracle price update is for another feed id'],
   ['NoPendingOracleChange', 'No oracle feed change is pending'],
   ['OracleChangeTimelocked', 'Oracle feed change is still timelocked'],
-  // Delayed orders (docs/lp-pool.md D57), 6097..6111
+  // Delayed orders (docs/lp-pool.md D57), 6097..6113
   ['OrderNotReady', 'Order target time has not been reached'],
   ['PastExecDeadline', 'Order execution deadline has passed'],
   ['BeforeExecDeadline', 'Order cannot be cancelled before its execution deadline'],
@@ -117,6 +117,8 @@ export const PERPS_ERRORS: [string, string][] = [
   ['WithdrawalClaimPending', 'A withdrawal claim order is pending'],
   ['LpOrderRequired', 'Only the seed deposit is immediate; later LP deposits need an order'],
   ['InvalidOrderParams', 'Invalid order parameters'],
+  ['PoolParamsChangePending', "A pool parameter change takes effect before this order's execution deadline"],
+  ['OracleChangePending', "An oracle feed change takes effect before this order's execution deadline"],
 ];
 
 export const PERPS_ERROR_BASE = 6000;

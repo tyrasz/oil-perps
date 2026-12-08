@@ -365,9 +365,9 @@ mod tests {
             .filter(|l| l.ends_with(',') && l.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
             .map(|l| l.trim_end_matches(','))
             .collect();
-        // 6000..=6111, and the last of them is the last variant
-        assert_eq!(variants.len(), 112);
-        assert_eq!(variants.last(), Some(&"InvalidOrderParams"));
+        // 6000..=6113, and the last of them is the last variant
+        assert_eq!(variants.len(), 114);
+        assert_eq!(variants.last(), Some(&"OracleChangePending"));
         let code_of = |name: &str| 6000 + variants.iter().position(|v| *v == name).unwrap_or_else(|| panic!("{}", name)) as u32;
         assert_eq!(code_of("InvalidOraclePrice"), ERR_INVALID_ORACLE_PRICE);
         assert_eq!(code_of("StaleOraclePrice"), ERR_STALE_ORACLE_PRICE);
@@ -401,9 +401,11 @@ mod tests {
             ("WithdrawalClaimPending", ERR_WITHDRAWAL_CLAIM_PENDING),
             ("LpOrderRequired", ERR_LP_ORDER_REQUIRED),
             ("InvalidOrderParams", ERR_INVALID_ORDER_PARAMS),
+            ("PoolParamsChangePending", ERR_POOL_PARAMS_CHANGE_PENDING),
+            ("OracleChangePending", ERR_ORACLE_CHANGE_PENDING),
         ] {
             assert_eq!(code_of(name), code, "{}", name);
         }
-        assert_eq!((ERR_ORDER_NOT_READY, ERR_INVALID_ORDER_PARAMS), (6097, 6111));
+        assert_eq!((ERR_ORDER_NOT_READY, ERR_ORACLE_CHANGE_PENDING), (6097, 6113));
     }
 }

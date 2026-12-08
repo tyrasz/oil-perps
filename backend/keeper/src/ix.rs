@@ -49,6 +49,8 @@ pub mod order_errors {
     pub const ERR_WITHDRAWAL_CLAIM_PENDING: u32 = 6109;
     pub const ERR_LP_ORDER_REQUIRED: u32 = 6110;
     pub const ERR_INVALID_ORDER_PARAMS: u32 = 6111;
+    pub const ERR_POOL_PARAMS_CHANGE_PENDING: u32 = 6112;
+    pub const ERR_ORACLE_CHANGE_PENDING: u32 = 6113;
 }
 
 /// A settle refused only because the position changed since the scan: the

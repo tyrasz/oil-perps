@@ -9,7 +9,8 @@
 //! - `open_position` and `venue_fill` record the publish time of the price
 //!   they filled at as each new position's `last_fill_publish_time`;
 //! - a liquidation or ADL that closes a position in full voids its pending
-//!   close order (`close_order_nonce` cleared), a partial slice keeps it;
+//!   close order (`close_order_nonce` cleared), a partial slice keeps it; a
+//!   deficit-mode ADL, permissionless, waits for the close (ClosePending);
 //! - an `Opening` position is refused by liquidate, adl,
 //!   settle_position_pnl and add_margin.
 //!
@@ -19,8 +20,9 @@
 //! reads, so each rule is checked on its own. commit_order and
 //! execute_order now set the first and the last end to end:
 //! orders/mod.rs's a_committed_position_is_inert and
-//! a_fill_from_a_newer_update_bounds_liquidation. `close_order_nonce`
-//! waits for commit_close (milestone 6).
+//! a_fill_from_a_newer_update_bounds_liquidation; commit_close sets
+//! `close_order_nonce` (orders/close.rs
+//! liquidation_keeps_or_voids_a_pending_close).
 
 use crate::support::*;
 use perps_core::errors::PerpsError;
@@ -357,25 +359,35 @@ async fn only_a_full_liquidation_voids_a_pending_close() {
     assert_buckets(&mut base).await;
 }
 
-/// The regression for D57 (11): the owner self-signing a one-unit mode-0
-/// ADL of a winner with a pending close does not cancel the close; the ADL
-/// that closes the rest of the position voids it.
+/// D57 (11) and a review finding: deficit-mode ADL is permissionless, the
+/// owner included, and closes at the price of the moment, so on a position
+/// with a pending close it would let the owner trade the close at t* for a
+/// later price, or void it with a full slice. Neither the owner's one-unit
+/// slice nor anyone's full ADL lands while the close is pending
+/// (ClosePending), and nothing is written; once the close is resolved (its
+/// execution or cancellation clears the nonce) both land. A full ADL of a
+/// position with a close pending voids the close only in exposure mode, or
+/// once settled (adl_apply).
 #[tokio::test]
-async fn a_dust_self_adl_keeps_the_pending_close_and_a_full_adl_voids_it() {
+async fn a_deficit_adl_waits_for_a_pending_close() {
     let (mut base, bob, pb, _) = deficit_book().await;
     let bob_key = bob.key();
     set_close_order_nonce(&mut base, pb, 4).await;
+    let before = raw(&mut base, pb).await.unwrap().data;
+    let pending = perr(PerpsError::ClosePending);
+    assert_eq!(custom_error(adl(&mut base, Some(&bob.kp), &bob_key, pb, 0, 1).await), pending);
+    assert_eq!(custom_error(adl(&mut base, None, &bob_key, pb, 0, 0).await), pending);
+    assert_eq!(raw(&mut base, pb).await.unwrap().data, before);
+    set_close_order_nonce(&mut base, pb, 0).await;
     adl(&mut base, Some(&bob.kp), &bob_key, pb, 0, 1).await.unwrap();
     let b = position(&mut base, pb).await;
     assert!(b.status == PositionStatus::Open);
-    assert_eq!((b.size, b.close_order_nonce), (100 * CONTRACT - 1, 4));
+    assert_eq!(b.size, 100 * CONTRACT - 1);
     // More pending than bob's whole profit, so the D37 bound asks for all of it
     let lp_pool = base.lp_pool;
     patch::<LpPool>(&mut base, lp_pool, |p| p.pending_bad_debt_long += 10_000 * USDC).await;
     adl(&mut base, None, &bob_key, pb, 0, 0).await.unwrap();
-    let b = position(&mut base, pb).await;
-    assert!(b.status == PositionStatus::Closed);
-    assert_eq!(b.close_order_nonce, 0);
+    assert!(position(&mut base, pb).await.status == PositionStatus::Closed);
     assert_buckets(&mut base).await;
 }
 

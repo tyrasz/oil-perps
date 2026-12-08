@@ -2061,13 +2061,17 @@ describe("oil-perps", () => {
         "WithdrawalClaimPending",
         "LpOrderRequired",
         "InvalidOrderParams",
+        "PoolParamsChangePending",
+        "OracleChangePending",
       ];
-      expect(expectedErrors.length).to.equal(112);
+      expect(expectedErrors.length).to.equal(114);
       expect(expectedErrors.indexOf("OracleNotFullyVerified")).to.equal(93);
       expect(expectedErrors.indexOf("InvalidPoolParams")).to.equal(51);
       expect(expectedErrors.indexOf("OracleNotFullyVerified") - 51).to.equal(42);
       expect(expectedErrors.indexOf("OrderNotReady")).to.equal(97);
       expect(expectedErrors.indexOf("InvalidOrderParams")).to.equal(111);
+      expect(expectedErrors.indexOf("PoolParamsChangePending")).to.equal(112);
+      expect(expectedErrors.indexOf("OracleChangePending")).to.equal(113);
 
       // Against the IDL the deployed program was generated with (`rawIdl`:
       // `program.idl` has every name camelCased)

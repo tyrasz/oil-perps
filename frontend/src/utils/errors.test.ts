@@ -32,7 +32,9 @@ describe('program error table', () => {
     expect(errorName(6097)).toBe('OrderNotReady');
     expect(errorCode('PriceOutsideOrderWindow')).toBe(6100);
     expect(errorName(6111)).toBe('InvalidOrderParams');
-    expect(errorName(6112)).toBeUndefined();
+    expect(errorName(6112)).toBe('PoolParamsChangePending');
+    expect(errorName(6113)).toBe('OracleChangePending');
+    expect(errorName(6114)).toBeUndefined();
     expect(errorName(5999)).toBeUndefined();
   });
 });

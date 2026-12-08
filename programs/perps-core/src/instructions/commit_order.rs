@@ -22,16 +22,23 @@
 //! position of it would. The order also snapshots the pool terms its fill
 //! depends on (D57 (13)): the skew pricing, the freeze line and the
 //! drawdown peak.
+//!
+//! No pool params change can take effect while the order is live: commit
+//! applies a proposal already due and refuses one due before the order's
+//! deadline (`params_for_order`, D57). Nor can a feed rotation: one due
+//! before the deadline refuses the commit (`Market::oracle_for_order`).
 
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
 use crate::events::OrderCommitted;
+use crate::instructions::adl::write_off_due;
 use crate::instructions::house_open::{open_caps, open_gates, OpenMiss};
 use crate::oracle::read_pinned_anchor;
 use crate::pool_math;
 use crate::pyth_receiver::{target_time, TargetRejection};
 use crate::state::{
-    pool_view, reserve, reserve_open, side_u8, LpPool, Market, OrderKind, Peak, PendingOrder, Position, Side, UserAccount,
+    params_for_order, pool_view, reserve, reserve_open, side_u8, LpPool, Market, OrderKind, Peak, PendingOrder, Position, Side,
+    UserAccount,
 };
 
 /// The lead estimate commit passes to the t* rule: 0 for now (D57 (3)).
@@ -98,7 +105,8 @@ pub struct CommitOrder<'info> {
     )]
     pub market: Box<Account<'info, Market>>,
 
-    #[account(seeds = [LpPool::SEED, market.key().as_ref()], bump = lp_pool.bump)]
+    // mut: a params proposal already due is applied first (params_for_order)
+    #[account(mut, seeds = [LpPool::SEED, market.key().as_ref()], bump = lp_pool.bump)]
     pub lp_pool: Box<Account<'info, LpPool>>,
 
     /// CHECK: the market's pinned feed account; read_pinned_anchor checks
@@ -195,12 +203,7 @@ pub fn open_commit_check(
     };
     require!(oi_ok, PerpsError::OpenInterestCapExceeded);
 
-    let t_star = match target_time(t_c, anchor_publish_time, m.min_delay(), ORDER_LEAD_SECS) {
-        Ok(t) => t,
-        Err(TargetRejection::ClockBehindFeed) => return err!(PerpsError::ClockBehindFeed),
-        Err(TargetRejection::Overflow) => return err!(PerpsError::MathOverflow),
-    };
-    let exec_deadline = m.order_exec_deadline(t_star).ok_or(PerpsError::MathOverflow)?;
+    let (t_star, exec_deadline) = order_times(m, t_c, anchor_publish_time)?;
     require!(m.is_in_session(t_star), PerpsError::MarketClosed);
     let im = m.margin_ratios(t_star).0.max(m.margin_ratios(exec_deadline).0);
     require!(p.leverage as u64 * im as u64 <= 10_000_000, PerpsError::ExcessiveLeverage);
@@ -223,6 +226,21 @@ pub fn open_commit_check(
 
     let peak = commit_caps(m, pool, user, side, p.size, bound, mark, t_c)?.map_err(|x| error!(x.to_error()))?;
     Ok(OpenCommit { side, target_time: t_star, exec_deadline, bound, reserved, peak })
+}
+
+/// An order's target time t* and execution deadline for a commit at `t_c`
+/// with the pinned publish time `p_c` (`pyth_receiver::target_time` with
+/// the market's `min_delay` and `ORDER_LEAD_SECS`): ClockBehindFeed when the
+/// feed is more than `min_delay` ahead of the clock, MathOverflow on
+/// overflow.
+pub fn order_times(m: &Market, t_c: i64, p_c: i64) -> Result<(i64, i64)> {
+    let t_star = match target_time(t_c, p_c, m.min_delay(), ORDER_LEAD_SECS) {
+        Ok(t) => t,
+        Err(TargetRejection::ClockBehindFeed) => return err!(PerpsError::ClockBehindFeed),
+        Err(TargetRejection::Overflow) => return err!(PerpsError::MathOverflow),
+    };
+    let exec_deadline = m.order_exec_deadline(t_star).ok_or(PerpsError::MathOverflow)?;
+    Ok((t_star, exec_deadline))
 }
 
 /// The price bound within `ORDER_BAND_BPS` of the pinned price `mark`: a
@@ -279,6 +297,18 @@ pub fn handler(ctx: Context<CommitOrder>, params: CommitOrderParams) -> Result<(
 
     // p_c, and the price the caps are checked at; no age check (D57 (11))
     let (p_c, mark) = read_pinned_anchor(&a.pyth_price_feed, &a.market)?;
+    // The pool-params rule before anything reads the params: a due proposal
+    // is applied, one due before the deadline refuses the commit. Without
+    // it, apply_pool_params in an executor's transaction would choose the
+    // fee split and the reported NAV haircut this fill uses; the fill's own
+    // terms are snapshotted besides (D57 (13))
+    let (_, exec_deadline) = order_times(&a.market, t_c, p_c)?;
+    params_for_order(&mut a.lp_pool, &a.market, t_c, exec_deadline)?;
+    // Nor can a feed rotation (`Market::oracle_for_order`). The bad debt
+    // already due is written off before the freeze reads it, as the
+    // execution will (`write_off_due`)
+    a.market.oracle_for_order(exec_deadline)?;
+    write_off_due(&a.market, &mut a.lp_pool, t_c);
     let c = open_commit_check(&a.market, &a.lp_pool, &a.user_account, &params, p_c, mark, t_c)?;
 
     // Effects: the reserve, the cap reservations, the nonce

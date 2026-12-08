@@ -13,6 +13,12 @@
 //! nobody is exposed and the change applies at once. A settled market's
 //! feed is final: propose and apply are both `MarketSettled`.
 //!
+//! No rotation lands while an order is live (D57): every order commit
+//! refuses one due before the order's deadline (`Market::oracle_for_order`,
+//! OracleChangePending), so from about two minutes before
+//! `pending_oracle_at` until apply_oracle_feed runs, orders cannot be
+//! committed; anyone may apply it (scripts/oracle-feed.ts does).
+//!
 //! Where the oracle program is one of Pyth's Receivers, the account must be
 //! the push oracle's shard-0 PDA for the feed id (`pyth_push`, D52).
 
