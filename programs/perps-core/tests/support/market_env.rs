@@ -7,9 +7,13 @@
 use anchor_lang::{AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas};
 use perps_core::errors::PerpsError;
 use perps_core::instructions::{
-    InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams, VenueApprovalParams, VenueParams,
+    CommitOrderParams, InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams, VenueApprovalParams,
+    VenueParams,
 };
-use perps_core::state::{LpPool, LpPosition, Market, PoolParams, Position, PositionStatus, UserAccount, Venue};
+use perps_core::events::{OrderCancelled, OrderExecuted, OrderNotFilled};
+use perps_core::state::{
+    LpPool, LpPosition, Market, OrderKind, PendingOrder, PoolParams, Position, PositionStatus, Side, UserAccount, Venue,
+};
 use perps_core::pyth_receiver::{parse_price_update_v2, set_publish_times, set_publish_window, PriceUpdateV2View};
 pub use solana_program_test::{BanksClientError, ProgramTest, ProgramTestContext};
 #[allow(unused_imports)]
@@ -166,12 +170,22 @@ pub async fn send(ctx: &mut ProgramTestContext, ixs: &[Instruction], signers: &[
 //   across the buckets plus the tokens it moved. Only a direct SPL transfer to
 //   the vault (a top-level spl-token instruction naming it) or a `patch` may
 //   move it; both re-baseline.
-// - `free_collateral` == Σ UserAccount.collateral_balance and
-//   `position_collateral`, the entry / funding aggregates, `open_positions`
-//   and both open interests == the sums over open positions, and each user's
-//   `house_entry_notional` == Σ `opened_notional` of its open house positions,
-//   over every UserAccount and Position any transaction has named. A test that
-//   writes those sums directly (`patch`) turns this part off for that pool.
+// - `free_collateral` == Σ UserAccount (collateral_balance +
+//   reserved_collateral) and `position_collateral`, the entry / funding
+//   aggregates, `open_positions` and both open interests == the sums over
+//   open positions (`Opening` ones hold nothing and are skipped), and each
+//   user's `house_entry_notional` == Σ `opened_notional` of its open house
+//   positions, over every UserAccount and Position any transaction has
+//   named;
+// - the delayed-order reservations (docs/lp-pool.md D57) == the sums over the
+//   live PendingOrders any transaction has named: each user's
+//   `reserved_collateral` (Σ `reserved`) and `pending_house_notional` (Σ an
+//   open's notional bound), and the market's `pending_long_oi` /
+//   `pending_short_oi` and `pending_buy_size` / `pending_sell_size` (Σ open
+//   sizes per side).
+//
+// A test that writes those sums directly (`patch`) turns this part off for
+// that pool.
 
 #[cfg(test)]
 mod bucket_watch {
@@ -186,6 +200,7 @@ mod bucket_watch {
         pub surplus: Option<i128>,
         pub users: BTreeSet<Pubkey>,
         pub positions: BTreeSet<Pubkey>,
+        pub orders: BTreeSet<Pubkey>,
         pub sums_off: bool,
         /// Transactions checked
         pub checks: u64,
@@ -218,17 +233,53 @@ mod bucket_watch {
         Some((vault - perps_core::state::bucket_total(&p, &m) as i128, p, m))
     }
 
-    /// The sums of §1.2 over the watched accounts, or a description of the first mismatch.
-    pub async fn check_sums(ctx: &mut ProgramTestContext, p: &LpPool, m: &Market, users: &BTreeSet<Pubkey>, positions: &BTreeSet<Pubkey>) -> Result<(), String> {
+    /// The sums of §1.2 and of the order reservations over the watched
+    /// accounts, or a description of the first mismatch.
+    pub async fn check_sums(
+        ctx: &mut ProgramTestContext,
+        p: &LpPool,
+        m: &Market,
+        users: &BTreeSet<Pubkey>,
+        positions: &BTreeSet<Pubkey>,
+        orders: &BTreeSet<Pubkey>,
+    ) -> Result<(), String> {
         let mut free = 0u128;
         let mut house: BTreeMap<Pubkey, u128> = BTreeMap::new();
         let mut owners: BTreeMap<Pubkey, Pubkey> = BTreeMap::new();
+        // Per owner: (reserved, pending house notional) as the user holds them
+        let mut held: BTreeMap<Pubkey, (u128, u128)> = BTreeMap::new();
         for &u in users {
             if let Some(acct) = fetch_as::<UserAccount>(ctx, u).await {
-                free += acct.collateral_balance as u128;
+                free += acct.collateral_balance as u128 + acct.reserved_collateral as u128;
                 house.insert(acct.owner, 0);
                 owners.insert(acct.owner, u);
+                held.insert(acct.owner, (acct.reserved_collateral as u128, acct.pending_house_notional as u128));
             }
+        }
+        // The same, summed over the live orders
+        let mut owed: BTreeMap<Pubkey, (u128, u128)> = held.keys().map(|&o| (o, (0, 0))).collect();
+        let (mut long_oi, mut short_oi, mut buys, mut sells) = (0u128, 0u128, 0u128, 0u128);
+        for &a in orders {
+            let o: PendingOrder = match fetch_as(ctx, a).await {
+                Some(o) => o,
+                None => continue,
+            };
+            let e = owed.entry(o.owner).or_insert((0, 0));
+            e.0 += o.reserved as u128;
+            if o.kind == OrderKind::Open {
+                e.1 += o.open_bound().ok_or("an open order's bound overflows")? as u128;
+                match o.side {
+                    Side::Long => { long_oi += o.size as u128; buys += o.size as u128; }
+                    Side::Short => { short_oi += o.size as u128; sells += o.size as u128; }
+                }
+            }
+        }
+        if held != owed {
+            return Err(format!("(reserved_collateral, pending_house_notional) per owner {:?} != Σ orders {:?}", held, owed));
+        }
+        let pending = (m.pending_long_oi as u128, m.pending_short_oi as u128, m.pending_buy_size as u128, m.pending_sell_size as u128);
+        if pending != (long_oi, short_oi, buys, sells) {
+            return Err(format!("pending (long_oi, short_oi, buy, sell) {:?} != Σ orders {:?}", pending, (long_oi, short_oi, buys, sells)));
         }
         let (mut open, mut pc, mut le, mut se, mut lf, mut sf, mut loi, mut soi) = (0u64, 0u128, 0u128, 0u128, 0i128, 0i128, 0u128, 0u128);
         for &a in positions {
@@ -251,7 +302,7 @@ mod bucket_watch {
             }
         }
         if free != p.free_collateral as u128 {
-            return Err(format!("free_collateral {} != Σ users {}", p.free_collateral, free));
+            return Err(format!("free_collateral {} != Σ users (balance + reserved) {}", p.free_collateral, free));
         }
         if (open, pc) != (p.open_positions, p.position_collateral as u128) {
             return Err(format!("(open_positions, position_collateral) {:?} != Σ positions {:?}", (p.open_positions, p.position_collateral), (open, pc)));
@@ -291,6 +342,7 @@ pub async fn watch_buckets(ctx: &mut ProgramTestContext, ixs: &[Instruction]) {
     let mut pools: Vec<Pubkey> = Vec::new();
     let mut found_positions: Vec<(Pubkey, Pubkey)> = Vec::new();
     let mut found_users: Vec<(Pubkey, Pubkey)> = Vec::new();
+    let mut found_orders: Vec<(Pubkey, Pubkey)> = Vec::new();
     for &k in &keys {
         let acct = match ctx.banks_client.get_account(k).await.unwrap() {
             Some(a) if a.owner == perps_core::ID => a,
@@ -318,6 +370,8 @@ pub async fn watch_buckets(ctx: &mut ProgramTestContext, ixs: &[Instruction]) {
             found_positions.push((lp_pool_pda(&q.market), k));
         } else if let Ok(u) = UserAccount::try_deserialize(&mut acct.data.as_slice()) {
             found_users.push((u.owner, k));
+        } else if let Ok(o) = PendingOrder::try_deserialize(&mut acct.data.as_slice()) {
+            found_orders.push((lp_pool_pda(&o.market), k));
         }
     }
     for (pool, position) in found_positions {
@@ -325,6 +379,9 @@ pub async fn watch_buckets(ctx: &mut ProgramTestContext, ixs: &[Instruction]) {
             pools.push(pool);
         }
         WATCH.with(|w| w.borrow_mut().entry(pool).or_default().positions.insert(position));
+    }
+    for (pool, order) in found_orders {
+        WATCH.with(|w| w.borrow_mut().entry(pool).or_default().orders.insert(order));
     }
     for &pool in &pools {
         let market = match surplus(ctx, pool).await {
@@ -351,10 +408,10 @@ pub async fn watch_buckets(ctx: &mut ProgramTestContext, ixs: &[Instruction]) {
         };
         let vt = vault_token_pda(&p.market);
         let direct = ixs.iter().any(|i| i.program_id == spl_token::ID && i.accounts.iter().any(|a| a.pubkey == vt));
-        let (prev, users, positions, sums_off) = WATCH.with(|w| {
+        let (prev, users, positions, orders, sums_off) = WATCH.with(|w| {
             let w = w.borrow();
             let x = &w[&pool];
-            (x.surplus, x.users.clone(), x.positions.clone(), x.sums_off)
+            (x.surplus, x.users.clone(), x.positions.clone(), x.orders.clone(), x.sums_off)
         });
         match prev {
             Some(prev) if !direct => assert_eq!(s, prev, "§11: vault − Σ buckets moved from {} to {} (pool {:?}, market {:?})", prev, s, (p.free_collateral, p.position_collateral, p.cash, p.treasury), m.insurance_fund),
@@ -367,7 +424,7 @@ pub async fn watch_buckets(ctx: &mut ProgramTestContext, ixs: &[Instruction]) {
             x.checks += 1;
         });
         if !sums_off {
-            if let Err(e) = check_sums(ctx, &p, &m, &users, &positions).await {
+            if let Err(e) = check_sums(ctx, &p, &m, &users, &positions, &orders).await {
                 panic!("§1.2 sums after a transaction: {}", e);
             }
         }
@@ -388,11 +445,11 @@ pub async fn rebaseline_buckets(ctx: &mut ProgramTestContext) {
             Some(x) => x,
             None => continue,
         };
-        let (users, positions) = WATCH.with(|w| {
+        let (users, positions, orders) = WATCH.with(|w| {
             let w = w.borrow();
-            (w[&pool].users.clone(), w[&pool].positions.clone())
+            (w[&pool].users.clone(), w[&pool].positions.clone(), w[&pool].orders.clone())
         });
-        let off = check_sums(ctx, &p, &m, &users, &positions).await.is_err();
+        let off = check_sums(ctx, &p, &m, &users, &positions, &orders).await.is_err();
         WATCH.with(|w| {
             let mut w = w.borrow_mut();
             let x = w.get_mut(&pool).unwrap();
@@ -421,7 +478,12 @@ pub async fn rebaseline_buckets(_ctx: &mut ProgramTestContext) {}
 /// and no events from programs that use Anchor's `emit!` directly
 /// (mm-registry, orderbook): gate those on `is_sbf()` (docs/lp-pool.md D48).
 pub async fn send_events<T: anchor_lang::Event>(ctx: &mut ProgramTestContext, ixs: &[Instruction], signers: &[&Keypair]) -> Result<Vec<T>, BanksClientError> {
-    use anchor_lang::__private::base64;
+    Ok(events_in(&send_logs(ctx, ixs, signers).await?))
+}
+
+/// `send`, returning the transaction's log lines (for `events_in`; `msg!`
+/// lines only on SBF).
+pub async fn send_logs(ctx: &mut ProgramTestContext, ixs: &[Instruction], signers: &[&Keypair]) -> Result<Vec<String>, BanksClientError> {
     let payer = ctx.payer.insecure_clone();
     let mut all: Vec<&Keypair> = vec![&payer];
     all.extend_from_slice(signers);
@@ -430,8 +492,14 @@ pub async fn send_events<T: anchor_lang::Event>(ctx: &mut ProgramTestContext, ix
     let out = ctx.banks_client.process_transaction_with_metadata(tx).await?;
     out.result.map_err(BanksClientError::TransactionError)?;
     watch_buckets(ctx, ixs).await;
+    Ok(out.metadata.map(|m| m.log_messages).unwrap_or_default())
+}
+
+/// The `T` events in a transaction's log lines, in order.
+pub fn events_in<T: anchor_lang::Event>(logs: &[String]) -> Vec<T> {
+    use anchor_lang::__private::base64;
     let mut events = Vec::new();
-    for line in out.metadata.map(|m| m.log_messages).unwrap_or_default() {
+    for line in logs {
         // "Program data: …" on SBF; "Program log: Program data: …" natively
         // (perps-core's emit_event! through the forwarded sol_log stub)
         let b64 = line.strip_prefix("Program data: ").or_else(|| line.strip_prefix("Program log: Program data: "));
@@ -447,7 +515,7 @@ pub async fn send_events<T: anchor_lang::Event>(ctx: &mut ProgramTestContext, ix
             }
         }
     }
-    Ok(events)
+    events
 }
 
 /// Native runs only: let the Anchor 1.2 programs reach program-test's syscall
@@ -1290,6 +1358,153 @@ pub async fn assert_conservation(base: &mut Base, mark: u64, owners: &[Pubkey], 
         let slack = 2 * open as i128 + 1;
         assert!((v.u - u_eng).abs() <= slack, "U {} vs engine {}", v.u, u_eng);
     }
+}
+
+// --- delayed orders (docs/lp-pool.md D57) ---------------------------------------------
+
+/// `[b"order", owner, market, nonce]`.
+pub fn order_pda(owner: &Pubkey, market: &Pubkey, nonce: u64) -> Pubkey {
+    pda(&[PendingOrder::SEED, owner.as_ref(), market.as_ref(), &nonce.to_le_bytes()], &perps_core::ID)
+}
+
+/// An open order's Position, `[b"oposition", owner, market, nonce]` (D57 (12)).
+pub fn order_position_pda(owner: &Pubkey, market: &Pubkey, nonce: u64) -> Pubkey {
+    pda(&[PendingOrder::POSITION_SEED, owner.as_ref(), market.as_ref(), &nonce.to_le_bytes()], &perps_core::ID)
+}
+
+/// The nonce `owner`'s next commit in the market takes: `order_nonce + 1`.
+pub async fn next_nonce(base: &mut Base, owner: &Pubkey) -> u64 {
+    user(base, owner).await.order_nonce + 1
+}
+
+pub async fn load_order(base: &mut Base, order: Pubkey) -> PendingOrder {
+    load(base, order).await
+}
+
+/// An open's commit params (side 0 = long; size and prices 6 dp; leverage 3 dp).
+pub fn open_params(nonce: u64, side: u8, size: u64, leverage: u32, acceptable_price: u64, max_collateral: u64) -> CommitOrderParams {
+    CommitOrderParams { nonce, side, size, leverage, acceptable_price, max_collateral }
+}
+
+pub fn commit_order_ix(base: &Base, owner: &Pubkey, params: CommitOrderParams) -> Instruction {
+    perps_ix(perps_core::accounts::CommitOrder {
+        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, lp_pool: base.lp_pool,
+        pyth_price_feed: base.oracle, order: order_pda(owner, &base.market, params.nonce),
+        position: order_position_pda(owner, &base.market, params.nonce), system_program: system_program::ID,
+    }, perps_core::instruction::CommitOrder { params })
+}
+
+/// commit_order for an open at `owner`'s next nonce, and the order's address.
+pub async fn commit_ix(base: &mut Base, owner: &Pubkey, side: u8, size: u64, leverage: u32, acceptable_price: u64, max_collateral: u64) -> (Instruction, Pubkey) {
+    let nonce = next_nonce(base, owner).await;
+    let ix = commit_order_ix(base, owner, open_params(nonce, side, size, leverage, acceptable_price, max_collateral));
+    (ix, order_pda(owner, &base.market, nonce))
+}
+
+/// Commit an open for `t`; returns the order.
+pub async fn commit_open(base: &mut Base, t: &Trader, side: u8, size: u64, leverage: u32, acceptable_price: u64, max_collateral: u64) -> Result<Pubkey, BanksClientError> {
+    let (ix, order) = commit_ix(base, &t.key(), side, size, leverage, acceptable_price, max_collateral).await;
+    send(&mut base.ctx, &[ix], &[&t.kp]).await?;
+    Ok(order)
+}
+
+/// execute_order of `o` (at `order`) by `executor`, reading `price_update`.
+/// `keeper_fee`: pass the executor's UserAccount for the fee (else the
+/// program id stands in for the optional account).
+pub fn execute_order_ix(base: &Base, executor: &Pubkey, order: Pubkey, o: &PendingOrder, price_update: Pubkey, keeper_fee: bool) -> Instruction {
+    perps_ix(perps_core::accounts::ExecuteOrder {
+        executor: *executor, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
+        lp_pool: base.lp_pool, position: o.position, order, price_update,
+        keeper_fee_account: keeper_fee.then(|| user_pda(executor, &base.market)),
+    }, perps_core::instruction::ExecuteOrder {})
+}
+
+pub fn cancel_expired_ix(base: &Base, signer: &Pubkey, order: Pubkey, o: &PendingOrder) -> Instruction {
+    perps_ix(perps_core::accounts::CancelExpired {
+        signer: *signer, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
+        position: o.position, order,
+    }, perps_core::instruction::CancelExpired {})
+}
+
+/// How an order ended, from the event of the transaction that ended it.
+pub enum Outcome {
+    Filled(OrderExecuted),
+    NotFilled(OrderNotFilled),
+    Cancelled(OrderCancelled),
+}
+
+impl Outcome {
+    fn name(&self) -> &'static str {
+        match self {
+            Outcome::Filled(_) => "filled",
+            Outcome::NotFilled(_) => "not filled",
+            Outcome::Cancelled(_) => "cancelled",
+        }
+    }
+
+    pub fn filled(self) -> OrderExecuted {
+        match self {
+            Outcome::Filled(e) => e,
+            other => panic!("expected a fill, got {}", other.name()),
+        }
+    }
+
+    pub fn not_filled(self) -> OrderNotFilled {
+        match self {
+            Outcome::NotFilled(e) => e,
+            other => panic!("expected a miss, got {}", other.name()),
+        }
+    }
+
+    pub fn cancelled(self) -> OrderCancelled {
+        match self {
+            Outcome::Cancelled(e) => e,
+            other => panic!("expected a cancellation, got {}", other.name()),
+        }
+    }
+}
+
+/// The single order outcome in a transaction's logs.
+pub fn outcome_in(logs: &[String]) -> Outcome {
+    let (mut f, mut n, mut c) = (events_in::<OrderExecuted>(logs), events_in::<OrderNotFilled>(logs), events_in::<OrderCancelled>(logs));
+    assert_eq!(f.len() + n.len() + c.len(), 1, "one order outcome per transaction");
+    if let Some(e) = f.pop() {
+        Outcome::Filled(e)
+    } else if let Some(e) = n.pop() {
+        Outcome::NotFilled(e)
+    } else {
+        Outcome::Cancelled(c.pop().unwrap())
+    }
+}
+
+/// Make an account hold `o`'s qualifying update (prev = t* − 1, publish =
+/// t*, the pinned account's price) and return it: on a Pyth Receiver market
+/// a new account the Receiver owns, as a keeper posts it; otherwise only
+/// the pinned account is trusted, so it is restamped.
+pub async fn qualifying_update(base: &mut Base, o: &PendingOrder) -> Pubkey {
+    if perps_core::pyth_push::is_pyth_receiver(&o.oracle_program) {
+        let view = qualifying_view(base, o.feed_id, o.target_time).await;
+        post_update(base, &view, o.oracle_program)
+    } else {
+        set_pinned_window(base, o.target_time - 1, o.target_time).await;
+        base.oracle
+    }
+}
+
+/// Execute `order` as `keeper` at its target time: the clock to t*, the
+/// qualifying update (`qualifying_update`), the keeper's UserAccount for the
+/// fee unless the keeper is the owner. Returns the outcome.
+pub async fn execute_at(base: &mut Base, keeper: &Trader, order: Pubkey) -> Outcome {
+    outcome_in(&execute_at_logs(base, keeper, order).await)
+}
+
+/// `execute_at`, returning the transaction's log lines.
+pub async fn execute_at_logs(base: &mut Base, keeper: &Trader, order: Pubkey) -> Vec<String> {
+    let o = load_order(base, order).await;
+    set_clock(base, o.target_time).await;
+    let update = qualifying_update(base, &o).await;
+    let ix = execute_order_ix(base, &keeper.key(), order, &o, update, keeper.key() != o.owner);
+    send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap()
 }
 
 // --- venues -----------------------------------------------------------------------

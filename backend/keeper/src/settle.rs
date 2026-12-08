@@ -9,7 +9,7 @@
 //! - `sweep_insurance_excess` when insurance is above its target, or the
 //!   market is settled with no open positions (§10.1).
 
-use crate::ix::{self, KeeperResult, ERR_POOL_CASH_INSUFFICIENT};
+use crate::ix::{self, KeeperResult, ERR_POOL_CASH_INSUFFICIENT, ERR_POSITION_ALREADY_CLOSED};
 use crate::liquidator::{chain_now, fetch_lp_pool, fetch_open_positions, for_each_market};
 use crate::mirror::{in_profit_close_quiet, sweep_amount};
 use crate::state::{LpPoolData, MarketData, PositionData};
@@ -22,7 +22,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
-const POOL_CHECK_INTERVAL_SECS: u64 = 30;
+pub(crate) const POOL_CHECK_INTERVAL_SECS: u64 = 30;
 /// Periodic settle (§16.4: "or every 15 min").
 pub const SETTLE_PERIOD_SECS: i64 = 900;
 /// Periodic settles skip losses below $1 (not worth a transaction).
@@ -100,13 +100,36 @@ pub fn settled_close_order(m: &MarketData, pool: &LpPoolData, positions: &[(Pubk
     ps.iter().map(|x| (x.1, x.2)).collect()
 }
 
+/// What a refused `close_settled_position` means for the rest of the pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettledCloseFailure {
+    /// `PoolCashInsufficient`: settle the losers left and stop the pass;
+    /// every later winner would fail the same way.
+    CashShort,
+    /// `PositionAlreadyClosed`: the owner closed it since the scan.
+    Race,
+    /// Anything else: this position's own problem. The pass goes on, so
+    /// one refused position does not hold up every close after it.
+    Other,
+}
+
+pub fn classify_settled_close_failure(err: &str) -> SettledCloseFailure {
+    if ix::has_program_error(err, ERR_POOL_CASH_INSUFFICIENT) {
+        SettledCloseFailure::CashShort
+    } else if ix::has_program_error(err, ERR_POSITION_ALREADY_CLOSED) {
+        SettledCloseFailure::Race
+    } else {
+        SettledCloseFailure::Other
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Loop
 // ---------------------------------------------------------------------------
 
 pub async fn run_pool_keeper(client: Arc<RpcClient>, config: Arc<KeeperConfig>) {
     let every = crate::env_secs("KEEPER_POOL_CHECK_SECS", POOL_CHECK_INTERVAL_SECS);
-    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", 60);
+    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", crate::ERROR_BACKOFF_SECS);
     let settle_period = crate::env_secs("KEEPER_SETTLE_PERIOD_SECS", SETTLE_PERIOD_SECS as u64) as i64;
     info!("Pool keeper started (every {} s, periodic settle every {} s)", every, settle_period);
     let mut tick = interval(Duration::from_secs(every));
@@ -164,15 +187,17 @@ fn pool_market(
                 }
                 Err(e) => {
                     let e = e.to_string();
-                    if ix::has_program_error(&e, ERR_POOL_CASH_INSUFFICIENT) {
-                        // Should not happen once losers are closed; settle
-                        // any that are left and retry next pass
-                        warn!("{} close_settled_position {} short of cash; settling losers", commodity, position);
-                        sent += settle_losers(client, config, commodity, market_pda, &market, &pool, &positions, market.settlement_price, false);
-                    } else {
-                        error!("{} close_settled_position {} failed: {}", commodity, position, e);
+                    match classify_settled_close_failure(&e) {
+                        SettledCloseFailure::CashShort => {
+                            // Should not happen once losers are closed; settle
+                            // any that are left and retry next pass
+                            warn!("{} close_settled_position {} short of cash; settling losers", commodity, position);
+                            sent += settle_losers(client, config, commodity, market_pda, &market, &pool, &positions, market.settlement_price, false);
+                            break;
+                        }
+                        SettledCloseFailure::Race => info!("{} close_settled_position {} skipped: closed since the scan", commodity, position),
+                        SettledCloseFailure::Other => error!("{} close_settled_position {} failed: {}", commodity, position, e),
                     }
-                    break;
                 }
             }
         }
@@ -327,6 +352,18 @@ mod tests {
         // Settled before settled_at existed: no quiet time
         m.settled_at = 0;
         assert_eq!(settled_close_order(&m, &pool, &winners, 1_000).len(), 1);
+    }
+
+    /// One refused close does not stop the settled pass (it used to
+    /// `break` on any failure); only a cash shortfall does.
+    #[test]
+    fn a_refused_settled_close_does_not_stop_the_pass() {
+        let err = |code: u32| format!("Transaction simulation failed: Error processing Instruction 0: custom program error: {:#x}", code);
+        assert_eq!(classify_settled_close_failure(&err(ERR_POOL_CASH_INSUFFICIENT)), SettledCloseFailure::CashShort);
+        assert_eq!(classify_settled_close_failure(&err(ERR_POSITION_ALREADY_CLOSED)), SettledCloseFailure::Race);
+        // ClosePending (6101), MathOverflow, a transport error: this position only
+        assert_eq!(classify_settled_close_failure(&err(6101)), SettledCloseFailure::Other);
+        assert_eq!(classify_settled_close_failure("error sending request for url (http://127.0.0.1:8899/)"), SettledCloseFailure::Other);
     }
 
     /// With every loser closed, each winner's payout fits cash (the claim in

@@ -1,7 +1,8 @@
-// The perps-core pieces the lag watcher needs (docs/lp-pool.md D55), without
-// the Anchor client: the ProtocolConfig and Market fields it reads, and the
-// pause_market instruction. Offsets and discriminators are checked against
-// the committed IDL (frontend/src/idl/perps_core.json) by the self-test.
+// The perps-core pieces the lag watcher and the pusher need (docs/lp-pool.md
+// D55, D57 (2)), without the Anchor client: the ProtocolConfig and Market
+// fields they read, and the pause_market instruction. Offsets and
+// discriminators are checked against the committed IDL
+// (frontend/src/idl/perps_core.json) by the self-test.
 import { PublicKey, TransactionInstruction } from '@solana/web3.js';
 
 export const PERPS_CORE_PROGRAM_ID = new PublicKey('Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS');
@@ -20,9 +21,13 @@ export const MARKET_OFFSETS = {
   settlementPrice: 267,
   pythFeedId: 295,
   oracleProgram: 327,
+  liqMaxAgeSecs: 447,
 } as const;
 /** The account's length up to the last field read here. */
-export const MARKET_MIN_LEN = MARKET_OFFSETS.oracleProgram + 32;
+export const MARKET_MIN_LEN = MARKET_OFFSETS.liqMaxAgeSecs + 4;
+
+/** perps-core's `DEFAULT_LIQ_MAX_AGE_SECS` (state/market.rs, D57 (2)). */
+export const DEFAULT_LIQ_MAX_AGE_SECS = 15;
 
 export function configAddress(program = PERPS_CORE_PROGRAM_ID): PublicKey {
   return PublicKey.findProgramAddressSync([Buffer.from('config')], program)[0];
@@ -53,6 +58,8 @@ export interface MarketView {
   oracleProgram: PublicKey;
   isPaused: boolean;
   settled: boolean;
+  /** `Market::liq_max_age()`: the oldest pinned price liquidate and adl accept, 0 read as the default. */
+  liqMaxAgeSecs: number;
 }
 
 export function decodeMarket(data: Uint8Array): MarketView {
@@ -70,6 +77,7 @@ export function decodeMarket(data: Uint8Array): MarketView {
     oracleProgram: key(o.oracleProgram),
     isPaused: data[o.isPaused] !== 0,
     settled: view.getBigUint64(o.settlementPrice, true) !== 0n,
+    liqMaxAgeSecs: view.getUint32(o.liqMaxAgeSecs, true) || DEFAULT_LIQ_MAX_AGE_SECS,
   };
 }
 

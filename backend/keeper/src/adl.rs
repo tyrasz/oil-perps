@@ -12,8 +12,7 @@
 //! - `write_off_bad_debt` once a side's pending is `ADL_WRITE_OFF_SECS` old.
 
 use crate::ix::{self, KeeperResult};
-use crate::liquidator::{chain_now, fetch_lp_pool, fetch_open_positions, for_each_market};
-use crate::oracle::fetch_oracle_price;
+use crate::liquidator::{chain_now, classify_refusal, fetch_lp_pool, fetch_open_positions, for_each_market, liq_price_now, Refusal};
 use crate::mirror::{
     self, adl_plan, exposure_triggers, in_profit_close_quiet, net_after_close, pool_view, quote_profit, AdlPlan,
     ADL_MODE_DEFICIT, ADL_MODE_EXPOSURE,
@@ -27,7 +26,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
-const ADL_CHECK_INTERVAL_SECS: u64 = 10;
+pub(crate) const ADL_CHECK_INTERVAL_SECS: u64 = 10;
 /// ADLs per market per pass; state is re-read after each one, because each
 /// changes `B`, the pending and the targets.
 const MAX_ADL_STEPS: usize = 8;
@@ -230,7 +229,7 @@ pub fn may_sign_exposure(signer: &Pubkey, pool: &LpPoolData, admin: Option<&Pubk
 
 pub async fn run_adl_keeper(client: Arc<RpcClient>, config: Arc<KeeperConfig>) {
     let every = crate::env_secs("KEEPER_ADL_CHECK_SECS", ADL_CHECK_INTERVAL_SECS);
-    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", 60);
+    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", crate::ERROR_BACKOFF_SECS);
     info!("ADL keeper started (every {} s)", every);
     let mut tick = interval(Duration::from_secs(every));
     let mut consecutive_errors = 0;
@@ -257,15 +256,37 @@ pub async fn run_adl_keeper(client: Arc<RpcClient>, config: Arc<KeeperConfig>) {
     }
 }
 
-/// The price `adl` would use: settlement, or the oracle in session.
-pub fn mark_price(client: &RpcClient, m: &MarketData, now: i64) -> KeeperResult<Option<u64>> {
+/// The price `adl` would use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdlMark {
+    pub price: u64,
+    /// Unsettled: the publish time of the pinned update, which a
+    /// position's last fill must not postdate (D57 (2)). Settled: `None`,
+    /// the settlement price has neither bound.
+    pub publish_time: Option<i64>,
+}
+
+/// The price `adl` would use: the settlement price, or in session the
+/// pinned price under liquidation's bounds (`liq_price_now`: at most
+/// `liq_max_age_secs` old, with the landing guard), else `None`.
+pub fn mark_price(client: &RpcClient, m: &MarketData, commodity: &str, now: i64) -> KeeperResult<Option<AdlMark>> {
     if m.is_settled() {
-        return Ok(Some(m.settlement_price));
+        return Ok(Some(AdlMark { price: m.settlement_price, publish_time: None }));
     }
     if !m.is_in_session(now) {
         return Ok(None);
     }
-    Ok(Some(fetch_oracle_price(client, m, now)?))
+    Ok(liq_price_now(client, m, commodity, now)?.map(|p| AdlMark { price: p.price, publish_time: Some(p.publish_time) }))
+}
+
+/// The positions `adl` would accept `mark` for: on an unsettled market
+/// only those whose last fill is not newer than the pinned price
+/// (`OraclePriceBeforeFill`, D57 (2)); all of them once settled.
+pub fn adl_candidates(positions: Vec<(Pubkey, PositionData)>, mark: &AdlMark) -> Vec<(Pubkey, PositionData)> {
+    match mark.publish_time {
+        Some(t) => positions.into_iter().filter(|(_, p)| p.accepts_price_published_at(t)).collect(),
+        None => positions,
+    }
 }
 
 fn fetch_admin(client: &RpcClient, program_id: &Pubkey) -> Option<Pubkey> {
@@ -304,9 +325,10 @@ fn adl_market(client: &RpcClient, config: &KeeperConfig, commodity: &str, market
                 Err(e) => error!("{} write_off_bad_debt failed: {}", commodity, e),
             }
         }
-        let Some(mark) = mark_price(client, &market, now)? else {
+        let Some(adl_mark) = mark_price(client, &market, commodity, now)? else {
             break;
         };
+        let mark = adl_mark.price;
         // adl cranks funding before it plans (D40)
         let m = mirror::project_funding(&market, mark, now);
         // Mode 1 only on an unsettled market whose triggers hold (cheap: no
@@ -323,7 +345,7 @@ fn adl_market(client: &RpcClient, config: &KeeperConfig, commodity: &str, market
         if !pool.adl_required() && !exposure {
             break;
         }
-        let positions = fetch_open_positions(client, &program, &market_pda)?;
+        let positions = adl_candidates(fetch_open_positions(client, &program, &market_pda)?, &adl_mark);
         let mut action = pick_deficit_adl(&m, &pool, &positions, mark, now);
         if action.is_none() && exposure {
             action = pick_exposure_adl(&m, &pool, &positions, mark, now);
@@ -341,7 +363,12 @@ fn adl_market(client: &RpcClient, config: &KeeperConfig, commodity: &str, market
                 sent += 1;
             }
             Err(e) => {
-                error!("{} adl mode {} on {} failed: {}", commodity, a.mode, a.position, e);
+                let e = e.to_string();
+                match classify_refusal(&e) {
+                    Refusal::Race => info!("{} adl mode {} on {}: the position changed since the scan", commodity, a.mode, a.position),
+                    Refusal::Price => warn!("{} adl mode {} on {} refused on its price (stale, or older than its last fill): {}", commodity, a.mode, a.position, e),
+                    Refusal::Other => error!("{} adl mode {} on {} failed: {}", commodity, a.mode, a.position, e),
+                }
                 break;
             }
         }
@@ -448,6 +475,36 @@ mod tests {
         let mut p2 = pool;
         p2.pending_bad_debt_long = 0;
         assert!(pick_deficit_adl(&m, &p2, &positions, mark, 1 + ADL_FLOOR_DECAY_SECS).is_none());
+    }
+
+    /// D57 (2): on an unsettled market a winner whose last fill is newer
+    /// than the pinned price is not a candidate (the program would refuse
+    /// it, OraclePriceBeforeFill), so the next one is picked; once settled
+    /// the settlement price has no such bound.
+    #[test]
+    fn adl_skips_positions_filled_after_the_pinned_price() {
+        let (mut m, mut pool) = (market(), pool());
+        let a = open(&mut m, &mut pool, SIDE_SHORT, 100 * C6, 80 * C6, 1_000 * C6);
+        let b = open(&mut m, &mut pool, SIDE_SHORT, 100 * C6, 76 * C6, 3_000 * C6);
+        let _l = open(&mut m, &mut pool, SIDE_LONG, 200 * C6, 78 * C6, 3_000 * C6);
+        pool.pending_bad_debt_long = 50 * C6;
+        pool.pending_since_long = 1;
+        let (mark, now) = (70 * C6, 1 + ADL_FLOOR_DECAY_SECS);
+        // a outscores b (`deficit_adl_picks_the_highest_eligible_score`),
+        // but filled at an update published after the pinned one
+        let a = PositionData { last_fill_publish_time: now + 1, ..a };
+        let b = PositionData { last_fill_publish_time: now, ..b };
+        let all = keyed(&[a, b]);
+        let pinned = AdlMark { price: mark, publish_time: Some(now) };
+        let candidates = adl_candidates(all.clone(), &pinned);
+        assert_eq!(candidates.iter().map(|x| x.0).collect::<Vec<_>>(), vec![all[1].0]);
+        assert_eq!(pick_deficit_adl(&m, &pool, &candidates, mark, now).unwrap().position, all[1].0);
+        // At the fill's publish time a is back, and first
+        let later = AdlMark { price: mark, publish_time: Some(now + 1) };
+        assert_eq!(pick_deficit_adl(&m, &pool, &adl_candidates(all.clone(), &later), mark, now).unwrap().position, all[0].0);
+        // Settled: every position, at the settlement price
+        let settled = AdlMark { price: mark, publish_time: None };
+        assert_eq!(adl_candidates(all.clone(), &settled).len(), 2);
     }
 
     /// D25: a slice that raises |net| is sized within the net cap instead of

@@ -7,7 +7,7 @@ use crate::instructions::update_funding::crank_funding;
 use crate::events::{Adl, BadDebtWrittenOff, PositionPnlSettled};
 use crate::instructions::liquidate::{house_sub, oi_sub, slice_funding};
 use crate::instructions::settle_close::{check_close_caps, in_profit_close_quiet, slice_close_fee};
-use crate::oracle::read_price;
+use crate::oracle::{read_liq_price, read_price};
 use crate::pool_math;
 use crate::session;
 use crate::state::{
@@ -19,13 +19,23 @@ pub const ADL_MODE_DEFICIT: u8 = 0;
 pub const ADL_MODE_EXPOSURE: u8 = 1;
 
 /// Settled: the settlement price; otherwise in session and the oracle.
+/// `last_fill_publish_time` picks the read: `Some` (adl) is liquidation's
+/// `read_liq_price`, at most `liq_max_age_secs` old and not before the
+/// position's last fill (D57 (2)), since a self-signed mode-0 ADL is an
+/// exit at a price the signer chooses; `None` (settle_position_pnl) is
+/// `read_price`'s 60 s with no fill bound, as it moves a loss into cash and
+/// leaves equity and NAV unchanged whatever the price. Once settled
+/// neither bound applies.
 #[inline(never)]
-fn mark_price(m: &Market, feed: &AccountInfo, now: i64) -> Result<u64> {
+fn mark_price(m: &Market, feed: &AccountInfo, now: i64, last_fill_publish_time: Option<i64>) -> Result<u64> {
     if m.is_settled() {
         return Ok(m.settlement_price);
     }
     require!(m.is_in_session(now), PerpsError::MarketClosed);
-    read_price(feed, m, now)
+    match last_fill_publish_time {
+        Some(fill) => read_liq_price(feed, m, now, fill),
+        None => read_price(feed, m, now),
+    }
 }
 
 /// Seconds pending bad debt booked at the debt-weighted `since` (one side's
@@ -139,7 +149,7 @@ pub fn settle_position_pnl(ctx: Context<SettlePositionPnl>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let key = ctx.accounts.position.key();
     let a = &mut *ctx.accounts;
-    let mark = mark_price(&a.market, &a.pyth_price_feed, now)?;
+    let mark = mark_price(&a.market, &a.pyth_price_feed, now, None)?;
     let loss = settle_pnl(&a.market, &mut a.lp_pool, &mut a.position, mark, now)?;
     emit_event!(PositionPnlSettled { position: key, mark, loss, new_collateral: a.position.collateral });
     Ok(())
@@ -366,6 +376,11 @@ pub fn adl_apply(m: &mut Market, pool: &mut LpPool, v: &PoolView, position: &mut
     position.last_updated_at = now;
     if x == q {
         position.status = PositionStatus::Closed;
+        // Nothing is left for a pending close order to close: void it, as a
+        // full liquidation does (D57 (11)). A partial slice keeps it, so a
+        // self-signed mode-0 ADL of a dust slice cannot cancel the owner's
+        // own pending close before its deadline
+        position.close_order_nonce = 0;
         user.realized_pnl = user.realized_pnl.saturating_add(position.realized_pnl);
     } else {
         position.size = q - x;
@@ -387,7 +402,7 @@ pub fn adl(ctx: Context<AdlPosition>, mode: u8, size: u64) -> Result<()> {
         // 2. Settled markets allow deficit mode only
         require!(!a.market.is_settled(), PerpsError::MarketSettled);
     }
-    let mark = mark_price(&a.market, &a.pyth_price_feed, now)?;
+    let mark = mark_price(&a.market, &a.pyth_price_feed, now, Some(a.position.last_fill_publish_time))?;
     // Funding due is charged first (D40); a no-op once settled
     crank_funding(&mut a.market, mark, now);
 
@@ -946,6 +961,41 @@ mod tests {
         // 2 contracts at $50 = $100 left
         assert_eq!(adl_plan(&m, &pool, &v, &short, ADL_MODE_DEFICIT, 98 * C6, mark, now).unwrap().x, 98 * C6);
         assert_eq!(adl_plan(&m, &pool, &v, &short, ADL_MODE_DEFICIT, 98 * C6 + 1, mark, now).unwrap().x, 100 * C6);
+    }
+
+    /// D57 (11): an ADL slice leaves a pending close order in place (a dust
+    /// mode-0 slice the owner signs cannot cancel it); the ADL that closes
+    /// the rest voids it.
+    #[test]
+    fn only_a_full_adl_voids_a_pending_close() {
+        let (mut m, mut pool) = (market(), pool());
+        let mut user = UserAccount::default();
+        let mut short = open(&mut m, &mut pool, Side::Short, 100 * C6, 75 * C6, 1_500 * C6);
+        let _long = open(&mut m, &mut pool, Side::Long, 100 * C6, 75 * C6, 1_500 * C6);
+        short.close_order_nonce = 3;
+        pool.pending_bad_debt_long = 10_000 * C6;
+        pool.pending_since_long = 1;
+        let (mark, now) = (70 * C6, 1 + ADL_FLOOR_DECAY_SECS);
+        for (size, open_after, nonce) in [(1, true, 3), (10 * C6, true, 3), (0, false, 0)] {
+            let v = pool_view(&pool, &m, mark, now, 0).unwrap();
+            let plan = adl_plan(&m, &pool, &v, &short, ADL_MODE_DEFICIT, size, mark, now).unwrap();
+            adl_apply(&mut m, &mut pool, &v, &mut short, &mut user, &plan, now).unwrap();
+            assert_eq!((short.status == PositionStatus::Open, short.close_order_nonce), (open_after, nonce), "size {}", size);
+        }
+        // Exposure mode alike
+        let mut p1 = super::tests::pool();
+        p1.params.hard_net_bps = 1;
+        p1.params.k_net_bps = 1;
+        p1.params.adl_net_target_bps = 0;
+        let mut m = market();
+        let mut long = open(&mut m, &mut p1, Side::Long, 100 * C6, 75 * C6, 1_500 * C6);
+        long.close_order_nonce = 9;
+        for (size, open_after, nonce) in [(10 * C6, true, 9), (0, false, 0)] {
+            let v = pool_view(&p1, &m, 76 * C6, 1, 0).unwrap();
+            let plan = adl_plan(&m, &p1, &v, &long, ADL_MODE_EXPOSURE, size, 76 * C6, 1).unwrap();
+            adl_apply(&mut m, &mut p1, &v, &mut long, &mut user, &plan, 1).unwrap();
+            assert_eq!((long.status == PositionStatus::Open, long.close_order_nonce), (open_after, nonce), "size {}", size);
+        }
     }
 
     /// Mutation finding (§7.2 step 8): exposure mode closes only the side

@@ -327,6 +327,15 @@ fn house_opens_match_the_engine() {
         vesting(&mut st, &mut rng, now);
         // The model's open also gates, cranks and counts; run it on an always-open market at a fresh oracle
         st.m.last_funding_time = now;
+        // Sometimes pending orders hold reservations, which the open's caps
+        // count (cap option A, D57 (1))
+        if rng.gen_bool(0.3) {
+            st.m.pending_buy_size = rng.gen_range(0..5_000) * C6;
+            st.m.pending_sell_size = rng.gen_range(0..5_000) * C6;
+            st.m.pending_long_oi = st.m.pending_buy_size;
+            st.m.pending_short_oi = st.m.pending_sell_size;
+            u.pending_house_notional = rng.gen_range(0..300_000) * C6;
+        }
         let mut es = st.clone();
         let mut eu = u.clone();
         let before = snapshot(&es, &Position::default());
@@ -334,7 +343,9 @@ fn house_opens_match_the_engine() {
             side, size, leverage, acceptable_price, limit: CollateralLimit::Balance(eu.collateral_balance),
             open_fee_bps: es.pool.params.open_fee_bps, exposure_caps: true,
         };
-        let er = house_open_check(&es.m, &es.pool, eu.house_entry_notional, &req, oracle, oracle, now, now, now).and_then(|c| match c {
+        let house = eu.house_with_pending().unwrap();
+        let peak = perps_core::state::Peak::of(&es.pool);
+        let er = house_open_check(&es.m, &es.pool, &es.pool.params, house, &req, oracle, oracle, now, now, peak).and_then(|c| match c {
             Ok((q, v)) => {
                 perps_core::state::touch_peak(&mut es.pool, &v, now);
                 house_open_apply(&mut es.m, &mut es.pool, &mut eu, side, size, &q, DebitFrom::Balance)?;

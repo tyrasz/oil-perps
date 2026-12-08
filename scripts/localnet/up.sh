@@ -77,6 +77,12 @@ if [ "$PRICE_SOURCE" = pyth ]; then
   mkdir -p "$LOCALNET_DIR/keys"
   solana-keygen new --no-bip39-passphrase --silent --force -o "$LOCALNET_DIR/keys/pusher.json" > /dev/null
   solana -u "$RPC_URL" -k "$WALLET" transfer --allow-unfunded-recipient "$LOCALNET_DIR/keys/pusher.json" 100 > /dev/null
+  # The collateral mint's key, made here so the pusher and the monitor know
+  # the market's address before setup.ts creates it (setup's namedKey
+  # loads this file): both then check the market's own liq_max_age_secs
+  # (D57 (2)); the pusher skips the market until it exists
+  solana-keygen new --no-bip39-passphrase --silent --force -o "$LOCALNET_DIR/keys/usdc-mint.json" > /dev/null
+  COLLATERAL_MINT=$(solana-keygen pubkey "$LOCALNET_DIR/keys/usdc-mint.json")
   OIL_FEED_ID=$(node -e "console.log(require('fs').readFileSync('$ROOT/frontend/src/config/pythFeeds.ts','utf8').match(/OIL: '(?:0x)?([0-9a-f]{64})'/)[1])")
   # A local key, so the bearer-key path is exercised (Hermes' 401 included)
   HERMES_KEY=localnet-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
@@ -84,6 +90,7 @@ if [ "$PRICE_SOURCE" = pyth ]; then
     --guardians "$LOCALNET_DIR/pyth/guardians.json" --api-key "$HERMES_KEY" --port "$HERMES_PORT" --feed "$OIL_FEED_ID:75:-8"
   start pusher env -C "$PUSHER_DIR" PYTH_PROGRAMS=pro PYTH_API_KEY="$HERMES_KEY" HERMES_URLS="$MOCK_HERMES_URL" \
     RPC_URLS="$RPC_URL,http://localhost:$RPC_PORT" PUSHER_KEYPAIR="$LOCALNET_DIR/keys/pusher.json" MARKET_HOURS=test-hourly \
+    PERPS_COLLATERAL_MINT="$COLLATERAL_MINT" \
     POLL_MS="${PUSHER_POLL_MS:-500}" HEARTBEAT_SECS="${PUSHER_HEARTBEAT_SECS:-5}" METRICS_PORT="$PUSHER_METRICS_PORT" MIN_BALANCE_SOL=1 \
     node --import tsx src/main.ts OIL
 fi
@@ -91,9 +98,12 @@ fi
 ts scripts/localnet/src/setup.ts 2>&1 | tee "$LOGS/setup.log"
 
 if [ "$PRICE_SOURCE" = pyth ]; then
-  # Independent of the pusher: reads the pinned account only (once it exists)
+  # Independent of the pusher: reads the pinned account and the market.
+  # Its alarm line is the liquidation bound (D57 (2)): 15 s by default,
+  # lowered to the market's own liq_max_age_secs
   start monitor env -C "$PUSHER_DIR" PYTH_PROGRAMS=pro RPC_URLS="$RPC_URL" MARKET_HOURS=test-hourly \
-    MONITOR_MAX_AGE_SECS="${MONITOR_MAX_AGE_SECS:-20}" POLL_MS=2000 METRICS_PORT="$MONITOR_METRICS_PORT" \
+    MONITOR_MAX_AGE_SECS="${MONITOR_MAX_AGE_SECS:-15}" PERPS_COLLATERAL_MINT="$COLLATERAL_MINT" \
+    POLL_MS=2000 METRICS_PORT="$MONITOR_METRICS_PORT" \
     node --import tsx src/monitor.ts OIL
 fi
 

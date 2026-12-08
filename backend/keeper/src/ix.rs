@@ -29,9 +29,9 @@ pub const ERR_FUNDING_NOT_DUE: u32 = 6082;
 
 /// `PerpsError` codes of the delayed orders (docs/lp-pool.md D57), appended
 /// after `OracleChangeTimelocked` (6096) so every earlier code stays put.
-/// `error_codes_match_errors_rs` pins them against errors.rs. No keeper path
-/// matches on them yet; the liquidator's race check (`OraclePriceBeforeFill`)
-/// and the `cancel_expired` sweep will.
+/// `error_codes_match_errors_rs` pins them against errors.rs. The
+/// liquidator's refusal classifier matches `OraclePriceBeforeFill`; the
+/// `cancel_expired` sweep will match the others.
 #[allow(dead_code)]
 pub mod order_errors {
     pub const ERR_ORDER_NOT_READY: u32 = 6097;

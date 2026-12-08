@@ -375,6 +375,18 @@ pub fn pool_replace(pool: &mut LpPool, side: Side, old: (u64, u64, i64), new: (u
 /// `h` is `redeem_loss_haircut_bps`.
 #[inline(never)]
 pub fn pool_view(pool: &LpPool, market: &Market, mark: u64, now: i64, h: u16) -> Result<PoolView> {
+    pool_view_raw_at(pool, market, mark, now, h, pool.params.skew_scale, pool.params.max_impact_bps)
+}
+
+/// `pool_view` under the haircut and skew terms of `p` rather than the
+/// pool's own: an order's execution values the pool under the params it
+/// snapshotted at commit (`PendingOrder::fill_params`, D57 (13)).
+#[inline(never)]
+pub fn pool_view_with(pool: &LpPool, market: &Market, mark: u64, now: i64, p: &PoolParams) -> Result<PoolView> {
+    pool_view_raw_at(pool, market, mark, now, p.redeem_loss_haircut_bps, p.skew_scale, p.max_impact_bps)
+}
+
+fn pool_view_raw_at(pool: &LpPool, market: &Market, mark: u64, now: i64, h: u16, skew_scale: u64, max_impact_bps: u16) -> Result<PoolView> {
     let st = pool.state();
     pool_math::pool_view_raw(
         &st,
@@ -385,19 +397,48 @@ pub fn pool_view(pool: &LpPool, market: &Market, mark: u64, now: i64, h: u16) ->
         now,
         h,
         // A settled market closes at the settlement price, with no impact
-        if market.is_settled() { 0 } else { pool.params.skew_scale },
-        pool.params.max_impact_bps,
+        if market.is_settled() { 0 } else { skew_scale },
+        max_impact_bps,
     )
     .ok_or_else(|| error!(PerpsError::MathOverflow))
+}
+
+/// A drawdown peak (D12): the per-share mark NAV `nps`, set at `at`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peak {
+    pub nps: u64,
+    pub at: i64,
+}
+
+impl Peak {
+    /// The pool's stored peak, untouched.
+    pub fn of(pool: &LpPool) -> Peak {
+        Peak { nps: pool.nps_peak, at: pool.nps_peak_at }
+    }
+
+    /// The peak `touch_peak` at `now` with a valuation of `nps` leaves:
+    /// raised to it, or reset to it once `DD_WINDOW_SECS` old.
+    pub fn touched(self, nps: u64, now: i64) -> Peak {
+        if pool_math::peak_resets(nps, self.nps, self.at, now) {
+            Peak { nps, at: now }
+        } else {
+            self
+        }
+    }
+
+    /// The drawdown of `v` against this peak as touched at `now`
+    /// (`drawdown_at` on the pool's own peak).
+    pub fn drawdown_at(self, v: &PoolView, now: i64) -> u64 {
+        pool_math::drawdown_bps(v.nps, self.touched(v.nps, now).nps)
+    }
 }
 
 /// Raise the drawdown peak, or reset it once it is `DD_WINDOW_SECS` old.
 #[inline(never)]
 pub fn touch_peak(pool: &mut LpPool, v: &PoolView, now: i64) {
-    if pool_math::peak_resets(v.nps, pool.nps_peak, pool.nps_peak_at, now) {
-        pool.nps_peak = v.nps;
-        pool.nps_peak_at = now;
-    }
+    let p = Peak::of(pool).touched(v.nps, now);
+    pool.nps_peak = p.nps;
+    pool.nps_peak_at = p.at;
 }
 
 /// Drawdown against the peak as it stands after `touch_peak`: once the peak
@@ -412,8 +453,7 @@ pub fn drawdown_now(pool: &LpPool, v: &PoolView) -> u64 {
 /// the instruction that touches the peak at `now` sees. Equal whether or not
 /// that touch has already happened.
 pub fn drawdown_at(pool: &LpPool, v: &PoolView, now: i64) -> u64 {
-    let peak = if pool_math::peak_resets(v.nps, pool.nps_peak, pool.nps_peak_at, now) { v.nps } else { pool.nps_peak };
-    pool_math::drawdown_bps(v.nps, peak)
+    Peak::of(pool).drawdown_at(v, now)
 }
 
 // ---------------------------------------------------------------------------

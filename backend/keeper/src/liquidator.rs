@@ -1,6 +1,6 @@
 use crate::ix::{self, KeeperResult};
 use crate::mirror;
-use crate::oracle::fetch_oracle_price;
+use crate::oracle::{fetch_liq_price, OraclePrice, OracleRejection};
 use crate::state::decode_account;
 pub use crate::state::{anchor_discriminator, LpPoolData, MarketData, PositionData, STATUS_OPEN};
 use crate::{get_lp_pool_pda, get_market_pda, KeeperConfig};
@@ -14,7 +14,16 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::interval;
 use tracing::{info, error, warn, debug};
 
-const LIQUIDATION_CHECK_INTERVAL_SECS: u64 = 10;
+/// Well under the pusher's 5 s heartbeat (D56, D57 (2)), so passes do not
+/// phase-lock with the pushes and spend each cycle on a nearly stale price.
+pub(crate) const LIQUIDATION_CHECK_INTERVAL_SECS: u64 = 3;
+
+/// Seconds a liquidation decided at the chain's `now` may take to land:
+/// a pass skips a pinned price older than `liq_max_age_secs` minus this,
+/// which the program would refuse as stale by the time it executes. The
+/// pusher's heartbeat budget includes it (backend/pusher/src/policy.ts
+/// `KEEPER_LIQ_AGE_GUARD_SECS`, pinned to this line by its self-test).
+pub const LIQ_AGE_GUARD_SECS: i64 = 2;
 
 /// Liquidations sent in one pass at most (the rest wait for the next pass).
 pub const MAX_LIQUIDATIONS_PER_PASS: usize = 64;
@@ -42,7 +51,7 @@ pub fn clock_unix_timestamp(data: &[u8]) -> Option<i64> {
 
 pub async fn run_liquidation_keeper(client: Arc<RpcClient>, config: Arc<KeeperConfig>) {
     let every = crate::env_secs("KEEPER_LIQUIDATION_CHECK_SECS", LIQUIDATION_CHECK_INTERVAL_SECS);
-    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", 60);
+    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", crate::ERROR_BACKOFF_SECS);
     info!("Liquidation keeper started");
     info!("Checking for liquidatable positions every {} seconds", every);
 
@@ -176,17 +185,24 @@ async fn check_market(
         debug!("Market is outside trading hours, skipping liquidation check");
         return Ok(0);
     }
-    // Fetch oracle price
-    let oracle_price = fetch_oracle_price(client, &market_data, now)?;
-    debug!("Current oracle price: ${:.2}", oracle_price as f64 / 1_000_000.0);
+    // The pinned price liquidate reads (D57 (2)), or no pass on it
+    let Some(price) = liq_price_now(client, &market_data, commodity, now)? else {
+        return Ok(0);
+    };
+    let oracle_price = price.price;
+    debug!("Current oracle price: ${:.2} (published {})", oracle_price as f64 / 1_000_000.0, price.publish_time);
 
     // Find all open positions
     let open_positions = fetch_open_positions(client, &config.perps_program_id, &market_pda)?;
     debug!("Found {} open positions", open_positions.len());
+    let waiting = open_positions.iter().filter(|(_, p)| !p.accepts_price_published_at(price.publish_time)).count();
+    if waiting > 0 {
+        debug!("{} positions filled after the pinned price (published {}); they wait for a newer push", waiting, price.publish_time);
+    }
 
     // Worst first, all sent at once and confirmed together: after a reopen gap
     // owners race the keeper to close bankrupt positions
-    let mut candidates = liquidatable(&market_data, &open_positions, oracle_price, now);
+    let mut candidates = liquidatable(&market_data, &open_positions, price, now);
     if candidates.len() > MAX_LIQUIDATIONS_PER_PASS {
         warn!("{} liquidatable positions; sending the worst {} this pass", candidates.len(), MAX_LIQUIDATIONS_PER_PASS);
         candidates.truncate(MAX_LIQUIDATIONS_PER_PASS);
@@ -225,34 +241,110 @@ async fn check_market(
                 liquidated_count += 1;
                 info!("Liquidation successful for position {}: {}", position_address, sig);
             }
-            Err(e) if is_liquidation_race(&e.to_string()) => {
-                info!("Position {} was closed or recovered before its liquidation landed; skipped", position_address);
+            Err(e) => {
+                let e = e.to_string();
+                match classify_refusal(&e) {
+                    Refusal::Race => info!("Position {} was closed or recovered before its liquidation landed; skipped", position_address),
+                    Refusal::Price => warn!("Liquidation of {} refused on its price (stale, or older than its last fill); retried on a newer push: {}", position_address, e),
+                    Refusal::Other => error!("Failed to liquidate position {}: {}", position_address, e),
+                }
             }
-            Err(e) => error!("Failed to liquidate position {}: {}", position_address, e),
         }
     }
 
     Ok(liquidated_count)
 }
 
-/// A refusal that only means someone got there first: the owner (or another
-/// liquidator) closed the position, or a price move or margin top-up since
-/// the scan lifted it back over maintenance.
+/// The pinned price liquidate and adl would read at `now` (`fetch_liq_price`,
+/// D57 (2)), or `None`, with a warning, when it is too old to act on: older
+/// than `liq_max_age_secs` (StaleOraclePrice now), or so close to it that a
+/// transaction decided now lands on a stale price (`liq_price_usable`).
+/// Either way the pusher is behind; the next pass after a push acts.
+pub fn liq_price_now(client: &RpcClient, market: &MarketData, commodity: &str, now: i64) -> KeeperResult<Option<OraclePrice>> {
+    let price = match fetch_liq_price(client, market, now) {
+        Ok(p) => p,
+        Err(e) => match e.downcast_ref::<OracleRejection>() {
+            Some(r @ OracleRejection::Stale { .. }) => {
+                warn!("{}: no liquidation or ADL on the pinned price: {}", commodity, r);
+                return Ok(None);
+            }
+            _ => return Err(e),
+        },
+    };
+    if !liq_price_usable(price.publish_time, now, market.liq_max_age()) {
+        warn!(
+            "{}: pinned price published at {} is {} s old at {}: within {} s of liq_max_age ({} s), no liquidation or ADL this pass",
+            commodity,
+            price.publish_time,
+            now - price.publish_time,
+            now,
+            LIQ_AGE_GUARD_SECS,
+            market.liq_max_age()
+        );
+        return Ok(None);
+    }
+    Ok(Some(price))
+}
+
+/// Whether a pass may act on a pinned price published at `publish_time`:
+/// its age at `now` plus `LIQ_AGE_GUARD_SECS` of landing time is within
+/// `max_age` (the market's `liq_max_age()`). A price published ahead of the
+/// clock is young; `fetch_liq_price` has already refused one more than
+/// `MAX_FUTURE_PUBLISH_SECS` ahead.
+pub fn liq_price_usable(publish_time: i64, now: i64, max_age: u64) -> bool {
+    now.saturating_sub(publish_time).saturating_add(LIQ_AGE_GUARD_SECS) <= max_age as i64
+}
+
+/// What a refused liquidation or ADL means for the keeper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Someone got there first: the owner (or another liquidator) closed
+    /// the position, or a price move or margin top-up since the scan lifted
+    /// it back over maintenance (PositionAlreadyClosed, NotLiquidatable).
+    Race,
+    /// The price, not the position (D57 (2)): the pinned update aged past
+    /// `liq_max_age_secs` before the transaction landed (StaleOraclePrice),
+    /// or the position filled at a newer update than the pinned account
+    /// holds (OraclePriceBeforeFill). Transient: a later pass acts once the
+    /// pusher lands a newer update.
+    Price,
+    /// Anything else: a real failure.
+    Other,
+}
+
+pub fn classify_refusal(err: &str) -> Refusal {
+    if is_liquidation_race(err) {
+        Refusal::Race
+    } else if ix::has_program_error(err, crate::oracle::ERR_STALE_ORACLE_PRICE)
+        || ix::has_program_error(err, ix::order_errors::ERR_ORACLE_PRICE_BEFORE_FILL)
+    {
+        Refusal::Price
+    } else {
+        Refusal::Other
+    }
+}
+
+/// A refusal that only means someone got there first (`Refusal::Race`).
 pub fn is_liquidation_race(err: &str) -> bool {
     ix::has_program_error(err, ix::ERR_POSITION_ALREADY_CLOSED) || ix::has_program_error(err, ix::ERR_NOT_LIQUIDATABLE)
 }
 
-/// The positions `liquidate` accepts at `mark` and `now` (§6.1): equity on
-/// **mark** notional below the maintenance margin in force, with funding
-/// cranked first as the instruction does (D40).
-pub fn liquidatable(market: &MarketData, positions: &[(Pubkey, PositionData)], mark: u64, now: i64) -> Vec<(Pubkey, PositionData)> {
-    if market.is_settled() || !market.is_in_session(now) {
+/// The positions `liquidate` accepts on the pinned `price` at `now` (§6.1):
+/// equity on **mark** notional below the maintenance margin in force, with
+/// funding cranked first as the instruction does (D40). Under D57 (2) none
+/// while the price is too old to land (`liq_price_usable`), and never a
+/// position whose last fill is newer than the price
+/// (`accepts_price_published_at`).
+pub fn liquidatable(market: &MarketData, positions: &[(Pubkey, PositionData)], price: OraclePrice, now: i64) -> Vec<(Pubkey, PositionData)> {
+    if market.is_settled() || !market.is_in_session(now) || !liq_price_usable(price.publish_time, now, market.liq_max_age()) {
         return Vec::new();
     }
+    let mark = price.price;
     let m = mirror::project_funding(market, mark, now);
     let mmr = m.maintenance_margin_ratio_at(now);
     let mut out: Vec<(Pubkey, PositionData)> = positions
         .iter()
+        .filter(|(_, p)| p.accepts_price_published_at(price.publish_time))
         .filter(|(_, p)| p.is_liquidatable(mark, p.accrued_funding(m.cumulative_funding), mmr))
         .cloned()
         .collect();
@@ -366,6 +458,11 @@ fn calculate_margin_ratio(position: &PositionData, current_price: u64, cumulativ
 mod tests {
     use super::*;
     use crate::session;
+
+    /// The pinned price at `price`, published at `publish_time`.
+    fn at(price: u64, publish_time: i64) -> OraclePrice {
+        OraclePrice { price, publish_time }
+    }
 
     fn oil_long() -> PositionData {
         PositionData {
@@ -577,7 +674,7 @@ mod tests {
         let c = (Pubkey::new_from_array([3; 32]), long(100_000_000, 400_000_000));
         let d = (Pubkey::new_from_array([4; 32]), long(200_000_000, 900_000_000));
         let healthy = (Pubkey::new_from_array([5; 32]), long(100_000_000, 5_000_000_000));
-        let order: Vec<Pubkey> = liquidatable(&m, &[a.clone(), b.clone(), c.clone(), d.clone(), healthy], 70_000_000, 1_000).into_iter().map(|x| x.0).collect();
+        let order: Vec<Pubkey> = liquidatable(&m, &[a.clone(), b.clone(), c.clone(), d.clone(), healthy], at(70_000_000, 1_000), 1_000).into_iter().map(|x| x.0).collect();
         // −$300 first; the two −$100 ones larger notional first; +$100 last
         assert_eq!(order, vec![b.0, d.0, c.0, a.0]);
     }
@@ -586,10 +683,67 @@ mod tests {
     fn liquidation_races_are_not_errors() {
         assert!(is_liquidation_race("RPC response error -32002: Transaction simulation failed: Error processing Instruction 0: custom program error: 0x177c; 5 log messages"));
         assert!(is_liquidation_race("5Kx..: Error processing Instruction 0: custom program error: 0x1777"));
-        // MarketClosed (0x178b), StaleOraclePrice (0x1779) and transport errors are real failures
+        // MarketClosed (0x178b), StaleOraclePrice (0x1779) and transport errors are not races
         assert!(!is_liquidation_race("Error processing Instruction 0: custom program error: 0x178b"));
         assert!(!is_liquidation_race("Error processing Instruction 0: custom program error: 0x1779"));
         assert!(!is_liquidation_race("error sending request for url (http://127.0.0.1:8899/)"));
+    }
+
+    /// D57 (2): a refusal on the price (StaleOraclePrice 6009 = 0x1779,
+    /// OraclePriceBeforeFill 6108 = 0x17dc) is transient: the pusher's next
+    /// update lifts it. Races stay races; MarketClosed and transport errors
+    /// stay failures.
+    #[test]
+    fn price_refusals_are_transient() {
+        let err = |code: u32| format!("Transaction simulation failed: Error processing Instruction 0: custom program error: {:#x}", code);
+        assert_eq!(err(6108), "Transaction simulation failed: Error processing Instruction 0: custom program error: 0x17dc");
+        assert_eq!(classify_refusal(&err(6009)), Refusal::Price);
+        assert_eq!(classify_refusal(&err(6108)), Refusal::Price);
+        assert_eq!(classify_refusal("Program log: AnchorError occurred. Error Code: OraclePriceBeforeFill. Error Number: 6108. Error Message: x"), Refusal::Price);
+        assert_eq!(classify_refusal(&err(6012)), Refusal::Race);
+        assert_eq!(classify_refusal(&err(6007)), Refusal::Race);
+        assert_eq!(classify_refusal(&err(0x178b)), Refusal::Other);
+        assert_eq!(classify_refusal("error sending request for url (http://127.0.0.1:8899/)"), Refusal::Other);
+    }
+
+    /// D57 (2): a pass acts on a pinned price only while it is at least
+    /// `LIQ_AGE_GUARD_SECS` younger than `liq_max_age_secs`, and never on a
+    /// position whose last fill is newer than the price, however far
+    /// underwater; the rest keep their worst-first order.
+    #[test]
+    fn liquidatable_respects_last_fill_and_age_guard() {
+        let m = MarketData { maintenance_margin_ratio: 500, funding_interval: 3_600, last_funding_time: 1_000, ..Default::default() };
+        assert_eq!(m.liq_max_age(), 15);
+        let long = |collateral: u64, last_fill: i64| PositionData {
+            side: 0,
+            size: 100_000_000,
+            collateral,
+            entry_price: 75_000_000,
+            opened_price: 75_000_000,
+            last_fill_publish_time: last_fill,
+            ..Default::default()
+        };
+        // At $70: equity −$300, −$100, +$100 and −$200 (filled at 1_001)
+        let a = (Pubkey::new_from_array([1; 32]), long(200_000_000, 0));
+        let b = (Pubkey::new_from_array([2; 32]), long(400_000_000, 990));
+        let c = (Pubkey::new_from_array([3; 32]), long(600_000_000, 1_000));
+        let d = (Pubkey::new_from_array([4; 32]), long(300_000_000, 1_001));
+        let all = [a.clone(), b.clone(), c.clone(), d.clone()];
+        let keys = |price: OraclePrice, now: i64| liquidatable(&m, &all, price, now).into_iter().map(|x| x.0).collect::<Vec<_>>();
+        // Published at 1_000: d filled after it and waits; a, b, c in order
+        assert_eq!(keys(at(70_000_000, 1_000), 1_000), vec![a.0, b.0, c.0]);
+        // At the fill: d too, worst after a
+        assert_eq!(keys(at(70_000_000, 1_001), 1_001), vec![a.0, d.0, b.0, c.0]);
+        // 13 s old: 13 + 2 = 15 still lands; 14 s old does not, so no pass
+        assert_eq!(keys(at(70_000_000, 1_000), 1_013).len(), 3);
+        assert!(keys(at(70_000_000, 1_000), 1_014).is_empty());
+        // A market's own bound
+        let m30 = MarketData { liq_max_age_secs: 30, ..m.clone() };
+        assert_eq!(liquidatable(&m30, &all, at(70_000_000, 1_000), 1_028).len(), 3);
+        assert!(liquidatable(&m30, &all, at(70_000_000, 1_000), 1_029).is_empty());
+        // Published ahead of the clock (the program allows 60 s): young
+        assert!(liq_price_usable(1_060, 1_000, 15));
+        assert!(liq_price_usable(1_000, 1_013, 15) && !liq_price_usable(1_000, 1_014, 15));
     }
 
     #[test]
@@ -639,22 +793,25 @@ mod tests {
         let m = MarketData { maintenance_margin_ratio: 500, funding_interval: 3_600, last_funding_time: 1_000, ..Default::default() };
         let short = PositionData { side: 1, size: 100_000_000, collateral: 750_000_000, entry_price: 75_000_000, opened_price: 75_000_000, ..Default::default() };
         let positions = vec![(Pubkey::new_unique(), short.clone())];
+        // Published at the scan's clock
+        let fresh = |mark: u64, now: i64| at(mark, now);
         // $78.60: E = $390 < 5% of $7,860, though 5.2% of the entry notional
         assert!(calculate_margin_ratio(&short, 78_600_000, 0) > 500);
-        assert_eq!(liquidatable(&m, &positions, 78_600_000, 1_000).len(), 1);
-        assert!(liquidatable(&m, &positions, 78_500_000, 1_000).is_empty());
+        assert_eq!(liquidatable(&m, &positions, fresh(78_600_000, 1_000), 1_000).len(), 1);
+        assert!(liquidatable(&m, &positions, fresh(78_500_000, 1_000), 1_000).is_empty());
         // At $78.50 (E $400 vs $392.50) the periods the instruction cranks
         // first push it over. Shorts pay when net short: OI all short, rate
         // −100 (−0.01%) at $78.50 is $0.785 on 100 contracts per period: nine
         // periods leave $392.935, ten $392.15
         let m2 = MarketData { short_open_interest: 100_000_000, ..m.clone() };
-        assert!(liquidatable(&m2, &positions, 78_500_000, 1_000 + 9 * 3_600).is_empty());
-        assert_eq!(liquidatable(&m2, &positions, 78_500_000, 1_000 + 10 * 3_600).len(), 1);
+        let (t9, t10) = (1_000 + 9 * 3_600, 1_000 + 10 * 3_600);
+        assert!(liquidatable(&m2, &positions, fresh(78_500_000, t9), t9).is_empty());
+        assert_eq!(liquidatable(&m2, &positions, fresh(78_500_000, t10), t10).len(), 1);
         // Settled or closed: never
         let s = MarketData { settlement_price: 1, ..m.clone() };
-        assert!(liquidatable(&s, &positions, 78_600_000, 1_000).is_empty());
+        assert!(liquidatable(&s, &positions, fresh(78_600_000, 1_000), 1_000).is_empty());
         let closed = MarketData { session_schedule: session::SCHEDULE_CME_GLOBEX, ..m };
-        assert!(liquidatable(&closed, &positions, 78_600_000, 1_794_607_200).is_empty());
+        assert!(liquidatable(&closed, &positions, fresh(78_600_000, 1_794_607_200), 1_794_607_200).is_empty());
         assert_eq!(mark_margin_ratio(&short, 78_600_000, 0), 496);
     }
 }

@@ -21,10 +21,13 @@ pub struct AddMargin<'info> {
     )]
     pub market: Box<Account<'info, Market>>,
 
+    // An Opening position (an open order's, D57) holds nothing until its
+    // order fills: PositionNotOpen, not PositionAlreadyClosed
     #[account(
         mut,
         constraint = position.owner == owner.key() @ PerpsError::Unauthorized,
         constraint = position.market == market.key(),
+        constraint = position.status != PositionStatus::Opening @ PerpsError::PositionNotOpen,
         constraint = position.status == PositionStatus::Open @ PerpsError::PositionAlreadyClosed
     )]
     pub position: Box<Account<'info, Position>>,

@@ -38,14 +38,17 @@ pub fn open_claim(collateral: u64, r: i128, u: i128, cash: i128) -> i128 {
 }
 
 impl Sim {
-    /// Σ collateral_balance over every UserAccount the sim created (agents and keeper).
+    /// Σ (collateral_balance + reserved_collateral) over every UserAccount the
+    /// sim created (agents and keeper): what `LpPool.free_collateral` backs.
     pub async fn free_total(&mut self) -> i128 {
         let mut free = 0i128;
+        // Free collateral backs balances and order reserves alike (D57)
         for i in 0..self.agents.len() {
-            free += self.user_of(i).await.collateral_balance as i128;
+            let u = self.user_of(i).await;
+            free += u.collateral_balance as i128 + u.reserved_collateral as i128;
         }
         let keeper_user: UserAccount = load(self.chain.base(), self.keeper.user).await;
-        free + keeper_user.collateral_balance as i128
+        free + keeper_user.collateral_balance as i128 + keeper_user.reserved_collateral as i128
     }
 
     pub async fn check_invariants(&mut self, liquidation_failures: &LiquidationFailures) {

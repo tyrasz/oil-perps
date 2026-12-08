@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
 use crate::instructions::update_funding::crank_funding;
-use crate::oracle::read_price_max_age;
+use crate::oracle::read_price_at;
 use crate::state::{
     pool_add, venue_margin, within_adverse_bound, within_band, ExecutionSource, LpPool, Market, Position, ProtocolConfig,
     Side, UserAccount, Venue, VenueApproval, ROLE_MAKER, ROLE_TAKER, SIDE_LONG, SIDE_SHORT,
@@ -177,7 +177,9 @@ pub fn handler(ctx: Context<VenueFill>, params: VenueFillParams) -> Result<()> {
     let signers = a.taker.is_signer as u8 + a.maker.is_signer as u8;
     require!(signers >= a.venue.min_signers, PerpsError::MissingSigner);
 
-    let oracle = read_price_max_age(&a.pyth_price_feed, &a.market, now, a.venue.max_oracle_age_secs as u64)?;
+    // The venue's own age bound; the update's publish time is each leg's
+    // last fill, which a liquidation's price may not predate (D57 (2))
+    let (oracle, publish_time) = read_price_at(&a.pyth_price_feed, &a.market, now, a.venue.max_oracle_age_secs as u64)?;
     require!(within_band(params.price, oracle, a.venue.max_price_deviation_bps), PerpsError::FillPriceOutOfBand);
     // Funding due is charged before the legs take their basis (D40)
     crank_funding(&mut a.market, oracle, now);
@@ -205,15 +207,13 @@ pub fn handler(ctx: Context<VenueFill>, params: VenueFillParams) -> Result<()> {
     let market_key = a.market.key();
     let funding = a.market.cumulative_funding;
     pool_fill(&mut a.lp_pool, taker_side, params.size, params.price, funding, taker_collateral, maker_collateral)?;
-    // Fill publish time 0 (not recorded): read_price_max_age does not
-    // return it (docs/lp-pool.md D57)
     a.taker_position.init_open(
         a.taker.key(), market_key, taker_side, params.size, taker_collateral, params.price,
-        params.taker_leverage, funding, now, 0, ExecutionSource::Venue, taker_bump,
+        params.taker_leverage, funding, now, publish_time, ExecutionSource::Venue, taker_bump,
     );
     a.maker_position.init_open(
         a.maker.key(), market_key, maker_side, params.size, maker_collateral, params.price,
-        params.maker_leverage, funding, now, 0, ExecutionSource::Venue, maker_bump,
+        params.maker_leverage, funding, now, publish_time, ExecutionSource::Venue, maker_bump,
     );
 
     // Holds by construction of venue_margin; guards against future edits
@@ -223,8 +223,13 @@ pub fn handler(ctx: Context<VenueFill>, params: VenueFillParams) -> Result<()> {
         PerpsError::VenueMarginInvariant
     );
 
-    // market.total_positions is open_position's PDA nonce: leave it alone, or
-    // every open_position built before this fill landed would fail.
+    // market.total_positions is open_position's PDA nonce until that
+    // instruction is removed (D57 (12)): leave it alone, or every
+    // open_position built before this fill landed would fail. venue_fill
+    // leaves UserAccount.order_nonce alone too: it seeds the orders' PDAs,
+    // so a fill a trader is party to (a standing maker approval fills
+    // without its owner signing) cannot invalidate an order commit they
+    // built before it. UserAccount.total_positions is only a count.
     let market = &mut a.market;
     market.long_open_interest = market.long_open_interest.checked_add(params.size).ok_or(PerpsError::MathOverflow)?;
     market.short_open_interest = market.short_open_interest.checked_add(params.size).ok_or(PerpsError::MathOverflow)?;

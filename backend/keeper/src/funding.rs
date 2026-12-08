@@ -7,11 +7,13 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::interval;
 use tracing::{info, error, warn, debug};
 
-const FUNDING_CHECK_INTERVAL_SECS: u64 = 60; // Check every minute
+pub(crate) const FUNDING_CHECK_INTERVAL_SECS: u64 = 60; // Check every minute
+/// The funding loop's wait after a failed pass (KEEPER_ERROR_BACKOFF_SECS).
+pub(crate) const FUNDING_ERROR_BACKOFF_SECS: u64 = 300;
 
 pub async fn run_funding_keeper(client: Arc<RpcClient>, config: Arc<KeeperConfig>) {
     let every = crate::env_secs("KEEPER_FUNDING_CHECK_SECS", FUNDING_CHECK_INTERVAL_SECS);
-    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", 300);
+    let backoff = crate::env_secs("KEEPER_ERROR_BACKOFF_SECS", FUNDING_ERROR_BACKOFF_SECS);
     info!("Funding keeper started");
     info!("Checking for funding updates every {} seconds", every);
 

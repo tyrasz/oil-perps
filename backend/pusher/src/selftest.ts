@@ -2,19 +2,20 @@
 //   npx tsx src/selftest.ts
 import assert from 'assert';
 import * as http from 'http';
-import { DEFAULT_POLICY, backoffMs, checkPolicy, confRatioBps, decide, deviationBps, lagging, percentile, priorityFee, type Quote } from './policy';
+import { DEFAULT_POLICY, KEEPER_LIQ_AGE_GUARD_SECS, backoffMs, checkPolicy, clockUnixTimestamp, confRatioBps, decide, deviationBps, lagging, percentile, priorityFee, type Quote } from './policy';
 import { loadConfig } from './config';
+import { Pusher } from './main';
 import { HermesAuthError, HermesPool, HermesUnavailable } from './hermes';
 import { feedState, sessionOpen } from './hours';
-import { verdict } from './monitor';
+import { alarmLine, loadMonitorConfig, scan, verdict } from './monitor';
 import { Registry } from './metrics';
 import * as A from './mock/accumulator';
 import { MockHermes } from './mock/hermes';
 import * as fs from 'fs';
 import * as path from 'path';
-import { PublicKey } from '@solana/web3.js';
+import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js';
 import { LagTracker, checkWatchPolicy, DEFAULT_WATCH_POLICY } from './lag-watch';
-import { CONFIG_DISCRIMINATOR, CONFIG_OFFSETS, MARKET_DISCRIMINATOR, MARKET_OFFSETS, PAUSE_MARKET_DISCRIMINATOR, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, configAddress } from './perps';
+import { CONFIG_DISCRIMINATOR, CONFIG_OFFSETS, DEFAULT_LIQ_MAX_AGE_SECS, MARKET_DISCRIMINATOR, MARKET_OFFSETS, PAUSE_MARKET_DISCRIMINATOR, PERPS_CORE_PROGRAM_ID, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, configAddress } from './perps';
 import { loadWatchConfig, observe } from './watcher';
 import { writePriceUpdateV2 } from '../../../frontend/src/utils/oracleAccount';
 import { DEFAULT_MIN_DELAY_SECS, DEFAULT_PUBLISH_WINDOW_SECS, EXEC_GRACE_SECS, clockBehindFeed, execDeadline, executable, inOrderWindow, targetTime } from './timing';
@@ -120,6 +121,73 @@ test('monitor: alarms on stale in session, missing or unusable; never on a close
   assert.strictEqual(verdict(true, 1, 30, 'owned by X').state, 'bad');
 });
 
+test("monitor: alarms past the market's liq_max_age_secs (15 s by default), by the cluster clock read with the feeds", async () => {
+  // The default line is liquidation's default bound, not the 60 s read limit
+  const env = { PYTH_PROGRAMS: 'pro', MARKET_HOURS: 'always' };
+  assert.deepStrictEqual([loadMonitorConfig([], env).maxAgeSecs, loadMonitorConfig([], env).markets], [DEFAULT_LIQ_MAX_AGE_SECS, null]);
+  assert.strictEqual(DEFAULT_LIQ_MAX_AGE_SECS, 15);
+  assert.strictEqual(loadMonitorConfig([], { ...env, MONITOR_MAX_AGE_SECS: '10' }).maxAgeSecs, 10);
+  assert.throws(() => loadMonitorConfig([], { ...env, MONITOR_MAX_AGE_SECS: '60' }), /MONITOR_MAX_AGE_SECS/);
+  assert.throws(() => loadMonitorConfig([], { ...env, PERPS_COLLATERAL_MINT: 'x' }), /PERPS_COLLATERAL_MINT is not a public key/);
+  // A market's own bound lowers the line, never raises it
+  assert.deepStrictEqual([alarmLine(15, null), alarmLine(15, 10), alarmLine(15, 30), alarmLine(10, 30)], [15, 10, 15, 10]);
+
+  const cfg = loadMonitorConfig(['GOLD', 'OIL'], { ...env, PERPS_COLLATERAL_MINT: MINT.toBase58() });
+  assert.ok(cfg.markets!.mint.equals(MINT) && cfg.markets!.program.equals(PERPS_CORE_PROGRAM_ID));
+  const [gold, oil] = cfg.feeds;
+  // The cluster clock at C; wall time a second ahead, as measured (D57 (3))
+  const C = T;
+  const wall = C + 1;
+  let stored = C - 15;
+  let liq: number | null = 15;
+  let withClock = true;
+  let calls = 0;
+  const fake = {
+    getMultipleAccountsInfo: async (keys: PublicKey[]) => {
+      calls++;
+      // One call: the feeds, then their markets, then the Clock sysvar
+      assert.deepStrictEqual(keys.map((k) => k.toBase58()), [gold.account, oil.account, marketAddress(MINT, 'GOLD'), marketAddress(MINT, 'OIL'), SYSVAR_CLOCK_PUBKEY].map((k) => k.toBase58()));
+      return [
+        priceAccount(stored),
+        null,
+        liq === null ? null : { owner: PERPS_CORE_PROGRAM_ID, data: Buffer.from(marketBytes(false, 0n, liq)) },
+        null,
+        withClock ? { owner: SYSVAR_CLOCK_PUBKEY, data: Buffer.from(clockData(C)) } : null,
+      ];
+    },
+  };
+  const rpcs = { read: <R>(f: (c: never) => Promise<R>) => f(fake as never) };
+  const at = async () => {
+    const s = await scan(cfg, rpcs, wall);
+    return [s.clusterClock, s.readings.map((r) => [r.feed.commodity, r.verdict.state, r.verdict.ageSecs, r.maxAgeSecs, r.liqMaxAgeSecs])];
+  };
+  // 15 s by the cluster clock is still accepted (16 by wall time would alarm); OIL's account is missing
+  assert.deepStrictEqual(await at(), [true, [['GOLD', 'fresh', 15, 15, 15], ['OIL', 'missing', null, 15, null]]]);
+  stored = C - 16;
+  assert.deepStrictEqual((await at())[1], [['GOLD', 'stale', 16, 15, 15], ['OIL', 'missing', null, 15, null]]);
+  // The admin lowered GOLD's bound to 10: the line follows it
+  stored = C - 11;
+  liq = 10;
+  assert.deepStrictEqual((await at())[1], [['GOLD', 'stale', 11, 10, 10], ['OIL', 'missing', null, 15, null]]);
+  // No market read: the configured line
+  liq = null;
+  assert.deepStrictEqual((await at())[1], [['GOLD', 'fresh', 11, 15, null], ['OIL', 'missing', null, 15, null]]);
+  // No Clock sysvar in the read: wall time
+  withClock = false;
+  assert.deepStrictEqual(await at(), [false, [['GOLD', 'fresh', 12, 15, null], ['OIL', 'missing', null, 15, null]]]);
+  assert.strictEqual(calls, 5);
+  // Without a mint no market is read: the feeds and the clock only
+  const plain = loadMonitorConfig(['GOLD'], env);
+  const plainRpc = {
+    getMultipleAccountsInfo: async (keys: PublicKey[]) => {
+      assert.deepStrictEqual(keys.map((k) => k.toBase58()), [gold.account.toBase58(), SYSVAR_CLOCK_PUBKEY.toBase58()]);
+      return [priceAccount(C - 16), { owner: SYSVAR_CLOCK_PUBKEY, data: Buffer.from(clockData(C)) }];
+    },
+  };
+  const s = await scan(plain, { read: <R>(f: (c: never) => Promise<R>) => f(plainRpc as never) }, wall);
+  assert.deepStrictEqual(s.readings.map((r) => [r.verdict.state, r.verdict.ageSecs, r.maxAgeSecs]), [['stale', 16, 15]]);
+});
+
 test('metrics render in the Prometheus text format', () => {
   const r = new Registry();
   const g = r.gauge('x_age_seconds', 'age');
@@ -216,6 +284,177 @@ test('the policy stays inside §18 #21', () => {
   assert.throws(() => checkPolicy({ ...P, lagAlertBps: 5 }), /lag alert/);
 });
 
+// --- liquidation freshness (D57 (2)) ---
+
+test("heartbeat + push latency + the keeper's guard stays within liq_max_age_secs (15 s by default)", () => {
+  assert.strictEqual(DEFAULT_POLICY.pushLatencySecs, 3);
+  assert.strictEqual(KEEPER_LIQ_AGE_GUARD_SECS, 2);
+  checkPolicy(DEFAULT_POLICY, 15);
+  // 5 + 3 + 2 = 10: a market may lower the bound to 10 s, not 9
+  checkPolicy(P, 10);
+  assert.throws(
+    () => checkPolicy(P, 9, 'the GOLD market'),
+    /heartbeat 5 s \+ push latency 3 s \+ the keeper's 2 s landing guard: must stay within the GOLD market's liq_max_age_secs \(9 s\)/
+  );
+  // The heartbeat's maximum, 10 s, leaves up to 3 s of latency within 15 s.
+  // 10 + 4.9 passed the check without the guard, yet left the keeper idle
+  // once the price was 13 s old, until the next push landed at 14.9 s
+  checkPolicy({ ...P, heartbeatSecs: 10, pushLatencySecs: 3 }, 15);
+  assert.throws(() => checkPolicy({ ...P, heartbeatSecs: 10, pushLatencySecs: 3.1 }, 15), /landing guard/);
+  assert.throws(() => checkPolicy({ ...P, heartbeatSecs: 10, pushLatencySecs: 4.9 }, 15), /landing guard/);
+  assert.throws(() => checkPolicy({ ...P, pushLatencySecs: -1 }), /push latency/);
+  assert.throws(() => checkPolicy({ ...P, pushLatencySecs: 31 }), /push latency/);
+  // Every policy the check accepts leaves the keeper a pass at the oldest
+  // age a heartbeat push lands at, heartbeat + latency
+  // (liquidator.rs liq_price_usable: age + LIQ_AGE_GUARD_SECS <= max_age),
+  // and every one it refuses does not
+  const keeperUsable = (age: number, maxAge: number) => age + KEEPER_LIQ_AGE_GUARD_SECS <= maxAge;
+  for (let heartbeatSecs = 1; heartbeatSecs <= 10; heartbeatSecs++) {
+    for (let pushLatencySecs = 0; pushLatencySecs <= 6; pushLatencySecs += 0.5) {
+      for (let liq = 1; liq <= 60; liq++) {
+        let accepted = true;
+        try {
+          checkPolicy({ ...P, heartbeatSecs, pushLatencySecs }, liq);
+        } catch {
+          accepted = false;
+        }
+        assert.strictEqual(accepted, keeperUsable(heartbeatSecs + pushLatencySecs, liq), `heartbeat ${heartbeatSecs}, latency ${pushLatencySecs}, bound ${liq}`);
+      }
+    }
+  }
+  // Configuration: always against the default bound (exit 2), with or
+  // without the markets; a market's own bound is only ever an alarm
+  const env = { PYTH_PROGRAMS: 'pro', PYTH_API_KEY: 'k' };
+  assert.strictEqual(loadConfig([], env).markets, null);
+  assert.strictEqual(loadConfig([], env).policy.pushLatencySecs, 3);
+  for (const extra of [{}, { PERPS_COLLATERAL_MINT: MINT.toBase58() }]) {
+    assert.throws(() => loadConfig([], { ...env, ...extra, HEARTBEAT_SECS: '10', PUSH_LATENCY_SECS: '4' }), /a market at the default's liq_max_age_secs \(15 s\)/);
+    assert.strictEqual(loadConfig([], { ...env, ...extra, HEARTBEAT_SECS: '10', PUSH_LATENCY_SECS: '3' }).policy.heartbeatSecs, 10);
+  }
+  const withMarkets = loadConfig([], { ...env, PERPS_COLLATERAL_MINT: MINT.toBase58() });
+  assert.ok(withMarkets.markets!.mint.equals(MINT) && withMarkets.markets!.program.equals(PERPS_CORE_PROGRAM_ID));
+  assert.throws(() => loadConfig([], { ...env, PERPS_COLLATERAL_MINT: 'replace-with-the-markets-collateral-mint' }), /PERPS_COLLATERAL_MINT is not a public key/);
+});
+
+test("the keeper's landing guard and the default bound are the keeper's and perps-core's", () => {
+  const repo = path.join(__dirname, '../../..');
+  const keeper = fs.readFileSync(path.join(repo, 'backend/keeper/src/liquidator.rs'), 'utf8');
+  assert.match(keeper, new RegExp(`pub const LIQ_AGE_GUARD_SECS: i64 = ${KEEPER_LIQ_AGE_GUARD_SECS};`));
+  // The rule checkPolicy budgets for
+  assert.ok(keeper.includes('now.saturating_sub(publish_time).saturating_add(LIQ_AGE_GUARD_SECS) <= max_age as i64'));
+  const market = fs.readFileSync(path.join(repo, 'programs/perps-core/src/state/market.rs'), 'utf8');
+  assert.match(market, new RegExp(`pub const DEFAULT_LIQ_MAX_AGE_SECS: u32 = ${DEFAULT_LIQ_MAX_AGE_SECS};`));
+});
+
+test('age is measured with the cluster clock, read in the same call as the feeds', () => {
+  // The Clock sysvar: slot, epoch_start_timestamp, epoch, leader_schedule_epoch, unix_timestamp
+  const clock = new Uint8Array(40);
+  const v = new DataView(clock.buffer);
+  v.setBigUint64(0, 123_456n, true);
+  v.setBigInt64(8, BigInt(T - 86_400), true);
+  v.setBigInt64(32, BigInt(T - 1), true);
+  assert.strictEqual(clockUnixTimestamp(clock), T - 1);
+  assert.strictEqual(clockUnixTimestamp(clock.slice(0, 39)), null);
+  // The heartbeat is due by the cluster clock: 5 s by wall time is 4 s on a clock a second behind
+  const stored = q(3_623_512n, T - 5);
+  assert.strictEqual(decide(stored, q(3_623_600n, T), clockUnixTimestamp(clock)!, P).push, false);
+  assert.strictEqual(decide(stored, q(3_623_600n, T), T, P).push, true);
+});
+
+/** Runs `f` with the JSON log lines (src/log.ts) captured instead of printed. */
+async function captureLogs<R>(f: () => Promise<R>): Promise<{ value: R; logs: Record<string, unknown>[] }> {
+  const logs: Record<string, unknown>[] = [];
+  const print = console.log;
+  console.log = (line: unknown) => {
+    try {
+      logs.push(JSON.parse(String(line)));
+    } catch {
+      print(line);
+    }
+  };
+  try {
+    return { value: await f(), logs };
+  } finally {
+    console.log = print;
+  }
+}
+
+/** Replaces the pusher's RPCs with `fake` (a Connection's getMultipleAccountsInfo). */
+function fakeRpcs(pusher: Pusher, fake: { getMultipleAccountsInfo: (keys: PublicKey[]) => Promise<unknown[]> }): void {
+  (pusher as unknown as { rpcs: { read: (f: (c: unknown) => Promise<unknown>) => Promise<unknown> } }).rpcs = { read: (f) => f(fake) };
+}
+
+test('a market whose liq_max_age_secs the policy cannot keep is an alarm at start, and the pusher keeps pushing (no exit 2)', () =>
+  withMock(async (url, mock) => {
+    // A pusher restarted after the admin lowered GOLD's bound to 9 s (5 + 3 + 2 = 10 > 9)
+    const cfg = loadConfig(['--dry-run', '--once', 'GOLD'], { PYTH_PROGRAMS: 'pro', PYTH_API_KEY: 'good', HERMES_URLS: url, MARKET_HOURS: 'always', PERPS_COLLATERAL_MINT: MINT.toBase58() });
+    const pusher = new Pusher(cfg);
+    const [gold] = pusher.feeds;
+    const published = mock.feeds.get(XAU)!.publishTime;
+    const keys: string[][] = [];
+    fakeRpcs(pusher, {
+      getMultipleAccountsInfo: async (ks: PublicKey[]) => {
+        keys.push(ks.map((k) => k.toBase58()));
+        return ks.map((k) => {
+          if (k.equals(marketAddress(MINT, 'GOLD'))) return { owner: PERPS_CORE_PROGRAM_ID, data: Buffer.from(marketBytes(false, 0n, 9)) };
+          // The account holds Hermes' latest: nothing to push this pass
+          if (k.equals(gold.account)) return priceAccount(published);
+          if (k.equals(SYSVAR_CLOCK_PUBKEY)) return { owner: SYSVAR_CLOCK_PUBKEY, data: Buffer.from(clockData(published + 2)) };
+          return null;
+        });
+      },
+    });
+    const { value: failed, logs } = await captureLogs(() => pusher.run());
+    // The pass ran to the end: the markets, then the feed and the clock, then the decision
+    assert.strictEqual(failed, false);
+    assert.deepStrictEqual(keys, [[marketAddress(MINT, 'GOLD').toBase58()], [gold.account.toBase58(), SYSVAR_CLOCK_PUBKEY.toBase58()]]);
+    assert.strictEqual(pusher.rt.get('GOLD')!.onchainAge, 2);
+    assert.ok(pusher.health().tickAgeSecs !== null);
+    const events = logs.map((l) => l.event);
+    assert.ok(!events.includes('fatal'), JSON.stringify(logs));
+    assert.deepStrictEqual(events.slice(-1), ['stop']);
+    const alarm = logs.find((l) => l.event === 'liqAgeTooShort')!;
+    assert.deepStrictEqual([alarm.level, alarm.commodity, alarm.liqMaxAgeSecs], ['alarm', 'GOLD', 9]);
+    assert.match(String(alarm.message), /must stay within the GOLD market's liq_max_age_secs \(9 s\)/);
+    assert.deepStrictEqual([pusher.rt.get('GOLD')!.liqAgeAlarmed, (pusher.health().feeds as Record<string, { liqAgeTooShort: boolean }>).GOLD.liqAgeTooShort], [true, true]);
+    assert.ok(pusher.m.reg.render().includes('pusher_market_liq_age_too_short{feed="GOLD"} 1'));
+  }));
+
+test('the markets are re-read every minute: the alarm starts and ends with the bound, a market not created yet is skipped', async () => {
+  const cfg = loadConfig(['--dry-run', 'GOLD', 'OIL'], { PYTH_PROGRAMS: 'pro', PERPS_COLLATERAL_MINT: MINT.toBase58() });
+  const pusher = new Pusher(cfg);
+  // GOLD's market at `liq` (0 = a Default-built 0, read as 15); OIL's not created yet
+  let liq = 0;
+  let reads = 0;
+  fakeRpcs(pusher, {
+    getMultipleAccountsInfo: async (keys: PublicKey[]) => {
+      reads++;
+      assert.ok(keys[0].equals(marketAddress(MINT, 'GOLD')) && keys[1].equals(marketAddress(MINT, 'OIL')));
+      return [{ owner: PERPS_CORE_PROGRAM_ID, data: Buffer.from(marketBytes(false, 0n, liq)) }, null];
+    },
+  });
+  const gold = () => [pusher.rt.get('GOLD')!.liqMaxAgeSecs, pusher.rt.get('GOLD')!.liqAgeAlarmed];
+  const events = async (f: () => Promise<void>) => (await captureLogs(f)).logs.map((l) => [l.event, l.liqMaxAgeSecs]);
+  assert.deepStrictEqual(await events(() => pusher.checkMarkets()), []);
+  assert.deepStrictEqual(gold(), [15, false]);
+  assert.strictEqual(pusher.rt.get('OIL')!.liqMaxAgeSecs, null);
+  // Re-read at most once a minute, unless forced
+  liq = 9;
+  const before = reads;
+  await pusher.checkMarkets();
+  assert.deepStrictEqual([reads, gold()], [before, [15, false]]);
+  (pusher as unknown as { lastMarketCheck: number }).lastMarketCheck = 0;
+  assert.deepStrictEqual(await events(() => pusher.checkMarkets()), [['liqAgeTooShort', 9]]);
+  assert.deepStrictEqual([reads, gold()], [before + 1, [9, true]]);
+  assert.strictEqual((pusher.health().feeds as Record<string, { liqMaxAgeSecs: number | null }>).GOLD.liqMaxAgeSecs, 9);
+  // Logged when it starts and when it ends, not every read
+  assert.deepStrictEqual(await events(() => pusher.checkMarkets(true)), []);
+  liq = 10;
+  assert.deepStrictEqual(await events(() => pusher.checkMarkets(true)), [['liqAgeOk', 10]]);
+  assert.deepStrictEqual(gold(), [10, false]);
+  assert.ok(pusher.m.reg.render().includes('pusher_market_liq_age_too_short{feed="GOLD"} 0'));
+});
+
 test('configuration: program pair and API key required, commodities from the feed table', () => {
   const env = { PYTH_PROGRAMS: 'pro', PYTH_API_KEY: 'k' };
   assert.throws(() => loadConfig([], { PYTH_API_KEY: 'k' }), /PYTH_PROGRAMS/);
@@ -292,7 +531,7 @@ test('account offsets and discriminators match the committed IDL', () => {
   const m = offsetsOf('Market');
   assert.deepStrictEqual(MARKET_OFFSETS, {
     collateralMint: m.collateral_mint, pythPriceFeed: m.pyth_price_feed, commodity: m.commodity, isPaused: m.is_paused,
-    settlementPrice: m.settlement_price, pythFeedId: m.pyth_feed_id, oracleProgram: m.oracle_program,
+    settlementPrice: m.settlement_price, pythFeedId: m.pyth_feed_id, oracleProgram: m.oracle_program, liqMaxAgeSecs: m.liq_max_age_secs,
   });
   const c = offsetsOf('ProtocolConfig');
   assert.deepStrictEqual(CONFIG_OFFSETS, { admin: c.admin, guardian: c.guardian });
@@ -310,8 +549,9 @@ const XAU = '765d2ba906dbc32ca17cc11f5310a89e9ee1f6420508c63861f2f8ba4ee34bb2';
 const RECEIVER = new PublicKey('rec2HHDDnjLfj4kE7VyEtFA1HPGQLK33259532cRyHp');
 const FEED = new PublicKey('csXV1aFF7uAfTHYWx6dDj718hnf7dUDU8v54dubib17');
 const MINT = new PublicKey('4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU');
-function marketBytes(paused: boolean, settlement = 0n): Uint8Array {
-  const d = new Uint8Array(434);
+function marketBytes(paused: boolean, settlement = 0n, liqMaxAgeSecs = 15): Uint8Array {
+  // Market::LEN
+  const d = new Uint8Array(524);
   d.set(MARKET_DISCRIMINATOR, 0);
   d.set(MINT.toBytes(), MARKET_OFFSETS.collateralMint);
   d.set(FEED.toBytes(), MARKET_OFFSETS.pythPriceFeed);
@@ -320,7 +560,26 @@ function marketBytes(paused: boolean, settlement = 0n): Uint8Array {
   new DataView(d.buffer).setBigUint64(MARKET_OFFSETS.settlementPrice, settlement, true);
   d.set(Buffer.from(XAU, 'hex'), MARKET_OFFSETS.pythFeedId);
   d.set(RECEIVER.toBytes(), MARKET_OFFSETS.oracleProgram);
+  new DataView(d.buffer).setUint32(MARKET_OFFSETS.liqMaxAgeSecs, liqMaxAgeSecs, true);
   return d;
+}
+
+/** The Clock sysvar's data with `unixTimestamp` (slot, epoch_start_timestamp, epoch, leader_schedule_epoch, unix_timestamp). */
+function clockData(unixTimestamp: number): Uint8Array {
+  const d = new Uint8Array(40);
+  new DataView(d.buffer).setBigInt64(32, BigInt(unixTimestamp), true);
+  return d;
+}
+
+/** GOLD's pinned account (owner the pro Receiver), published at `publishTime`. */
+function priceAccount(publishTime: number) {
+  return {
+    owner: RECEIVER,
+    data: writePriceUpdateV2({
+      writeAuthority: FEED.toBytes(), feedId: Buffer.from(XAU, 'hex'), price: 4_200_500n, conf: 263n, exponent: -3,
+      publishTime: BigInt(publishTime), prevPublishTime: BigInt(publishTime - 1), emaPrice: 4_200_500n, emaConf: 0n, postedSlot: 1n,
+    }),
+  };
 }
 
 test('decodes the market and config fields, and refuses other accounts', () => {
@@ -330,6 +589,9 @@ test('decodes the market and config fields, and refuses other accounts', () => {
   assert.strictEqual(Buffer.from(v.pythFeedId).toString('hex'), XAU);
   assert.deepStrictEqual([v.isPaused, v.settled], [false, false]);
   assert.deepStrictEqual([decodeMarket(marketBytes(true)).isPaused, decodeMarket(marketBytes(false, 3_600_000_000n)).settled], [true, true]);
+  // liq_max_age_secs, 0 read as the default (Market::liq_max_age())
+  assert.deepStrictEqual([v.liqMaxAgeSecs, decodeMarket(marketBytes(false, 0n, 30)).liqMaxAgeSecs, decodeMarket(marketBytes(false, 0n, 0)).liqMaxAgeSecs], [15, 30, 15]);
+  assert.throws(() => decodeMarket(marketBytes(false).slice(0, 450)), /not a perps-core Market/);
   const bad = marketBytes(false);
   bad[0] ^= 1;
   assert.throws(() => decodeMarket(bad), /not a perps-core Market/);

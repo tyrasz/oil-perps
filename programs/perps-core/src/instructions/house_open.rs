@@ -7,19 +7,25 @@
 //! = now; an order's execution runs the check at its target time t* and
 //! classifies a miss before it writes anything.
 //!
-//! Three times: the rule time (t*) values the pool (pool_view's vesting
-//! term); the margin time sets the initial margin in force (the market's
-//! pre-close window); the clock is when the drawdown peak is touched.
-//! touch_peak itself, a forward-only bookkeeping write, is the caller's,
-//! before or after the check: the check reads the drawdown as it stands
-//! after the touch either way (`drawdown_at`).
+//! Two times: the rule time (t*) values the pool (pool_view's vesting
+//! term) and is when the drawdown peak the check is given is touched; the
+//! margin time sets the initial margin in force (the market's pre-close
+//! window). touch_peak itself, a forward-only bookkeeping write, is the
+//! caller's, before or after the check: given the pool's own peak, the
+//! check reads the drawdown as it stands after the touch either way
+//! (`Peak::drawdown_at`).
+//!
+//! The terms: the params the open is decided under and the peak are
+//! arguments. open_position passes the pool's; an order's execution passes
+//! what its commit snapshotted (`PendingOrder::fill_params`, `peak`, D57
+//! (13)), so nothing applied or touched after the commit moves its fill.
 
 use anchor_lang::prelude::*;
 use crate::errors::PerpsError;
 use crate::pool_math;
 use crate::state::{
-    distribute_fee, drawdown_at, pool_add, pool_view, touch_peak, venue_margin, LpPool, Market, PoolParams, PoolView, Side,
-    UserAccount,
+    distribute_fee, drawdown_at, pool_add, pool_view_with, touch_peak, venue_margin, LpPool, Market, Peak, PoolParams, PoolView,
+    Side, UserAccount,
 };
 
 /// What the house quotes for an open: the execution price, the margin to post
@@ -162,9 +168,11 @@ pub struct OpenRequest {
     /// The open fee rate: the pool's for open_position, the commit-time
     /// snapshot for an order (`PendingOrder.open_fee_bps`).
     pub open_fee_bps: u16,
-    /// Whether the net, weekend and per-account caps are checked here, as
-    /// open_position does. An order checks those at commit against its
-    /// reservations, and at execution only the two freezes (D57 (1)).
+    /// Whether the gross OI cap and the net, weekend and per-account caps
+    /// are checked here, as open_position does, and on cap option A's worst
+    /// case (`open_caps`). An order checks those at commit against its
+    /// reservations, and at execution only the two freezes, on the real net
+    /// (D57 (1)).
     pub exposure_caps: bool,
 }
 
@@ -262,21 +270,45 @@ pub fn house_quote(m: &Market, pool: &LpPool, side: Side, size: u64, leverage: u
     quote_open(m, &pool.params, &req, oracle, oracle, now)?.map_err(|x| error!(x.to_error()))
 }
 
+/// Cap option A's worst case for an open on `side` (D57 (1)): the pool's
+/// `net` as if every pending order on that side filled and none on the
+/// other, `net + pending_buy_size` for a long and `net − pending_sell_size`
+/// for a short.
+pub fn reserved_net(m: &Market, side: Side, net: i128) -> Result<i128> {
+    match side {
+        Side::Long => net.checked_add(m.pending_buy_size as i128),
+        Side::Short => net.checked_sub(m.pending_sell_size as i128),
+    }
+    .ok_or_else(|| error!(PerpsError::MathOverflow))
+}
+
 /// §4.4 steps 7–8 as a typed outcome: the pool's caps on a house open, at
-/// the oracle. Net-raising opens must clear the bad-debt and drawdown
-/// freezes (`drawdown` as it stands after the peak touch, `drawdown_at`),
-/// then the net cap and (with the weekend bound on, D43) the weekend cap,
-/// all against `capNAV`; the weekend cap's `capNAV` is net of the trade's
-/// own skew-premium shortfall at `exec` (`premium_shortfall`), so
-/// `G·net_notional ≤ α·B` holds after the open too. Every open must fit the
-/// per-account cap on `opened_notional`. With `exposure` false only the two
-/// freezes are checked (`OpenRequest::exposure_caps`). The outer error is
-/// arithmetic overflow only.
+/// the oracle, under the params `p`. Net-raising opens must clear the
+/// bad-debt and drawdown freezes (`drawdown` as it stands after the peak
+/// touch, `Peak::drawdown_at`), then the net cap and (with the weekend bound
+/// on, D43) the weekend cap, all against `capNAV`; the weekend cap's
+/// `capNAV` is net of the trade's own skew-premium shortfall at `exec`
+/// (`premium_shortfall`), so `G·net_notional ≤ α·B` holds after the open
+/// too. Every open must fit the per-account cap on `opened_notional`.
+///
+/// With `exposure`, every cap and the freezes are judged on cap option A's
+/// worst case (D57 (1)): the net with the pending orders on the open's side
+/// filled (`reserved_net`), and `house_entry_notional` must count the
+/// account's pending bounds (`UserAccount::house_with_pending`). An
+/// immediate open (open_position) and a commit therefore never take the
+/// headroom a pending order reserved, and that order's fill needs no cap
+/// re-check. For the freezes the worst case is stricter than needed (each
+/// pending order re-checks them at its execution); it keeps an immediate
+/// open judged exactly as a commit at the same price would be. With
+/// `exposure` false only the two freezes are checked, on the real net
+/// (`OpenRequest::exposure_caps`). The outer error is arithmetic overflow
+/// only.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn open_caps(
     m: &Market,
     pool: &LpPool,
+    p: &PoolParams,
     v: &PoolView,
     side: Side,
     size: u64,
@@ -287,12 +319,13 @@ pub fn open_caps(
     drawdown: u64,
     exposure: bool,
 ) -> Result<core::result::Result<(), OpenMiss>> {
-    let p = &pool.params;
+    let net = if exposure { reserved_net(m, side, v.net)? } else { v.net };
     let after = match side {
-        Side::Long => v.net + size as i128,
-        Side::Short => v.net - size as i128,
-    };
-    if after.unsigned_abs() > v.net.unsigned_abs() {
+        Side::Long => net.checked_add(size as i128),
+        Side::Short => net.checked_sub(size as i128),
+    }
+    .ok_or(PerpsError::MathOverflow)?;
+    if after.unsigned_abs() > net.unsigned_abs() {
         if pool.adl_required() {
             return Ok(Err(OpenMiss::AdlPending));
         }
@@ -313,7 +346,7 @@ pub fn open_caps(
         // rise after the params were applied, and net opened before W is
         // the net carried into the close
         if p.weekend_bound_on() {
-            let short = pool_math::premium_shortfall(v.net, after, oracle, exec, size, p.skew_scale, p.max_impact_bps)
+            let short = pool_math::premium_shortfall(net, after, oracle, exec, size, p.skew_scale, p.max_impact_bps)
                 .ok_or(PerpsError::MathOverflow)?;
             if !pool_math::weekend_cap_ok(nn, p.g_bps(m), p.weekend_lp_loss_bps, v.cap_nav.saturating_sub(short)) {
                 return Ok(Err(OpenMiss::WeekendCap));
@@ -327,51 +360,62 @@ pub fn open_caps(
 }
 
 /// `open_caps` on a view whose peak has been touched, every cap on, as an
-/// error.
+/// error; `house_entry_notional` counts the account's pending bounds.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn check_open_caps(m: &Market, pool: &LpPool, v: &PoolView, side: Side, size: u64, oracle: u64, exec: u64, house_entry_notional: u64, opened_notional: u64) -> Result<()> {
     let drawdown = crate::state::drawdown_now(pool, v);
-    open_caps(m, pool, v, side, size, oracle, exec, house_entry_notional, opened_notional, drawdown, true)?.map_err(|x| error!(x.to_error()))
+    open_caps(m, pool, &pool.params, v, side, size, oracle, exec, house_entry_notional, opened_notional, drawdown, true)?
+        .map_err(|x| error!(x.to_error()))
 }
 
 /// §4.4 steps 3–8, decided from `&` state in open_position's order: the
-/// gross OI cap and LPs (D11), the quote (`quote_open`), the collateral
-/// limit, then the pool's caps (`open_caps`) on the valuation at `mid` and
-/// `rule_time`, with the drawdown as touch_peak at `clock` leaves it. On a
-/// fill, returns the quote and that valuation; on a miss, the reason. The
-/// outer error is arithmetic overflow, or an order's fee above the fee its
-/// commit reserved (`CollateralLimit::MaxMargin`, BucketUnderflow), an
-/// invariant violation rather than a miss the trader pays for. The
-/// price-free gates (`open_gates`), the oracle and the funding crank come
-/// before it.
+/// gross OI cap (with `exposure_caps`) and LPs (D11), the quote
+/// (`quote_open`), the collateral limit, then the pool's caps (`open_caps`)
+/// on the valuation at `mid` and `rule_time`, with the drawdown against
+/// `peak` as touch_peak at `rule_time` would leave it. `p` is the params
+/// the open is decided under (the skew pricing, the freeze line and the
+/// caps; `req.open_fee_bps` is the fee) and `peak` the drawdown peak: the
+/// pool's own for open_position, an order's commit-time snapshot at its
+/// execution (D57 (13)). `house` is the account's house notional, with its
+/// pending orders' bounds when `exposure_caps` is on
+/// (`UserAccount::house_with_pending`). On a fill, returns the quote and
+/// that valuation; on a miss, the reason. The outer error is arithmetic
+/// overflow, or an order's fee above the fee its commit reserved
+/// (`CollateralLimit::MaxMargin`, BucketUnderflow), an invariant violation
+/// rather than a miss the trader pays for. The price-free gates
+/// (`open_gates`), the oracle and the funding crank come before it.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn house_open_check(
     m: &Market,
     pool: &LpPool,
-    house_entry_notional: u64,
+    p: &PoolParams,
+    house: u64,
     req: &OpenRequest,
     mid: u64,
     fill_base: u64,
     rule_time: i64,
     margin_time: i64,
-    clock: i64,
+    peak: Peak,
 ) -> Result<core::result::Result<(HouseQuote, PoolView), OpenMiss>> {
-    // 3. Gross OI cap; no trading before the pool has LPs (D11)
-    let oi_ok = match req.side {
-        Side::Long => m.can_increase_long_oi(req.size),
-        Side::Short => m.can_increase_short_oi(req.size),
-    };
-    if !oi_ok {
-        return Ok(Err(OpenMiss::OiCap));
+    // 3. Gross OI cap; no trading before the pool has LPs (D11). An order
+    // reserved its OI at commit and executes with exposure_caps off
+    if req.exposure_caps {
+        let oi_ok = match req.side {
+            Side::Long => m.can_increase_long_oi(req.size),
+            Side::Short => m.can_increase_short_oi(req.size),
+        };
+        if !oi_ok {
+            return Ok(Err(OpenMiss::OiCap));
+        }
     }
     if pool.lp_shares == 0 {
         return Ok(Err(OpenMiss::NoLps));
     }
 
     // 4–6. Execution price, margin, fee, then the collateral they need
-    let q = match quote_open(m, &pool.params, req, mid, fill_base, margin_time)? {
+    let q = match quote_open(m, p, req, mid, fill_base, margin_time)? {
         Ok(q) => q,
         Err(x) => return Ok(Err(x)),
     };
@@ -385,9 +429,9 @@ pub fn house_open_check(
     }
 
     // 7–8. Pool caps at the oracle
-    let v = pool_view(pool, m, mid, rule_time, pool.params.redeem_loss_haircut_bps)?;
-    let drawdown = drawdown_at(pool, &v, clock);
-    if let Err(x) = open_caps(m, pool, &v, req.side, req.size, mid, q.exec, house_entry_notional, q.notional, drawdown, req.exposure_caps)? {
+    let v = pool_view_with(pool, m, mid, rule_time, p)?;
+    let drawdown = peak.drawdown_at(&v, rule_time);
+    if let Err(x) = open_caps(m, pool, p, &v, req.side, req.size, mid, q.exec, house, q.notional, drawdown, req.exposure_caps)? {
         return Ok(Err(x));
     }
     Ok(Ok((q, v)))
@@ -434,15 +478,17 @@ pub fn house_open_apply(
     Ok(())
 }
 
-/// §4.4 steps 7–9 at one oracle and time, as an error: every cap (nothing
-/// is written on a refusal), then touch_peak and `house_open_apply` from the
-/// free balance. Returns the view the caps were checked on.
+/// §4.4 steps 7–9 at one oracle and time, as an error: every cap, on cap
+/// option A's worst case (nothing is written on a refusal), then touch_peak
+/// and `house_open_apply` from the free balance. Returns the view the caps
+/// were checked on.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn house_open_pool(m: &mut Market, pool: &mut LpPool, user: &mut UserAccount, side: Side, size: u64, oracle: u64, q: &HouseQuote, now: i64) -> Result<PoolView> {
-    let v = pool_view(pool, m, oracle, now, pool.params.redeem_loss_haircut_bps)?;
+    let v = crate::state::pool_view(pool, m, oracle, now, pool.params.redeem_loss_haircut_bps)?;
     let drawdown = drawdown_at(pool, &v, now);
-    open_caps(m, pool, &v, side, size, oracle, q.exec, user.house_entry_notional, q.notional, drawdown, true)?.map_err(|x| error!(x.to_error()))?;
+    let house = user.house_with_pending().ok_or(PerpsError::MathOverflow)?;
+    open_caps(m, pool, &pool.params, &v, side, size, oracle, q.exec, house, q.notional, drawdown, true)?.map_err(|x| error!(x.to_error()))?;
     touch_peak(pool, &v, now);
     house_open_apply(m, pool, user, side, size, q, DebitFrom::Balance)?;
     Ok(v)
@@ -452,7 +498,7 @@ pub fn house_open_pool(m: &mut Market, pool: &mut LpPool, user: &mut UserAccount
 mod tests {
     use super::*;
     use crate::session;
-    use crate::state::{bucket_total, PoolParams, DD_WINDOW_SECS};
+    use crate::state::{bucket_total, pool_view, PoolParams, DD_WINDOW_SECS};
 
     const C6: u64 = 1_000_000;
     const O: u64 = 75 * C6;
@@ -488,11 +534,16 @@ mod tests {
         }
     }
 
-    /// house_open_check at (mid, fill_base, t, t, t), asserting that it left
-    /// the market and the pool byte-identical.
+    /// house_open_check under the pool's own params and peak at the rule
+    /// and margin time `t`, as open_position calls it.
+    fn own(m: &Market, pool: &LpPool, house: u64, r: &OpenRequest, mid: u64, fill_base: u64, t: i64) -> Result<core::result::Result<(HouseQuote, PoolView), OpenMiss>> {
+        house_open_check(m, pool, &pool.params, house, r, mid, fill_base, t, t, Peak::of(pool))
+    }
+
+    /// `own`, asserting that it left the market and the pool byte-identical.
     fn check(m: &Market, pool: &LpPool, house: u64, r: &OpenRequest, mid: u64, fill_base: u64, t: i64) -> core::result::Result<(HouseQuote, PoolView), OpenMiss> {
         let (mb, pb) = (bytes(m), bytes(pool));
-        let out = house_open_check(m, pool, house, r, mid, fill_base, t, t, t).unwrap();
+        let out = own(m, pool, house, r, mid, fill_base, t).unwrap();
         assert_eq!(bytes(m), mb, "the check wrote the market");
         assert_eq!(bytes(pool), pb, "the check wrote the pool");
         out
@@ -560,7 +611,7 @@ mod tests {
             // The order path checks only the freezes at execution (D57 (1))
             let freezes_only = check(m, pool, *house, &OpenRequest { exposure_caps: false, ..*r }, *mid, *base, t).map(|_| ());
             match want {
-                OpenMiss::NetCap | OpenMiss::WeekendCap | OpenMiss::AccountCap => assert_eq!(freezes_only, Ok(()), "{:?}", want),
+                OpenMiss::OiCap | OpenMiss::NetCap | OpenMiss::WeekendCap | OpenMiss::AccountCap => assert_eq!(freezes_only, Ok(()), "{:?}", want),
                 _ => assert_eq!(freezes_only, Err(*want), "{:?}", want),
             }
         }
@@ -614,22 +665,22 @@ mod tests {
         // miss, and writes nothing; at the reserved fee it fills
         let short_fee = OpenRequest { limit: CollateralLimit::MaxMargin { margin: q.margin, fee: q.fee - 1 }, ..r0 };
         let (mb, pb) = (bytes(&m0), bytes(&p0));
-        let e = house_open_check(&m0, &p0, 0, &short_fee, O, O, t, t, t).unwrap_err();
+        let e = own(&m0, &p0, 0, &short_fee, O, O, t).unwrap_err();
         assert_eq!(e, PerpsError::BucketUnderflow.into());
         assert_eq!((bytes(&m0), bytes(&p0)), (mb, pb));
         let exact = OpenRequest { limit: CollateralLimit::MaxMargin { margin: q.margin, fee: q.fee }, ..r0 };
         assert_eq!(check(&m0, &p0, 0, &exact, O, O, t).map(|(q, _)| q), Ok(q));
     }
 
-    /// The freeze reads the drawdown as touch_peak at the clock leaves it: a
-    /// peak a week old resets, so it no longer freezes, before or after the
-    /// touch. The rule time sets the vesting term and the margin time the
-    /// weekend margin, apart from the clock.
+    /// The freeze reads the drawdown as touch_peak at the rule time leaves
+    /// the given peak: a peak a week old resets, so it no longer freezes,
+    /// before or after the touch. The rule time also sets the vesting term;
+    /// the margin time sets the weekend margin apart from it.
     #[test]
     fn the_check_takes_each_time_where_it_belongs() {
         let (m, r) = (market(), req());
         let p = LpPool { nps_peak: 2 * C6, nps_peak_at: WEDNESDAY, params: PoolParams { dd_freeze_bps: 1_000, ..pool().params }, ..pool() };
-        let at = |pool: &LpPool, clock: i64| house_open_check(&m, pool, 0, &r, O, O, WEDNESDAY, WEDNESDAY, clock).unwrap().map(|_| ());
+        let at = |pool: &LpPool, t: i64| house_open_check(&m, pool, &pool.params, 0, &r, O, O, t, WEDNESDAY, Peak::of(pool)).unwrap().map(|_| ());
         assert_eq!(at(&p, WEDNESDAY + DD_WINDOW_SECS - 1), Err(OpenMiss::DrawdownFreeze));
         assert_eq!(at(&p, WEDNESDAY + DD_WINDOW_SECS), Ok(()));
         let mut touched = p.clone();
@@ -639,7 +690,7 @@ mod tests {
 
         // $10k vesting over 4 days from Wednesday: the view is at the rule time
         let vesting = LpPool { vest_amount: 10_000 * C6, vest_start: WEDNESDAY, vest_end: WEDNESDAY + 4 * 86_400, ..pool() };
-        let (_, v) = house_open_check(&m, &vesting, 0, &r, O, O, WEDNESDAY + 86_400, WEDNESDAY, WEDNESDAY + 2 * 86_400).unwrap().unwrap();
+        let (_, v) = house_open_check(&m, &vesting, &vesting.params, 0, &r, O, O, WEDNESDAY + 86_400, WEDNESDAY, Peak::of(&vesting)).unwrap().unwrap();
         assert_eq!(v, pool_view(&vesting, &m, O, WEDNESDAY + 86_400, vesting.params.redeem_loss_haircut_bps).unwrap());
         assert_ne!(v, pool_view(&vesting, &m, O, WEDNESDAY + 2 * 86_400, vesting.params.redeem_loss_haircut_bps).unwrap());
 
@@ -647,9 +698,80 @@ mod tests {
         let weekend = Market { session_schedule: session::SCHEDULE_CME_GLOBEX, pre_close_window_secs: 7_200, ..m.clone() };
         let close = WEDNESDAY + 2 * 86_400 + 5 * 3_600; // Fri 17:00 ET
         let seven = OpenRequest { leverage: 7_000, ..r };
-        let margin_at = |margin_time: i64| house_open_check(&weekend, &pool(), 0, &seven, O, O, close - 10, margin_time, close - 10).unwrap().map(|_| ());
+        let p0 = pool();
+        let margin_at = |margin_time: i64| house_open_check(&weekend, &p0, &p0.params, 0, &seven, O, O, close - 10, margin_time, Peak::of(&p0)).unwrap().map(|_| ());
         assert_eq!(margin_at(close - 7_201), Ok(()));
         assert_eq!(margin_at(close - 7_200), Err(OpenMiss::Leverage));
+    }
+
+    /// An order's execution decides under the terms its commit snapshotted
+    /// (D57 (13)): the params it is given, not the pool's (skew pricing
+    /// applied since moves nothing), and the peak it is given, not the
+    /// pool's (a peak raised since at a later price freezes nothing), with
+    /// the freeze line of those params.
+    #[test]
+    fn the_check_takes_the_terms_it_is_given() {
+        let (m, r) = (market(), OpenRequest { exposure_caps: false, ..req() });
+        let t = WEDNESDAY;
+        let flat = pool().params;
+        let skewed = LpPool { params: PoolParams { skew_scale: 2_500_000_000_000, max_impact_bps: 100, ..flat }, ..pool() };
+        let (q, v) = house_open_check(&m, &skewed, &flat, 0, &r, O, O, t, t, Peak::of(&skewed)).unwrap().unwrap();
+        assert_eq!(q.exec, O);
+        assert_eq!(v, pool_view(&pool(), &m, O, t, flat.redeem_loss_haircut_bps).unwrap());
+        let (q2, _) = own(&m, &skewed, 0, &r, O, O, t).unwrap().unwrap();
+        assert!(q2.exec > O, "{}", q2.exec);
+
+        // nps 1.0 under a pool peak of 2.0 set after the commit
+        let raised = LpPool { nps_peak: 2 * C6, nps_peak_at: t - 1, params: PoolParams { dd_freeze_bps: 1_000, ..flat }, ..pool() };
+        assert_eq!(own(&m, &raised, 0, &r, O, O, t).unwrap().map(|_| ()), Err(OpenMiss::DrawdownFreeze));
+        let at_commit = Peak { nps: C6, at: t - 1 };
+        assert!(house_open_check(&m, &raised, &raised.params, 0, &r, O, O, t, t, at_commit).unwrap().is_ok());
+        // The peak given is touched at the rule time: a week old, it resets
+        let old = Peak { nps: 2 * C6, at: t - DD_WINDOW_SECS };
+        assert!(house_open_check(&m, &raised, &raised.params, 0, &r, O, O, t, t, old).unwrap().is_ok());
+        // A freeze line of 0 in the params given is off
+        let line_off = PoolParams { dd_freeze_bps: 0, ..raised.params };
+        assert!(house_open_check(&m, &raised, &line_off, 0, &r, O, O, t, t, Peak::of(&raised)).unwrap().is_ok());
+    }
+
+    /// Cap option A (D57 (1)): with the exposure caps on, an open is judged
+    /// as if every pending order on its side filled first (the market's
+    /// pending buys or sells), for the freezes and the net cap alike; with
+    /// them off (an order's execution) only the real net counts.
+    #[test]
+    fn exposure_caps_count_the_reservations() {
+        let (m0, p0, r0) = (market(), pool(), req());
+        let t = WEDNESDAY;
+        // k_net 1% of capNAV, $10,000: 100 long ($7,500) fits alone
+        let capped = LpPool { params: PoolParams { k_net_bps: 100, ..p0.params }, ..p0.clone() };
+        let long = OpenRequest { size: 100 * C6, ..r0 };
+        let short = OpenRequest { side: Side::Short, ..long };
+        assert!(check(&m0, &capped, 0, &long, O, O, t).is_ok());
+        // 40 pending buys: $10,500 for a long; a short's worst case leaves them out
+        let buys = Market { pending_buy_size: 40 * C6, pending_long_oi: 40 * C6, ..m0.clone() };
+        assert_eq!(check(&buys, &capped, 0, &long, O, O, t).map(|_| ()), Err(OpenMiss::NetCap));
+        assert!(check(&buys, &capped, 0, &short, O, O, t).is_ok());
+        let sells = Market { pending_sell_size: 40 * C6, pending_short_oi: 40 * C6, ..m0.clone() };
+        assert!(check(&sells, &capped, 0, &long, O, O, t).is_ok());
+        assert_eq!(check(&sells, &capped, 0, &short, O, O, t).map(|_| ()), Err(OpenMiss::NetCap));
+        assert!(check(&buys, &capped, 0, &OpenRequest { exposure_caps: false, ..long }, O, O, t).is_ok());
+
+        // The freezes: the pool long 20 with bad debt pending. A short of 10
+        // lowers |net|, unless 30 pending sells fill first
+        let mut book = m0.clone();
+        book.long_open_interest = 20 * C6;
+        let mut frozen = LpPool { pending_bad_debt_short: 1, ..p0.clone() };
+        crate::state::pool_add(&mut frozen, Side::Long, 20 * C6, O, 0).unwrap();
+        let ten = OpenRequest { side: Side::Short, ..r0 };
+        assert!(check(&book, &frozen, 0, &ten, O, O, t).is_ok());
+        let pending = Market { pending_sell_size: 30 * C6, pending_short_oi: 30 * C6, ..book.clone() };
+        assert_eq!(check(&pending, &frozen, 0, &ten, O, O, t).map(|_| ()), Err(OpenMiss::AdlPending));
+        assert!(check(&pending, &frozen, 0, &OpenRequest { exposure_caps: false, ..ten }, O, O, t).is_ok());
+
+        // The per-account cap's house notional counts the pending bounds
+        let u = UserAccount { house_entry_notional: 7, pending_house_notional: 5, ..Default::default() };
+        assert_eq!(u.house_with_pending(), Some(12));
+        assert_eq!(UserAccount { house_entry_notional: u64::MAX, pending_house_notional: 1, ..u }.house_with_pending(), None);
     }
 
     /// The split reproduces the one-step helper and moves value between
@@ -671,7 +793,7 @@ mod tests {
 
         let (mut m2, mut p2, mut u2) = (market(), p.clone(), user0.clone());
         let before = bucket_total(&p2, &m2);
-        let (q2, v2) = house_open_check(&m2, &p2, 0, &r, O, O, WEDNESDAY, WEDNESDAY, WEDNESDAY).unwrap().unwrap();
+        let (q2, v2) = own(&m2, &p2, 0, &r, O, O, WEDNESDAY).unwrap().unwrap();
         touch_peak(&mut p2, &v2, WEDNESDAY);
         house_open_apply(&mut m2, &mut p2, &mut u2, r.side, r.size, &q2, DebitFrom::Balance).unwrap();
         assert_eq!((q2, v2), (q, v1));
@@ -684,7 +806,7 @@ mod tests {
         let (mut m3, mut p3) = (market(), p.clone());
         let mut u3 = UserAccount { collateral_balance: 7 * C6, reserved_collateral: user0.collateral_balance - 7 * C6, ..Default::default() };
         let order = OpenRequest { limit: CollateralLimit::MaxMargin { margin: q.margin, fee: q.fee }, ..r };
-        let (q3, v3) = house_open_check(&m3, &p3, 0, &order, O, O, WEDNESDAY, WEDNESDAY, WEDNESDAY).unwrap().unwrap();
+        let (q3, v3) = own(&m3, &p3, 0, &order, O, O, WEDNESDAY).unwrap().unwrap();
         touch_peak(&mut p3, &v3, WEDNESDAY);
         house_open_apply(&mut m3, &mut p3, &mut u3, r.side, r.size, &q3, DebitFrom::Reserve).unwrap();
         assert_eq!((bytes(&m3), bytes(&p3)), (bytes(&m1), bytes(&p1)));
@@ -724,13 +846,13 @@ mod tests {
         };
         let at = |fee: u64| {
             let r = OpenRequest { limit: CollateralLimit::MaxMargin { margin: 15_000 * C6, fee }, ..short };
-            house_open_check(&market(), &pool(), 0, &r, O, O, WEDNESDAY, WEDNESDAY, WEDNESDAY).unwrap()
+            own(&market(), &pool(), 0, &r, O, O, WEDNESDAY).unwrap()
         };
         // The fee at A ($37.00) is $0.50 short of the fee at the fill
         let fee_at_a = pool_math::ceil_u(74_000 * C6 as u128 * 5, 10_000) as u64;
         assert_eq!(fee_at_a, 37 * C6);
         assert_eq!(
-            house_open_check(&market(), &pool(), 0, &OpenRequest { limit: CollateralLimit::MaxMargin { margin: 15_000 * C6, fee: fee_at_a }, ..short }, O, O, WEDNESDAY, WEDNESDAY, WEDNESDAY)
+            own(&market(), &pool(), 0, &OpenRequest { limit: CollateralLimit::MaxMargin { margin: 15_000 * C6, fee: fee_at_a }, ..short }, O, O, WEDNESDAY)
                 .unwrap_err(),
             PerpsError::BucketUnderflow.into()
         );
@@ -826,7 +948,7 @@ mod tests {
                 limit: CollateralLimit::MaxMargin { margin: reserve, fee: 0 },
                 open_fee_bps: params.open_fee_bps, exposure_caps: true,
             };
-            let (q, v) = house_open_check(&m, &pool, user.house_entry_notional, &r, o, o, 0, 0, 0).unwrap()?;
+            let (q, v) = own(&m, &pool, user.house_entry_notional, &r, o, o, 0).unwrap()?;
             touch_peak(&mut pool, &v, 0);
             house_open_apply(&mut m, &mut pool, &mut user, Side::Long, s, &q, DebitFrom::Reserve).unwrap();
             Ok(pool_view(&pool, &m, o, 0, params.redeem_loss_haircut_bps).unwrap())

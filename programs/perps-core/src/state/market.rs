@@ -204,16 +204,18 @@ impl Market {
         bytes
     }
 
+    /// Whether `size` more long contracts fit the cap: open interest plus
+    /// the OI pending open orders reserved at commit (cap option A, D57 (1))
+    /// plus `size`, at most `max_open_interest`. Counting the reservations
+    /// keeps a venue fill or an immediate open from taking headroom an order
+    /// already holds, so the cap cannot fail when that order executes.
     pub fn can_increase_long_oi(&self, size: u64) -> bool {
-        self.long_open_interest.checked_add(size)
-            .map(|new_oi| new_oi <= self.max_open_interest)
-            .unwrap_or(false)
+        oi_fits(self.long_open_interest, self.pending_long_oi, size, self.max_open_interest)
     }
 
+    /// The short side of `can_increase_long_oi`.
     pub fn can_increase_short_oi(&self, size: u64) -> bool {
-        self.short_open_interest.checked_add(size)
-            .map(|new_oi| new_oi <= self.max_open_interest)
-            .unwrap_or(false)
+        oi_fits(self.short_open_interest, self.pending_short_oi, size, self.max_open_interest)
     }
 }
 
@@ -362,6 +364,11 @@ impl Market {
 
 pub(crate) fn ceil_div(a: u128, b: u128) -> u128 {
     (a + b - 1) / b
+}
+
+/// `oi + pending + size <= max`, false on overflow.
+fn oi_fits(oi: u64, pending: u64, size: u64, max: u64) -> bool {
+    oi.checked_add(pending).and_then(|x| x.checked_add(size)).map_or(false, |x| x <= max)
 }
 
 /// Funding for one period per whole contract, in USDC (6 decimals): the
@@ -604,6 +611,21 @@ mod tests {
         // Never paused
         assert!(!Market::default().pause_cancels(0));
         assert!(!Market::default().pause_cancels(1_000));
+    }
+
+    /// D57 (1): the OI cap counts what pending orders reserved, per side.
+    #[test]
+    fn oi_caps_count_pending_reservations() {
+        let m = Market { max_open_interest: 100, long_open_interest: 60, pending_long_oi: 30, short_open_interest: 10, ..Default::default() };
+        assert!(m.can_increase_long_oi(10));
+        assert!(!m.can_increase_long_oi(11));
+        // The short side's reservation is its own
+        assert!(m.can_increase_short_oi(90) && !m.can_increase_short_oi(91));
+        let s = Market { pending_short_oi: 90, ..m.clone() };
+        assert!(s.can_increase_short_oi(0) && !s.can_increase_short_oi(1));
+        // Overflow is refused
+        let full = Market { max_open_interest: u64::MAX, long_open_interest: u64::MAX, pending_long_oi: 1, ..Default::default() };
+        assert!(!full.can_increase_long_oi(0));
     }
 
     #[test]

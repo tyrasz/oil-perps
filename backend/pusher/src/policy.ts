@@ -1,6 +1,7 @@
-// The price pusher's decisions (docs/lp-pool.md §18 #21, D54, D56), free of
-// I/O so the self-test can cover them: when a market's push-feed account
-// needs a newer Hermes update, and how far the stored price lags Hermes.
+// The price pusher's decisions (docs/lp-pool.md §18 #21, D54, D56, D57 (2)),
+// free of I/O so the self-test can cover them: when a market's push-feed
+// account needs a newer Hermes update, how far the stored price lags Hermes,
+// and whether the heartbeat keeps it young enough for liquidations.
 
 export interface PusherPolicy {
   /** Push when Hermes has moved at least this far from the stored price (bps). */
@@ -16,17 +17,43 @@ export interface PusherPolicy {
   confChangeBps: number;
   /** Report the feed as lagging when the stored price is this far from Hermes (bps). */
   lagAlertBps: number;
+  /**
+   * Seconds a heartbeat push takes to land once the account is due: up to a
+   * poll, then Hermes, building and confirmation. The account is that much
+   * older than the heartbeat when the push lands, and liquidate and adl
+   * refuse it past the market's `liq_max_age_secs` (D57 (2)).
+   */
+  pushLatencySecs: number;
 }
+
+/**
+ * The keeper's `LIQ_AGE_GUARD_SECS` (backend/keeper/src/liquidator.rs, D57
+ * (2)): its liquidation and ADL passes skip a pinned price whose age plus
+ * this much landing time is past the market's `liq_max_age_secs`. The
+ * self-test pins it to the keeper's source.
+ */
+export const KEEPER_LIQ_AGE_GUARD_SECS = 2;
 
 /**
  * Defaults from §18 #21: a deviation threshold well under the round-trip fee
  * (5 + 50 bps with initialize-market.ts's values; at most 10 bps) and a
  * heartbeat well under `MAX_PRICE_AGE_SECS` (60 s; at most 10 s, 5 by default).
+ * D57 (2): 5 s + 3 s of push latency + the keeper's 2 s guard stays within
+ * liquidation's 15 s; the on-chain age reached 8.9 s in D56's live run.
  */
-export const DEFAULT_POLICY: PusherPolicy = { deviationBps: 10, heartbeatSecs: 5, confChangeBps: 5, lagAlertBps: 10 };
+export const DEFAULT_POLICY: PusherPolicy = { deviationBps: 10, heartbeatSecs: 5, confChangeBps: 5, lagAlertBps: 10, pushLatencySecs: 3 };
 
-/** The policy's bounds: §18 #21's maxima, and an alert line at or above the push line. */
-export function checkPolicy(p: PusherPolicy): void {
+/**
+ * The policy's bounds: §18 #21's maxima, and an alert line at or above the
+ * push line. With `liqMaxAgeSecs` (a market's `liq_max_age_secs`, D57 (2)),
+ * also `heartbeat + push latency + KEEPER_LIQ_AGE_GUARD_SECS <=
+ * liqMaxAgeSecs`. A quiet feed's pinned account is up to heartbeat + push
+ * latency old when the next push lands; past the bound liquidate and adl
+ * refuse it (`StaleOraclePrice`), and within the guard of it the keeper
+ * already skips its passes. Either way liquidations stop for part of every
+ * quiet cycle.
+ */
+export function checkPolicy(p: PusherPolicy, liqMaxAgeSecs?: number, market = 'a market'): void {
   if (!Number.isFinite(p.deviationBps) || p.deviationBps <= 0 || p.deviationBps > 10) {
     throw new Error(`deviation threshold ${p.deviationBps} bps: must be in (0, 10] (docs/lp-pool.md §18 #21)`);
   }
@@ -39,6 +66,27 @@ export function checkPolicy(p: PusherPolicy): void {
   if (!Number.isFinite(p.lagAlertBps) || p.lagAlertBps < p.deviationBps) {
     throw new Error(`lag alert ${p.lagAlertBps} bps: must be at least the deviation threshold`);
   }
+  if (!Number.isFinite(p.pushLatencySecs) || p.pushLatencySecs < 0 || p.pushLatencySecs > 30) {
+    throw new Error(`push latency ${p.pushLatencySecs} s: must be in [0, 30]`);
+  }
+  if (liqMaxAgeSecs !== undefined && p.heartbeatSecs + p.pushLatencySecs + KEEPER_LIQ_AGE_GUARD_SECS > liqMaxAgeSecs) {
+    throw new Error(
+      `heartbeat ${p.heartbeatSecs} s + push latency ${p.pushLatencySecs} s + the keeper's ${KEEPER_LIQ_AGE_GUARD_SECS} s landing guard: ` +
+        `must stay within ${market}'s liq_max_age_secs (${liqMaxAgeSecs} s), or the keeper skips its liquidation and ADL passes ` +
+        `before each heartbeat push lands (docs/lp-pool.md D57 (2))`
+    );
+  }
+}
+
+/**
+ * The cluster clock (`Clock::unix_timestamp`) from the Clock sysvar's data
+ * (slot, epoch_start_timestamp, epoch, leader_schedule_epoch,
+ * unix_timestamp), or null if it is too short. perps-core measures a price's
+ * age against it, not wall time, which runs about a second ahead (D57 (3)).
+ */
+export function clockUnixTimestamp(data: Uint8Array): number | null {
+  if (data.length < 40) return null;
+  return Number(new DataView(data.buffer, data.byteOffset, data.byteLength).getBigInt64(32, true));
 }
 
 /** A price and its publish time, as Hermes or the account has it (integer price and conf at `exponent`). */

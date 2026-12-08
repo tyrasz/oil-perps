@@ -1,5 +1,7 @@
 use anchor_lang::prelude::*;
-use crate::state::{Side, MAX_MIN_DELAY_SECS, MAX_PUBLISH_WINDOW_SECS};
+use crate::errors::PerpsError;
+use crate::pool_math;
+use crate::state::{Market, Peak, PoolParams, Side, UserAccount, MAX_MIN_DELAY_SECS, MAX_PUBLISH_WINDOW_SECS};
 
 /// Seconds after the publish window during which a qualifying update can
 /// still be executed: `exec_deadline = t* + publish_window_secs + this`
@@ -43,6 +45,13 @@ pub enum OrderKind {
 /// `pending_order_layout_is_pinned` and `tests/fixtures/pending_order.bin`,
 /// which the keeper decodes. `owner` and `market` sit at the same offsets
 /// as on `Position`, so the same memcmp filters find both.
+///
+/// The fields from 301 are the pool terms an open's fill depends on, as
+/// commit saw them (D57 (13)): the skew pricing, the drawdown freeze line
+/// and the drawdown peak. Execution decides the fill under these, so
+/// neither a matured params proposal applied in the executor's transaction
+/// (apply_pool_params is permissionless) nor a peak touched after t* at a
+/// later price can change the outcome.
 #[account]
 #[derive(Default)]
 pub struct PendingOrder {                    // offset
@@ -70,7 +79,12 @@ pub struct PendingOrder {                    // offset
     pub referral_reward_bps: u16,            // 289
     pub open_fee_bps: u16,                   // 291  PoolParams.open_fee_bps at commit (reserve bound)
     pub min_shares_out: u64,                 // 293  LpDeposit: fewest shares to accept; 0 = none
-}                                            // 301..365 padding (64), D57 (13)
+    pub skew_scale: u64,                     // 301  opens: PoolParams.skew_scale at commit
+    pub max_impact_bps: u16,                 // 309  opens: PoolParams.max_impact_bps at commit
+    pub dd_freeze_bps: u16,                  // 311  opens: PoolParams.dd_freeze_bps at commit
+    pub nps_peak: u64,                       // 313  opens: the drawdown peak as commit's touch would leave it
+    pub nps_peak_at: i64,                    // 321  opens: when that peak was set
+}                                            // 329..365 padding (36), D57 (13)
 
 impl PendingOrder {
     pub const SEED: &'static [u8] = b"order";
@@ -80,9 +94,12 @@ impl PendingOrder {
     /// so the two never collide while both exist (D57 (12)); like venue
     /// fills' `vposition` / `vmaker`.
     pub const POSITION_SEED: &'static [u8] = b"oposition";
-    /// Reserved tail, room to snapshot fill-relevant pool params (D57 (13)).
-    pub const PADDING: usize = 64;
+    /// Reserved tail, room to snapshot fill-relevant pool params (D57
+    /// (13)). The opens' snapshot (skew_scale .. nps_peak_at) took 28 bytes
+    /// of the 64, so `LEN` and the rent did not change.
+    pub const PADDING: usize = 36;
     pub const LEN: usize = 8 + 32 * 2 + 1 + 1 + 1 + 4 + 8 * 2 + 32 + 8 * 4 + 32 + 32 + 8 * 4 + 32 + 2 * 3 + 8
+        + 8 + 2 * 2 + 8 * 2
         + PendingOrder::PADDING; // 365
 
     /// `t* + publish_window_secs` as snapshotted at commit: the latest
@@ -101,6 +118,101 @@ impl PendingOrder {
     pub fn expired(&self, now: i64) -> bool {
         now >= self.exec_deadline
     }
+
+    /// An open order's `open_notional_bound`, recomputed from the fields
+    /// commit wrote, so execute and cancel release exactly what commit
+    /// reserved in `UserAccount.pending_house_notional`.
+    pub fn open_bound(&self) -> Option<u64> {
+        pool_math::open_notional_bound(self.side == Side::Long, self.size, self.acceptable_price, self.max_collateral, self.leverage)
+    }
+
+    /// The open fee an open order reserved at commit: `reserved −
+    /// max_collateral − keeper_fee`, the `open_fee_reserve` of its bound.
+    pub fn open_fee_reserved(&self) -> Option<u64> {
+        self.reserved.checked_sub(self.max_collateral)?.checked_sub(self.keeper_fee)
+    }
+
+    /// The params an open order's fill is decided under: the pool's `pool`
+    /// with the fill-relevant ones as commit snapshotted them (the open fee,
+    /// the skew pricing and the drawdown freeze line, D57 (13)). Nothing the
+    /// fill reads from params comes from `pool`: the exposure caps it
+    /// would read are not checked at execution (D57 (1)).
+    pub fn fill_params(&self, pool: &PoolParams) -> PoolParams {
+        PoolParams {
+            open_fee_bps: self.open_fee_bps,
+            skew_scale: self.skew_scale,
+            max_impact_bps: self.max_impact_bps,
+            dd_freeze_bps: self.dd_freeze_bps,
+            ..*pool
+        }
+    }
+
+    /// The drawdown peak commit snapshotted, which execution touches at t*
+    /// with the t* valuation (D57 (13)).
+    pub fn peak(&self) -> Peak {
+        Peak { nps: self.nps_peak, at: self.nps_peak_at }
+    }
+}
+
+// --- Reserves (docs/lp-pool.md D57) -------------------------------------------
+//
+// An order's collateral moves between two balances of its owner's
+// UserAccount, `collateral_balance` (free) and `reserved_collateral`;
+// `LpPool.free_collateral` is their sum over every account, so none of these
+// moves it. A keeper fee goes to the executor's UserAccount in the same
+// market, which `free_collateral` also counts.
+
+/// Move `x` of the owner's free balance into the order reserve at commit.
+/// InsufficientCollateral if the balance does not hold it.
+pub fn reserve(user: &mut UserAccount, x: u64) -> Result<()> {
+    user.collateral_balance = user.collateral_balance.checked_sub(x).ok_or(PerpsError::InsufficientCollateral)?;
+    user.reserved_collateral = user.reserved_collateral.checked_add(x).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
+}
+
+/// Return `x` of the order reserve to the owner's free balance, less
+/// `charge`, the keeper fee, which the caller credits with `credit_keeper`.
+/// BucketUnderflow if the reserve does not hold `x` or the charge exceeds
+/// it: an invariant, since execute and cancel release only what commit
+/// reserved.
+pub fn release(user: &mut UserAccount, x: u64, charge: u64) -> Result<()> {
+    let back = x.checked_sub(charge).ok_or(PerpsError::BucketUnderflow)?;
+    user.reserved_collateral = user.reserved_collateral.checked_sub(x).ok_or(PerpsError::BucketUnderflow)?;
+    user.collateral_balance = user.collateral_balance.checked_add(back).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
+}
+
+/// Credit a keeper fee of `x` to the executor's free balance.
+pub fn credit_keeper(keeper: &mut UserAccount, x: u64) -> Result<()> {
+    keeper.collateral_balance = keeper.collateral_balance.checked_add(x).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
+}
+
+/// Reserve an open order's cap headroom at commit (cap option A, D57 (1)):
+/// `size` of open interest on its side and of pending buys or sells (a long
+/// buys), and `bound` of house notional on its owner's account.
+pub fn reserve_open(m: &mut Market, user: &mut UserAccount, side: Side, size: u64, bound: u64) -> Result<()> {
+    let (oi, flow) = match side {
+        Side::Long => (&mut m.pending_long_oi, &mut m.pending_buy_size),
+        Side::Short => (&mut m.pending_short_oi, &mut m.pending_sell_size),
+    };
+    *oi = oi.checked_add(size).ok_or(PerpsError::MathOverflow)?;
+    *flow = flow.checked_add(size).ok_or(PerpsError::MathOverflow)?;
+    user.pending_house_notional = user.pending_house_notional.checked_add(bound).ok_or(PerpsError::MathOverflow)?;
+    Ok(())
+}
+
+/// Release what `reserve_open` took, exactly, when the order is executed
+/// (filled or not) or cancelled. BucketUnderflow on an invariant violation.
+pub fn release_open(m: &mut Market, user: &mut UserAccount, side: Side, size: u64, bound: u64) -> Result<()> {
+    let (oi, flow) = match side {
+        Side::Long => (&mut m.pending_long_oi, &mut m.pending_buy_size),
+        Side::Short => (&mut m.pending_short_oi, &mut m.pending_sell_size),
+    };
+    *oi = oi.checked_sub(size).ok_or(PerpsError::BucketUnderflow)?;
+    *flow = flow.checked_sub(size).ok_or(PerpsError::BucketUnderflow)?;
+    user.pending_house_notional = user.pending_house_notional.checked_sub(bound).ok_or(PerpsError::BucketUnderflow)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -141,6 +253,11 @@ mod tests {
             referral_reward_bps: 0x0202,
             open_fee_bps: 0x0203,
             min_shares_out: 0x0800_0000_0000_000c,
+            skew_scale: 0x0800_0000_0000_000d,
+            max_impact_bps: 0x0204,
+            dd_freeze_bps: 0x0205,
+            nps_peak: 0x0800_0000_0000_000e,
+            nps_peak_at: -0x0800_0000_0000_000f,
         }
     }
 
@@ -185,6 +302,10 @@ mod tests {
         assert_eq!(&b[255..287], o.referrer.as_ref());
         assert_eq!([u16_at(287), u16_at(289), u16_at(291)], [o.referral_discount_bps, o.referral_reward_bps, o.open_fee_bps]);
         assert_eq!(u64_at(293), o.min_shares_out);
+        assert_eq!(u64_at(301), o.skew_scale);
+        assert_eq!([u16_at(309), u16_at(311)], [o.max_impact_bps, o.dd_freeze_bps]);
+        assert_eq!((u64_at(313), i64_at(321)), (o.nps_peak, o.nps_peak_at));
+        assert_eq!(b.len(), 329);
 
         // owner and market at Position's offsets
         let p = crate::state::Position { owner: o.owner, market: o.market, ..Default::default() };
@@ -211,6 +332,62 @@ mod tests {
         assert!(o.executable(o.exec_deadline - 1));
         assert!(o.expired(o.exec_deadline));
         assert_eq!(MAX_ORDER_LIFETIME_SECS, 115);
+    }
+
+    /// A reserve and its release with a keeper fee move value between
+    /// balances only: owner free + reserved + keeper free is unchanged.
+    #[test]
+    fn reserve_release_and_keeper_credit_conserve() {
+        let mut u = UserAccount { collateral_balance: 1_000, reserved_collateral: 7, ..Default::default() };
+        let mut k = UserAccount { collateral_balance: 5, ..Default::default() };
+        let total = |u: &UserAccount, k: &UserAccount| u.collateral_balance + u.reserved_collateral + k.collateral_balance;
+        let before = total(&u, &k);
+        assert_eq!(reserve(&mut u, 1_001).unwrap_err(), PerpsError::InsufficientCollateral.into());
+        reserve(&mut u, 600).unwrap();
+        assert_eq!((u.collateral_balance, u.reserved_collateral), (400, 607));
+        release(&mut u, 600, 100).unwrap();
+        credit_keeper(&mut k, 100).unwrap();
+        assert_eq!((u.collateral_balance, u.reserved_collateral, k.collateral_balance), (900, 7, 105));
+        assert_eq!(total(&u, &k), before);
+        // Releasing more than is reserved, or charging more than released
+        assert_eq!(release(&mut u, 8, 0).unwrap_err(), PerpsError::BucketUnderflow.into());
+        assert_eq!(release(&mut u, 7, 8).unwrap_err(), PerpsError::BucketUnderflow.into());
+        assert_eq!((u.collateral_balance, u.reserved_collateral), (900, 7));
+    }
+
+    /// The cap reservation of an open order is released exactly, per side.
+    #[test]
+    fn open_reservations_round_trip() {
+        let mut m = Market::default();
+        let mut u = UserAccount::default();
+        reserve_open(&mut m, &mut u, Side::Long, 10, 750).unwrap();
+        reserve_open(&mut m, &mut u, Side::Short, 4, 300).unwrap();
+        assert_eq!((m.pending_long_oi, m.pending_buy_size, m.pending_short_oi, m.pending_sell_size), (10, 10, 4, 4));
+        assert_eq!(u.pending_house_notional, 1_050);
+        release_open(&mut m, &mut u, Side::Long, 10, 750).unwrap();
+        assert_eq!((m.pending_long_oi, m.pending_buy_size, m.pending_short_oi, m.pending_sell_size, u.pending_house_notional), (0, 0, 4, 4, 300));
+        assert_eq!(release_open(&mut m, &mut u, Side::Short, 5, 300).unwrap_err(), PerpsError::BucketUnderflow.into());
+        // The order recomputes the bound commit reserved; the fee is the rest
+        let o = PendingOrder {
+            side: Side::Long, size: 100_000_000, acceptable_price: 75_500_000, max_collateral: 800_000_000, leverage: 10_000,
+            reserved: 800_000_000 + 3_775_000 + 100_000, keeper_fee: 100_000, ..Default::default()
+        };
+        assert_eq!(o.open_bound(), Some(7_550_000_000));
+        assert_eq!(o.open_fee_reserved(), Some(3_775_000));
+        assert_eq!(pool_math::open_fee_reserve(o.open_bound().unwrap(), 5), o.open_fee_reserved());
+    }
+
+    /// An open's fill params are the pool's with the commit's snapshot of
+    /// the fill-relevant ones (D57 (13)), and its peak is the snapshot's.
+    #[test]
+    fn fill_terms_are_the_commit_snapshot() {
+        let o = sample_order();
+        let pool = PoolParams::production();
+        let p = o.fill_params(&pool);
+        assert_eq!((p.open_fee_bps, p.skew_scale, p.max_impact_bps, p.dd_freeze_bps), (0x0203, 0x0800_0000_0000_000d, 0x0204, 0x0205));
+        let rest = PoolParams { open_fee_bps: pool.open_fee_bps, skew_scale: pool.skew_scale, max_impact_bps: pool.max_impact_bps, dd_freeze_bps: pool.dd_freeze_bps, ..p };
+        assert_eq!(rest, pool);
+        assert_eq!(o.peak(), Peak { nps: 0x0800_0000_0000_000e, at: -0x0800_0000_0000_000f });
     }
 
     /// The order PDA, and the Position PDA of an open order, for the owner

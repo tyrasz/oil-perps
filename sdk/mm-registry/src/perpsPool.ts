@@ -525,7 +525,7 @@ export enum OrderKind {
   LpWithdraw = 3,
 }
 
-/** PendingOrder (state/order.rs): 8 + 293 serialized + 64 padding (D57 (13)) */
+/** PendingOrder (state/order.rs): 8 + 321 serialized + 36 padding (D57 (13)) */
 export const PENDING_ORDER_LEN = 365;
 /** sha256("account:PendingOrder")[..8] */
 export const PENDING_ORDER_DISCRIMINATOR = Buffer.from([37, 33, 135, 93, 153, 120, 206, 95]);
@@ -560,6 +560,11 @@ export const PENDING_ORDER_OFFSETS = {
   referralRewardBps: 289,
   openFeeBps: 291,
   minSharesOut: 293,
+  skewScale: 301,
+  maxImpactBps: 309,
+  ddFreezeBps: 311,
+  npsPeak: 313,
+  npsPeakAt: 321,
 } as const;
 
 export interface PendingOrderInfo {
@@ -604,6 +609,15 @@ export interface PendingOrderInfo {
   openFeeBps: number;
   /** LpDeposit: fewest shares to accept; 0 = none */
   minSharesOut: BN;
+  /** Opens: the pool terms the fill is decided under, as commit saw them (D57 (13)): PoolParams.skew_scale */
+  skewScale: BN;
+  /** PoolParams.max_impact_bps at commit */
+  maxImpactBps: number;
+  /** PoolParams.dd_freeze_bps at commit */
+  ddFreezeBps: number;
+  /** The drawdown peak (scale 1e6) as commit's touch would leave it, and when it was set */
+  npsPeak: BN;
+  npsPeakAt: BN;
 }
 
 /** Decode a perps-core PendingOrder account by byte offset */
@@ -635,6 +649,11 @@ export function decodePendingOrder(data: Buffer): PendingOrderInfo {
     referralRewardBps: data.readUInt16LE(o.referralRewardBps),
     openFeeBps: data.readUInt16LE(o.openFeeBps),
     minSharesOut: u64At(data, o.minSharesOut),
+    skewScale: u64At(data, o.skewScale),
+    maxImpactBps: data.readUInt16LE(o.maxImpactBps),
+    ddFreezeBps: data.readUInt16LE(o.ddFreezeBps),
+    npsPeak: u64At(data, o.npsPeak),
+    npsPeakAt: i64At(data, o.npsPeakAt),
   };
 }
 

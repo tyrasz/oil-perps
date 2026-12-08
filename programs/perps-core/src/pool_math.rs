@@ -429,6 +429,31 @@ pub fn per_account_ok(house_entry_notional: u64, opened_notional: u64, per_accou
     le_mul(lhs, BPS * BPS, per_account_cap_bps as u128 * k_net_bps as u128, cap_nav)
 }
 
+/// The largest notional an open order's fill can have within its bounds
+/// (docs/lp-pool.md D57): `floor(max_collateral·leverage/1000)`, since the
+/// margin is at least `ceil(notional·1000/leverage)` and may not pass
+/// `max_collateral`; for a buy also `floor(size·acceptable_price/1e6)`, since
+/// it fills at or below its bound. A sell fills at or above its bound, so
+/// only the margin limits it. Commit reserves the open fee on it
+/// (`open_fee_reserve`) and adds it to the account's pending house notional
+/// for the per-account cap (D57 (1)); a fill's `opened_notional` is at most
+/// this. `None` for a leverage of 0 or a bound past u64.
+pub fn open_notional_bound(buy: bool, size: u64, acceptable_price: u64, max_collateral: u64, leverage: u32) -> Option<u64> {
+    if leverage == 0 {
+        return None;
+    }
+    let by_margin = max_collateral as u128 * leverage as u128 / 1_000;
+    let bound = if buy { by_margin.min(size as u128 * acceptable_price as u128 / SCALE as u128) } else { by_margin };
+    u64::try_from(bound).ok()
+}
+
+/// The open fee an order reserves at commit, `ceil(bound·open_fee_bps/1e4)`
+/// on its `open_notional_bound`: at least the fee of every fill within the
+/// bounds, at any price. `None` past u64.
+pub fn open_fee_reserve(bound: u64, open_fee_bps: u16) -> Option<u64> {
+    u64::try_from(ceil_u(bound as u128 * open_fee_bps as u128, BPS)).ok()
+}
+
 /// Exposure-ADL net trigger (also the LP-exit hard line): `hard_net > 0 && nn·1e4 > hard·B`.
 pub fn n_trig(net_notional: u128, hard_net_bps: u32, b: u128) -> bool {
     hard_net_bps > 0 && !le_mul(net_notional, BPS, hard_net_bps as u128, b)
@@ -1284,5 +1309,27 @@ mod tests {
     fn notional_floor_saturates() {
         assert_eq!(notional_floor(1_500_000, 75_000_001), 112_500_001);
         assert_eq!(notional_floor(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    /// D57: a buy's bound is the smaller of the price and margin bounds, a
+    /// sell's the margin bound alone; the fee reserve rounds up.
+    #[test]
+    fn open_notional_bound_and_fee_reserve() {
+        // 100 contracts at A = $75.50, 10x: $7,550 by price
+        let (size, a) = (100 * SCALE as u64, 75_500_000);
+        assert_eq!(open_notional_bound(true, size, a, 800_000_000, 10_000), Some(7_550_000_000));
+        // A margin bound below it: $700 at 10x = $7,000
+        assert_eq!(open_notional_bound(true, size, a, 700_000_000, 10_000), Some(7_000_000_000));
+        // A sell is bounded by margin only: $800 at 10x, however low A
+        assert_eq!(open_notional_bound(false, size, a, 800_000_000, 10_000), Some(8_000_000_000));
+        assert_eq!(open_notional_bound(false, size, 1, 800_000_000, 10_000), Some(8_000_000_000));
+        // floor(max_collateral·lev/1000): 1 unit at 1.5x
+        assert_eq!(open_notional_bound(false, 1, 1, 1, 1_500), Some(1));
+        assert_eq!(open_notional_bound(true, 1, 1, 1, 0), None);
+        assert_eq!(open_notional_bound(false, 1, 1, u64::MAX, 2_000), None);
+        assert_eq!(open_fee_reserve(7_550_000_000, 5), Some(3_775_000));
+        assert_eq!(open_fee_reserve(1, 5), Some(1));
+        assert_eq!(open_fee_reserve(0, 5), Some(0));
+        assert_eq!(open_fee_reserve(u64::MAX, 10_000), Some(u64::MAX));
     }
 }

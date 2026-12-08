@@ -258,6 +258,55 @@
       ]
     },
     {
+      "name": "cancel_expired",
+      "discriminator": [
+        248,
+        138,
+        112,
+        93,
+        177,
+        89,
+        249,
+        246
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "docs": [
+            "Anyone; recorded as `OrderCancelled.by`"
+          ],
+          "signer": true
+        },
+        {
+          "name": "owner",
+          "docs": [
+            "open's Position back; address-checked"
+          ],
+          "writable": true
+        },
+        {
+          "name": "user_account",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "docs": [
+            "The order's Position: an open's `Opening` one, closed here"
+          ],
+          "writable": true
+        },
+        {
+          "name": "order",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "cancel_oracle_feed",
       "discriminator": [
         60,
@@ -434,6 +483,64 @@
       "args": []
     },
     {
+      "name": "commit_order",
+      "discriminator": [
+        106,
+        167,
+        189,
+        186,
+        74,
+        113,
+        139,
+        232
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "user_account",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "lp_pool"
+        },
+        {
+          "name": "pyth_price_feed",
+          "docs": [
+            "the key (InvalidOracleAccount) and the update"
+          ]
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "writable": true
+        },
+        {
+          "name": "system_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "params",
+          "type": {
+            "defined": {
+              "name": "CommitOrderParams"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "create_referral_code",
       "discriminator": [
         206,
@@ -591,6 +698,74 @@
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "execute_order",
+      "discriminator": [
+        115,
+        61,
+        180,
+        24,
+        168,
+        32,
+        215,
+        20
+      ],
+      "accounts": [
+        {
+          "name": "executor",
+          "signer": true
+        },
+        {
+          "name": "owner",
+          "docs": [
+            "unfilled open's Position back; address-checked"
+          ],
+          "writable": true
+        },
+        {
+          "name": "user_account",
+          "writable": true
+        },
+        {
+          "name": "market",
+          "writable": true
+        },
+        {
+          "name": "lp_pool",
+          "writable": true
+        },
+        {
+          "name": "position",
+          "docs": [
+            "The order's Position, by address only: an open's is `Opening`"
+          ],
+          "writable": true
+        },
+        {
+          "name": "order",
+          "writable": true
+        },
+        {
+          "name": "price_update",
+          "docs": [
+            "the order's feed id and oracle program; not read on a price-free",
+            "cancellation"
+          ]
+        },
+        {
+          "name": "keeper_fee_account",
+          "docs": [
+            "The executor's UserAccount in this market, credited the keeper fee.",
+            "Optional: an owner executing their own order passes none (their",
+            "UserAccount is already `user_account`, and Anchor refuses a second",
+            "mutable copy with 2040)."
+          ],
+          "writable": true,
+          "optional": true
+        }
+      ],
+      "args": []
     },
     {
       "name": "init_lp_position",
@@ -1958,6 +2133,19 @@
       ]
     },
     {
+      "name": "PendingOrder",
+      "discriminator": [
+        37,
+        33,
+        135,
+        93,
+        153,
+        120,
+        206,
+        95
+      ]
+    },
+    {
       "name": "Position",
       "discriminator": [
         170,
@@ -3112,6 +3300,50 @@
       }
     },
     {
+      "name": "CommitOrderParams",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "nonce",
+            "docs": [
+              "`UserAccount.order_nonce + 1` (OrderNonceMismatch otherwise): seeds",
+              "the order and its Position, and becomes the new `order_nonce`."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "side",
+            "type": "u8"
+          },
+          {
+            "name": "size",
+            "type": "u64"
+          },
+          {
+            "name": "leverage",
+            "type": "u32"
+          },
+          {
+            "name": "acceptable_price",
+            "docs": [
+              "Worst acceptable execution price (6 decimals): a long fills at or",
+              "below it, a short at or above. Required (PriceBoundRequired)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "max_collateral",
+            "docs": [
+              "The most margin the trader posts at the fill price; a fill needing",
+              "more is not filled, with the keeper fee charged."
+            ],
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "CreateReferralCodeParams",
       "type": {
         "kind": "struct",
@@ -4222,6 +4454,30 @@
       }
     },
     {
+      "name": "OrderKind",
+      "docs": [
+        "What a `PendingOrder` does when executed. Tags are pinned (the keeper,",
+        "SDK and frontend decode byte 72); append new kinds at the end."
+      ],
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Open"
+          },
+          {
+            "name": "Close"
+          },
+          {
+            "name": "LpDeposit"
+          },
+          {
+            "name": "LpWithdraw"
+          }
+        ]
+      }
+    },
+    {
       "name": "OrderNotFilled",
       "docs": [
         "The qualifying update was found but the order did not fill. `reason` is",
@@ -4295,6 +4551,161 @@
           {
             "name": "refund",
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PendingOrder",
+      "docs": [
+        "One committed order (docs/lp-pool.md D57), filled at the first Pyth",
+        "update published at or after `target_time`. PDA",
+        "`[PendingOrder::SEED, owner, market, nonce (u64 LE)]`; closed on execute",
+        "or cancel, with the rent back to the owner.",
+        "",
+        "Offsets (with the discriminator) in comments; pinned by",
+        "`pending_order_layout_is_pinned` and `tests/fixtures/pending_order.bin`,",
+        "which the keeper decodes. `owner` and `market` sit at the same offsets",
+        "as on `Position`, so the same memcmp filters find both.",
+        "",
+        "The fields from 301 are the pool terms an open's fill depends on, as",
+        "commit saw them (D57 (13)): the skew pricing, the drawdown freeze line",
+        "and the drawdown peak. Execution decides the fill under these, so",
+        "neither a matured params proposal applied in the executor's transaction",
+        "(apply_pool_params is permissionless) nor a peak touched after t* at a",
+        "later price can change the outcome."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "market",
+            "type": "pubkey"
+          },
+          {
+            "name": "kind",
+            "type": {
+              "defined": {
+                "name": "OrderKind"
+              }
+            }
+          },
+          {
+            "name": "side",
+            "type": {
+              "defined": {
+                "name": "Side"
+              }
+            }
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "leverage",
+            "type": "u32"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "size",
+            "type": "u64"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "acceptable_price",
+            "type": "u64"
+          },
+          {
+            "name": "max_collateral",
+            "type": "u64"
+          },
+          {
+            "name": "reserved",
+            "type": "u64"
+          },
+          {
+            "name": "keeper_fee",
+            "type": "u64"
+          },
+          {
+            "name": "feed_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "oracle_program",
+            "type": "pubkey"
+          },
+          {
+            "name": "anchor_publish_time",
+            "type": "i64"
+          },
+          {
+            "name": "committed_at",
+            "type": "i64"
+          },
+          {
+            "name": "target_time",
+            "type": "i64"
+          },
+          {
+            "name": "exec_deadline",
+            "type": "i64"
+          },
+          {
+            "name": "referrer",
+            "type": "pubkey"
+          },
+          {
+            "name": "referral_discount_bps",
+            "type": "u16"
+          },
+          {
+            "name": "referral_reward_bps",
+            "type": "u16"
+          },
+          {
+            "name": "open_fee_bps",
+            "type": "u16"
+          },
+          {
+            "name": "min_shares_out",
+            "type": "u64"
+          },
+          {
+            "name": "skew_scale",
+            "type": "u64"
+          },
+          {
+            "name": "max_impact_bps",
+            "type": "u16"
+          },
+          {
+            "name": "dd_freeze_bps",
+            "type": "u16"
+          },
+          {
+            "name": "nps_peak",
+            "type": "u64"
+          },
+          {
+            "name": "nps_peak_at",
+            "type": "i64"
           }
         ]
       }
@@ -4714,6 +5125,16 @@
           {
             "name": "cash_hc",
             "type": "u64"
+          },
+          {
+            "name": "publish_time",
+            "docs": [
+              "`publish_time` of the pinned update `mark` came from (D57 (2)): at",
+              "most `liq_max_age_secs` old and not before the position's last fill.",
+              "Which update in that range a liquidation lands on is the",
+              "liquidator's choice; this lets monitoring measure it."
+            ],
+            "type": "i64"
           }
         ]
       }

@@ -14,11 +14,12 @@
 // The pusher only ever writes the push oracle's own accounts through Pyth's
 // SDK (@pythnetwork/pyth-solana-receiver, addUpdatePriceFeed on shard 0): it
 // holds no perps-core role and cannot move a market. Exit codes: 0 stopped
-// (SIGTERM/SIGINT or --once), 1 fatal, 2 configuration, 3 Hermes refused
-// the API key.
+// (SIGTERM/SIGINT or --once), 1 fatal, 2 configuration (the environment
+// only; a market whose liq_max_age_secs the policy cannot keep is an alarm,
+// D57 (2)), 3 Hermes refused the API key.
 import { Wallet } from '@coral-xyz/anchor';
 import { PythSolanaReceiver } from '@pythnetwork/pyth-solana-receiver';
-import { Keypair, type VersionedTransaction } from '@solana/web3.js';
+import { Keypair, SYSVAR_CLOCK_PUBKEY, type VersionedTransaction } from '@solana/web3.js';
 import { PYTH_PUSH_SHARD_ID } from '../../../frontend/src/config/pythFeeds';
 import { loadConfig, loadKeypair, type Config } from './config';
 import { feedsFor, storedQuote, type Feed } from './feeds';
@@ -26,8 +27,12 @@ import { HermesAuthError, HermesPool } from './hermes';
 import { feedState, sessionOpen, type FeedState } from './hours';
 import { errMsg, log } from './log';
 import { Registry, serve } from './metrics';
-import { backoffMs, decide, lagging, priorityFee, type Decision, type Quote } from './policy';
+import { decodeMarket, marketAddress } from './perps';
+import { backoffMs, checkPolicy, clockUnixTimestamp, decide, lagging, priorityFee, type Decision, type Quote } from './policy';
 import { Rpcs, sendInOrder, txCost } from './rpc';
+
+/** How often the markets' `liq_max_age_secs` are re-read (D57 (2)). */
+const MARKET_CHECK_MS = 60_000;
 
 // Re-exported for the lag watcher (src/watcher.ts)
 export { log } from './log';
@@ -36,7 +41,7 @@ export { loadConfig } from './config';
 export function pusherMetrics(reg = new Registry()) {
   return {
     reg,
-    onchainAge: reg.gauge('pusher_feed_onchain_age_seconds', 'Seconds since the publish time of the update in the pinned account'),
+    onchainAge: reg.gauge('pusher_feed_onchain_age_seconds', 'Cluster clock minus the publish time of the update in the pinned account'),
     onchainAgeMax: reg.gauge('pusher_feed_onchain_age_max_seconds', 'Largest on-chain age seen while the session was open, since start'),
     hermesAge: reg.gauge('pusher_feed_hermes_age_seconds', "Seconds since the publish time of Hermes' latest update"),
     state: reg.gauge('pusher_feed_state', 'Feed state (1 for the current one): live, closed, stalled, missing, bad, unknown'),
@@ -55,6 +60,8 @@ export function pusherMetrics(reg = new Registry()) {
     hermesErrors: reg.counter('pusher_hermes_errors_total', 'Hermes requests that failed on every endpoint'),
     rpcErrors: reg.counter('pusher_rpc_errors_total', 'RPC reads that failed on every endpoint'),
     tick: reg.gauge('pusher_last_tick_timestamp_seconds', 'Unix time of the last completed loop'),
+    liqMaxAge: reg.gauge('pusher_market_liq_max_age_seconds', "The market's liq_max_age_secs: the oldest pinned price liquidations accept"),
+    liqAgeTooShort: reg.gauge('pusher_market_liq_age_too_short', "1 while heartbeat + push latency + the keeper's guard is past the market's liq_max_age_secs"),
   };
 }
 export type PusherMetrics = ReturnType<typeof pusherMetrics>;
@@ -68,7 +75,12 @@ interface FeedRuntime {
   hermesAdvancedAt: number;
   lastPushAt: number | null;
   consecutiveFailures: number;
+  /** cluster clock minus the stored publish time (perps-core's age) */
   onchainAge: number | null;
+  /** the market's liq_max_age_secs, once read (D57 (2)) */
+  liqMaxAgeSecs: number | null;
+  /** whether heartbeat + push latency + the keeper's guard is past it */
+  liqAgeAlarmed: boolean;
   /** wall time since when the stored price has lagged Hermes (null: not lagging) */
   lagSince: number | null;
   lagAlarmed: boolean;
@@ -87,6 +99,8 @@ export class Pusher {
   private lastBalanceCheck = 0;
   private lastFee = { at: 0, value: 0 };
   private lastTickAt = 0;
+  private lastMarketCheck = 0;
+  private clockMissingLogged = false;
   private fatal: string | null = null;
 
   constructor(readonly cfg: Config, metrics = pusherMetrics()) {
@@ -108,7 +122,7 @@ export class Pusher {
       // pusher would keep a feed fresh that no market pins
       const sdk = this.sdk.getPriceFeedAccountAddress(PYTH_PUSH_SHARD_ID, f.id);
       if (!sdk.equals(f.account)) throw new Error(`${f.commodity}: SDK feed account ${sdk} differs from ${f.account}`);
-      this.rt.set(f.commodity, { state: 'unknown', lastHermesPublish: 0, hermesAdvancedAt: Date.now() / 1000, lastPushAt: null, consecutiveFailures: 0, onchainAge: null, lagSince: null, lagAlarmed: false });
+      this.rt.set(f.commodity, { state: 'unknown', lastHermesPublish: 0, hermesAdvancedAt: Date.now() / 1000, lastPushAt: null, consecutiveFailures: 0, onchainAge: null, liqMaxAgeSecs: null, liqAgeAlarmed: false, lagSince: null, lagAlarmed: false });
     }
   }
 
@@ -126,7 +140,7 @@ export class Pusher {
       feeds: Object.fromEntries(
         this.feeds.map((f) => {
           const r = this.rt.get(f.commodity)!;
-          return [f.commodity, { account: f.account.toBase58(), state: r.state, onchainAgeSecs: r.onchainAge, lastPushAt: r.lastPushAt, consecutiveFailures: r.consecutiveFailures }];
+          return [f.commodity, { account: f.account.toBase58(), state: r.state, onchainAgeSecs: r.onchainAge, liqMaxAgeSecs: r.liqMaxAgeSecs, liqAgeTooShort: r.liqAgeAlarmed, lastPushAt: r.lastPushAt, consecutiveFailures: r.consecutiveFailures }];
         })
       ),
     };
@@ -163,13 +177,16 @@ export class Pusher {
       cuMargin: this.cfg.cuMargin,
       jitoTipLamports: this.cfg.jitoTipLamports,
       feeds: this.feeds.map((f) => ({ commodity: f.commodity, id: f.id, account: f.account.toBase58() })),
+      markets: this.cfg.markets ? { program: this.cfg.markets.program.toBase58(), mint: this.cfg.markets.mint.toBase58() } : null,
       dryRun: this.cfg.dryRun,
     });
+    if (!this.cfg.markets) log('liqAgeUnchecked', { message: 'PERPS_COLLATERAL_MINT unset: the policy is checked against the default liq_max_age_secs only' });
     let failures = 0;
     while (!this.stopping) {
       const started = Date.now();
       try {
         await this.checkBalance();
+        await this.checkMarkets();
         await this.tick();
         failures = 0;
         this.lastTickAt = Date.now() / 1000;
@@ -202,6 +219,55 @@ export class Pusher {
     if (low) log('lowBalance', { payer: this.payer.publicKey.toBase58(), sol, min: this.cfg.minBalanceSol });
   }
 
+  /**
+   * D57 (2): read each commodity's market, at the first pass and every
+   * MARKET_CHECK_MS after (`force`: now), and check the policy against its
+   * `liq_max_age_secs` (checkPolicy). A market that fails is an alarm,
+   * `liqAgeTooShort`, logged when it starts and ends, at start as later: the
+   * pusher keeps pushing every feed, that market's included. Exiting would
+   * stop every feed's pushes, and systemd does not restart an exit 2. A
+   * market not created yet is skipped; a failed read is retried at the next
+   * check.
+   */
+  async checkMarkets(force = false): Promise<void> {
+    const mc = this.cfg.markets;
+    if (!mc || (!force && Date.now() - this.lastMarketCheck < MARKET_CHECK_MS)) return;
+    this.lastMarketCheck = Date.now();
+    const addresses = this.feeds.map((f) => marketAddress(mc.mint, f.commodity, mc.program));
+    let infos;
+    try {
+      infos = await this.rpcs.read((c) => c.getMultipleAccountsInfo(addresses));
+    } catch (e) {
+      this.m.rpcErrors.inc();
+      log('error', { message: `reading the markets: ${errMsg(e)}` });
+      return;
+    }
+    this.feeds.forEach((f, i) => {
+      const info = infos[i];
+      if (!info || !info.owner.equals(mc.program)) return;
+      const r = this.rt.get(f.commodity)!;
+      let liqMaxAgeSecs: number;
+      try {
+        liqMaxAgeSecs = decodeMarket(info.data).liqMaxAgeSecs;
+      } catch (e) {
+        log('error', { commodity: f.commodity, market: addresses[i].toBase58(), message: errMsg(e) });
+        return;
+      }
+      r.liqMaxAgeSecs = liqMaxAgeSecs;
+      this.m.liqMaxAge.set(liqMaxAgeSecs, { feed: f.commodity });
+      let problem: string | null = null;
+      try {
+        checkPolicy(this.cfg.policy, liqMaxAgeSecs, `the ${f.commodity} market`);
+      } catch (e) {
+        problem = errMsg(e);
+      }
+      if (problem && !r.liqAgeAlarmed) log('liqAgeTooShort', { commodity: f.commodity, market: addresses[i].toBase58(), liqMaxAgeSecs, message: problem });
+      if (!problem && r.liqAgeAlarmed) log('liqAgeOk', { commodity: f.commodity, liqMaxAgeSecs });
+      r.liqAgeAlarmed = problem !== null;
+      this.m.liqAgeTooShort.set(problem ? 1 : 0, { feed: f.commodity });
+    });
+  }
+
   private setState(f: Feed, r: FeedRuntime, s: FeedState, fields: Record<string, unknown> = {}): void {
     for (const x of STATES) this.m.state.set(x === s ? 1 : 0, { feed: f.commodity, state: x });
     if (r.state === s) return;
@@ -218,12 +284,21 @@ export class Pusher {
         if (!(e instanceof HermesAuthError)) this.m.hermesErrors.inc();
         throw e;
       }),
-      this.rpcs.read((c) => c.getMultipleAccountsInfo(this.feeds.map((f) => f.account))).catch((e) => {
+      // The Clock sysvar in the same read: perps-core ages a price by the
+      // cluster clock, which trails wall time by about a second (D57 (3))
+      this.rpcs.read((c) => c.getMultipleAccountsInfo([...this.feeds.map((f) => f.account), SYSVAR_CLOCK_PUBKEY])).catch((e) => {
         this.m.rpcErrors.inc();
         throw e;
       }),
     ]);
     const now = Date.now() / 1000;
+    const clock = infos[this.feeds.length];
+    const fromClock = clock ? clockUnixTimestamp(clock.data) : null;
+    if (fromClock === null && !this.clockMissingLogged) {
+      log('warn', { message: 'no Clock sysvar in the read: ages are measured by wall time' });
+      this.clockMissingLogged = true;
+    }
+    const chainNow = fromClock ?? Math.floor(now);
     const due: { feed: Feed; d: Decision }[] = [];
     this.feeds.forEach((feed, i) => {
       const r = this.rt.get(feed.commodity)!;
@@ -237,7 +312,7 @@ export class Pusher {
         this.setState(feed, r, 'bad', { account: feed.account.toBase58(), message: errMsg(e) });
         return;
       }
-      r.onchainAge = stored ? now - stored.publishTime : null;
+      r.onchainAge = stored ? chainNow - stored.publishTime : null;
       if (stored) {
         this.m.onchainAge.set(Math.round(r.onchainAge!), { feed: feed.commodity });
         if (open) this.m.onchainAgeMax.set(Math.max(this.m.onchainAgeMax.get({ feed: feed.commodity }) ?? 0, Math.round(r.onchainAge!)), { feed: feed.commodity });
@@ -267,7 +342,7 @@ export class Pusher {
         r.lagSince = null;
         r.lagAlarmed = false;
       }
-      const d = decide(stored, hq, Math.floor(now), this.cfg.policy);
+      const d = decide(stored, hq, chainNow, this.cfg.policy);
       if (d.push) due.push({ feed, d });
     });
     if (!due.length || this.stopping) return;

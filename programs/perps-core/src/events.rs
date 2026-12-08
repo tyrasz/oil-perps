@@ -58,6 +58,11 @@ pub struct PositionLiquidated {
     pub solvency_hc: u64,
     pub bad_debt_hc: u64,
     pub cash_hc: u64,
+    /// `publish_time` of the pinned update `mark` came from (D57 (2)): at
+    /// most `liq_max_age_secs` old and not before the position's last fill.
+    /// Which update in that range a liquidation lands on is the
+    /// liquidator's choice; this lets monitoring measure it.
+    pub publish_time: i64,
 }
 
 #[event]

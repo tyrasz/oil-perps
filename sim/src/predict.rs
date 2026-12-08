@@ -228,8 +228,10 @@ pub fn venue_fill(
     if n > venue.max_fill_notional as i128 {
         return Err(core("FillTooLarge"));
     }
-    let cap = |oi: u64| oi.checked_add(size).map_or(false, |x| x <= m.max_open_interest);
-    if !(cap(m.long_open_interest) && cap(m.short_open_interest)) {
+    // Counting the pending orders' reserved OI (D57 (1))
+    let fits_long = model::oi_fits(m.long_open_interest, m.pending_long_oi, size, m.max_open_interest);
+    let fits_short = model::oi_fits(m.short_open_interest, m.pending_short_oi, size, m.max_open_interest);
+    if !(fits_long && fits_short) {
         return Err(core("OpenInterestCapExceeded"));
     }
     let t = leg(m, taker, size, price, o.price, now)?;

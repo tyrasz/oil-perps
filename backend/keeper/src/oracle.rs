@@ -1,4 +1,4 @@
-//! The market price as perps-core reads it (`oracle::read_price`,
+//! The market price as perps-core reads it (`oracle::read_price_at`,
 //! docs/lp-pool.md D47), so the keeper sends no liquidation, ADL, settle or
 //! funding crank the program would refuse on its price.
 //!
@@ -7,8 +7,13 @@
 //! the program's order: the pinned key (`Market.pyth_price_feed`), owner ==
 //! `Market.oracle_program` (here the RPC account's owner), at least 133
 //! bytes, the discriminator, a `Full` verification level, the feed id
-//! (`Market.pyth_feed_id`), `pyth_receiver::is_fresh` (60 s old or 60 s ahead at most, D52), then
-//! `validate_price` (positive and representable in 6 dp, confidence, floor).
+//! (`Market.pyth_feed_id`), `pyth_receiver::is_fresh` (at most the max age
+//! old, at most 60 s ahead, D52), then `validate_price` (positive and
+//! representable in 6 dp, confidence, floor). The max age is
+//! `MAX_PRICE_AGE_SECS` (60) for funding and settle, and the market's
+//! `liq_max_age_secs` (15 by default) for liquidate and adl (D57 (2)),
+//! whose second bound, the position's last fill, is
+//! `PositionData::accepts_price_published_at`.
 
 use crate::ix::KeeperResult;
 use crate::price::{self, PriceRejection};
@@ -31,6 +36,15 @@ pub const ERR_INVALID_ORACLE_ACCOUNT: u32 = 6031;
 pub const ERR_ORACLE_NOT_FULLY_VERIFIED: u32 = 6093;
 pub const ERR_ORACLE_FEED_ID_MISMATCH: u32 = 6094;
 
+/// A price the program would read and the `publish_time` of the update it
+/// came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OraclePrice {
+    /// 6 decimals, after `validate_price`.
+    pub price: u64,
+    pub publish_time: i64,
+}
+
 /// Why the program would refuse the market's price, in the order it checks.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OracleRejection {
@@ -43,8 +57,9 @@ pub enum OracleRejection {
     Unparsable(ParseRejection),
     /// A Full update for another feed.
     FeedIdMismatch { feed_id: [u8; 32] },
-    /// More than `MAX_PRICE_AGE_SECS` old, or more than `MAX_FUTURE_PUBLISH_SECS` ahead of `now`.
-    Stale { publish_time: i64, now: i64 },
+    /// More than `max_age` seconds old, or more than
+    /// `MAX_FUTURE_PUBLISH_SECS` ahead of `now`.
+    Stale { publish_time: i64, now: i64, max_age: u64 },
     /// `validate_price` refused it.
     Price { rejection: PriceRejection, price: i64, conf: u64, expo: i32 },
 }
@@ -85,8 +100,8 @@ impl fmt::Display for OracleRejection {
             OracleRejection::FeedIdMismatch { feed_id } => {
                 write!(f, "Oracle account rejected: feed id {} is not the market's", hex(feed_id))
             }
-            OracleRejection::Stale { publish_time, now } => {
-                write!(f, "Oracle price is stale (published {}, now {}, max age {} s)", publish_time, now, price::MAX_PRICE_AGE_SECS)
+            OracleRejection::Stale { publish_time, now, max_age } => {
+                write!(f, "Oracle price is stale (published {}, now {}, max age {} s)", publish_time, now, max_age)
             }
             OracleRejection::Price { rejection, price, conf, expo } => {
                 write!(f, "Oracle price rejected: {:?} (price={}, conf={}, expo={})", rejection, price, conf, expo)
@@ -99,14 +114,31 @@ impl fmt::Display for OracleRejection {
 impl std::error::Error for OracleRejection {}
 
 /// Fetch the market's feed account and return the 6-decimal price the
-/// program would read at `now`.
+/// program's `read_price` would read at `now` (60 s: funding, settle).
 pub fn fetch_oracle_price(client: &RpcClient, market: &MarketData, now: i64) -> KeeperResult<u64> {
+    Ok(fetch_pinned_price(client, market, now, price::MAX_PRICE_AGE_SECS)?.price)
+}
+
+/// The pinned price liquidate and adl would read at `now`: at most the
+/// market's `liq_max_age()` old (D57 (2)), with its publish time, which a
+/// position's last fill must not postdate (`accepts_price_published_at`).
+pub fn fetch_liq_price(client: &RpcClient, market: &MarketData, now: i64) -> KeeperResult<OraclePrice> {
+    fetch_pinned_price(client, market, now, market.liq_max_age())
+}
+
+fn fetch_pinned_price(client: &RpcClient, market: &MarketData, now: i64, max_age: u64) -> KeeperResult<OraclePrice> {
     let account = client.get_account(&market.pyth_price_feed)?;
-    Ok(read_price(&market.pyth_price_feed, &account.owner, &account.data, market, now)?)
+    Ok(read_price_max_age(&market.pyth_price_feed, &account.owner, &account.data, market, now, max_age)?)
 }
 
 /// `oracle::read_price` on an account's key, owner and data.
 pub fn read_price(key: &Pubkey, owner: &Pubkey, data: &[u8], market: &MarketData, now: i64) -> Result<u64, OracleRejection> {
+    read_price_max_age(key, owner, data, market, now, price::MAX_PRICE_AGE_SECS).map(|p| p.price)
+}
+
+/// `oracle::read_price_at`: `read_price`'s checks with a `max_age` of the
+/// caller's, returning the update's publish time with the price.
+pub fn read_price_max_age(key: &Pubkey, owner: &Pubkey, data: &[u8], market: &MarketData, now: i64, max_age: u64) -> Result<OraclePrice, OracleRejection> {
     if *key != market.pyth_price_feed {
         return Err(OracleRejection::WrongAccount { key: *key });
     }
@@ -117,10 +149,11 @@ pub fn read_price(key: &Pubkey, owner: &Pubkey, data: &[u8], market: &MarketData
     if update.feed_id != market.pyth_feed_id {
         return Err(OracleRejection::FeedIdMismatch { feed_id: update.feed_id });
     }
-    if !is_fresh(update.publish_time, now, price::MAX_PRICE_AGE_SECS) {
-        return Err(OracleRejection::Stale { publish_time: update.publish_time, now });
+    if !is_fresh(update.publish_time, now, max_age) {
+        return Err(OracleRejection::Stale { publish_time: update.publish_time, now, max_age });
     }
-    validated_price(update.price, update.conf, update.exponent, market)
+    let price = validated_price(update.price, update.conf, update.exponent, market)?;
+    Ok(OraclePrice { price, publish_time: update.publish_time })
 }
 
 /// `validate_price` with the market's confidence limit and floor.
@@ -203,7 +236,7 @@ mod tests {
         assert!(read(FULL, &m, PUBLISHED + 60).is_ok());
         assert!(read(FULL, &m, PUBLISHED - 60).is_ok()); // published ahead of the chain clock
         for now in [PUBLISHED + 61, PUBLISHED - 61, PUBLISHED + 3_600, 0] {
-            assert_eq!(read(FULL, &m, now), Err(OracleRejection::Stale { publish_time: PUBLISHED, now }), "now {}", now);
+            assert_eq!(read(FULL, &m, now), Err(OracleRejection::Stale { publish_time: PUBLISHED, now, max_age: 60 }), "now {}", now);
         }
         assert_eq!(code(read(FULL, &m, PUBLISHED + 61)), ERR_STALE_ORACLE_PRICE);
         // A frozen mock (SetPrice with status 0/2/3) is just an old update
@@ -288,9 +321,31 @@ mod tests {
         assert_eq!(code(read(&at(-1, 0, -8), &market(), PUBLISHED + 61)), ERR_STALE_ORACLE_PRICE);
     }
 
+    /// liquidate and adl read at the market's `liq_max_age()` (15 s by
+    /// default, D57 (2)), inclusive, where funding and settle read 60 s;
+    /// the read returns the update's publish time with the price.
+    #[test]
+    fn liquidation_reads_are_at_most_liq_max_age_old() {
+        let m = market();
+        let liq = |now: i64, m: &MarketData| read_price_max_age(&feed(), &ORACLE, FULL, m, now, m.liq_max_age());
+        assert_eq!(liq(PUBLISHED + 15, &m), Ok(OraclePrice { price: 75_123_456, publish_time: PUBLISHED }));
+        let stale = liq(PUBLISHED + 16, &m).unwrap_err();
+        assert_eq!(stale, OracleRejection::Stale { publish_time: PUBLISHED, now: PUBLISHED + 16, max_age: 15 });
+        assert_eq!(stale.program_error(), ERR_STALE_ORACLE_PRICE);
+        assert_eq!(stale.to_string(), format!("Oracle price is stale (published {}, now {}, max age 15 s); program error 6009", PUBLISHED, PUBLISHED + 16));
+        // The same price is good for funding and settle
+        assert_eq!(read(FULL, &m, PUBLISHED + 16), Ok(75_123_456));
+        // A market's own bound, and 60 s ahead as for any read
+        let m30 = MarketData { liq_max_age_secs: 30, ..market() };
+        assert!(liq(PUBLISHED + 30, &m30).is_ok());
+        assert!(liq(PUBLISHED + 31, &m30).is_err());
+        assert!(liq(PUBLISHED - 60, &m).is_ok());
+        assert!(liq(PUBLISHED - 61, &m).is_err());
+    }
+
     #[test]
     fn rejections_read_as_the_programs_errors() {
-        assert!(OracleRejection::Stale { publish_time: 1, now: 100 }.to_string().contains("stale"));
+        assert!(OracleRejection::Stale { publish_time: 1, now: 100, max_age: 60 }.to_string().contains("stale"));
         let e = OracleRejection::FeedIdMismatch { feed_id: OIL_FEED_ID }.to_string();
         assert!(e.contains("925ca92ff005ae94"), "{}", e);
         let e: Box<dyn std::error::Error + Send + Sync> = Box::new(OracleRejection::Unparsable(ParseRejection::NotFullyVerified));

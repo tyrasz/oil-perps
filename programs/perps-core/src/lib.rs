@@ -258,4 +258,19 @@ pub mod perps_core {
     pub fn cancel_oracle_feed(ctx: Context<CancelOracleFeed>) -> Result<()> {
         instructions::oracle_admin::cancel_oracle_feed(ctx)
     }
+
+    // Delayed orders (docs/lp-pool.md D57). The owner commits; anyone
+    // executes with the qualifying Pyth update before the deadline, or
+    // cancels at or after it
+    pub fn commit_order(ctx: Context<CommitOrder>, params: CommitOrderParams) -> Result<()> {
+        instructions::commit_order::handler(ctx, params)
+    }
+
+    pub fn execute_order(ctx: Context<ExecuteOrder>) -> Result<()> {
+        instructions::execute_order::handler(ctx)
+    }
+
+    pub fn cancel_expired(ctx: Context<CancelExpired>) -> Result<()> {
+        instructions::cancel_expired::handler(ctx)
+    }
 }

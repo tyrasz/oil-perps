@@ -126,10 +126,24 @@ pub struct MarketData {
     pub conf_adverse_fill: bool,
 }
 
+/// `DEFAULT_LIQ_MAX_AGE_SECS` (state/market.rs, D57 (2)): what
+/// `Market::liq_max_age()` reads a `liq_max_age_secs` of 0 as.
+pub const DEFAULT_LIQ_MAX_AGE_SECS: u32 = 15;
+
 impl MarketData {
     /// `Market::LEN`.
     #[cfg(test)]
     pub const LEN: usize = 524;
+
+    /// `Market::liq_max_age()` (D57 (2)): the oldest pinned price, in
+    /// seconds, that liquidate and adl accept; 0 reads as the default.
+    pub fn liq_max_age(&self) -> u64 {
+        if self.liq_max_age_secs == 0 {
+            DEFAULT_LIQ_MAX_AGE_SECS as u64
+        } else {
+            self.liq_max_age_secs as u64
+        }
+    }
 
     pub fn is_settled(&self) -> bool {
         self.settlement_price > 0
@@ -391,8 +405,8 @@ pub struct LpPositionData {
     pub claim_nonce: u64,
 }
 
-/// Mirrors `PendingOrder` (PendingOrder::LEN = 365; 301 bytes with the
-/// discriminator, then 64 bytes of padding, D57 (13)). PDA
+/// Mirrors `PendingOrder` (PendingOrder::LEN = 365; 329 bytes with the
+/// discriminator, then 36 bytes of padding, D57 (13)). PDA
 /// `[b"order", owner, market, nonce (u64 LE)]`. `owner` and `market` sit at
 /// Position's offsets (8, 40), so a scan by owner or market also filters on
 /// the discriminator. The executor is backend/pusher's (D57 (7)); the keeper
@@ -425,6 +439,11 @@ pub struct PendingOrderData {
     pub referral_reward_bps: u16,   // 289
     pub open_fee_bps: u16,          // 291
     pub min_shares_out: u64,        // 293
+    pub skew_scale: u64,            // 301  opens: the pool terms at commit (D57 (13))
+    pub max_impact_bps: u16,        // 309
+    pub dd_freeze_bps: u16,         // 311
+    pub nps_peak: u64,              // 313
+    pub nps_peak_at: i64,           // 321
 }
 
 #[allow(dead_code)]
@@ -432,6 +451,9 @@ impl PendingOrderData {
     /// `PendingOrder::LEN`.
     #[cfg(test)]
     pub const LEN: usize = 365;
+    /// `PendingOrder::PADDING`.
+    #[cfg(test)]
+    pub const PADDING: usize = 36;
     /// sha256("account:PendingOrder")[..8], for a memcmp filter at offset 0.
     pub const DISCRIMINATOR: [u8; 8] = [37, 33, 135, 93, 153, 120, 206, 95];
     /// `PendingOrder::SEED`.
@@ -582,7 +604,7 @@ mod tests {
     /// (state/order.rs), every field distinct, and check every field.
     #[test]
     fn keeper_pending_order_layout_is_pinned() {
-        assert_eq!(PENDING_ORDER_FIXTURE.len(), PendingOrderData::LEN - 64);
+        assert_eq!(PENDING_ORDER_FIXTURE.len(), PendingOrderData::LEN - PendingOrderData::PADDING);
         assert_eq!(PendingOrderData::DISCRIMINATOR, anchor_discriminator("account", "PendingOrder"));
         assert_eq!(&PENDING_ORDER_FIXTURE[..8], PendingOrderData::DISCRIMINATOR);
         let program = Pubkey::new_unique();
@@ -606,6 +628,8 @@ mod tests {
         assert_eq!(o.referrer, Pubkey::new_from_array([0x66; 32]));
         assert_eq!([o.referral_discount_bps, o.referral_reward_bps, o.open_fee_bps], [0x0201, 0x0202, 0x0203]);
         assert_eq!(o.min_shares_out, 0x0800_0000_0000_000c);
+        assert_eq!((o.skew_scale, o.max_impact_bps, o.dd_freeze_bps), (0x0800_0000_0000_000d, 0x0204, 0x0205));
+        assert_eq!((o.nps_peak, o.nps_peak_at), (0x0800_0000_0000_000e, -0x0800_0000_0000_000f));
         // Byte offsets the executor and the sweep filter or read: owner and
         // market at Position's 8 and 40, kind 72, nonce 79, exec_deadline 247
         let f = PENDING_ORDER_FIXTURE;
@@ -614,6 +638,7 @@ mod tests {
         assert_eq!(&f[79..87], &o.nonce.to_le_bytes());
         assert_eq!(&f[247..255], &o.exec_deadline.to_le_bytes());
         assert_eq!(&f[293..301], &o.min_shares_out.to_le_bytes());
+        assert_eq!(&f[321..329], &o.nps_peak_at.to_le_bytes());
         // And it re-serialises to the same bytes
         let mut out = f[..8].to_vec();
         out.extend(borsh::to_vec(&o).unwrap());
@@ -714,6 +739,16 @@ mod tests {
         let program = Pubkey::new_unique();
         b[..8].copy_from_slice(&anchor_discriminator("account", "Market"));
         assert_eq!(decode_account::<MarketData>(&program, &b, &program, "Market"), Some(m));
+    }
+
+    /// `liq_max_age()` reads 0 as perps-core's default, which is the
+    /// mirror's constant.
+    #[test]
+    fn liq_max_age_reads_zero_as_the_programs_default() {
+        let src = include_str!("../../../programs/perps-core/src/state/market.rs");
+        assert!(src.contains(&format!("pub const DEFAULT_LIQ_MAX_AGE_SECS: u32 = {};", DEFAULT_LIQ_MAX_AGE_SECS)));
+        assert_eq!(MarketData::default().liq_max_age(), 15);
+        assert_eq!(MarketData { liq_max_age_secs: 7, ..Default::default() }.liq_max_age(), 7);
     }
 
     /// perps-core's `Market::LEN` sum (state/market.rs) is the mirror's.

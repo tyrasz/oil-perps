@@ -36,6 +36,12 @@ mod trading;
 // The PriceUpdateV2 oracle: read_price's checks and the feed rotation (D47)
 #[path = "oracle/mod.rs"]
 mod oracle;
+// Liquidation, ADL and venue freshness and pending-close voiding (D57 (2), (11))
+#[path = "liq_freshness/mod.rs"]
+mod liq_freshness;
+// Delayed open orders: commit_order, execute_order, cancel_expired (D57)
+#[path = "orders/mod.rs"]
+mod orders;
 
 const USDC: u64 = 1_000_000;
 /// Stands in for the Pyth program: owner of every test price feed.

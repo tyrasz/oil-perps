@@ -2,7 +2,7 @@
 
 `backend/pusher` keeps every market's Pyth feed account fresh, watches that it stays fresh, and pauses a market whose feed lags. Each market pins the push oracle's shard-0 `PriceUpdateV2` account for its feed id ([lp-pool.md](lp-pool.md) D47, D51). On mainnet, Pyth sponsors only XAU/USD among the market feeds, every 30–60 s; OIL (WTI1M), NATGAS (HHGAS1M) and COPPER have no account at all (D53, re-read 2026-12-05). So the protocol pushes every feed itself: §18 #19 and #21 make that a launch requirement. Decisions are D54 (first pusher), D55 (lag watcher) and D56 (this service).
 
-Contents: [architecture](#architecture), [configuration](#configuration), [triggers](#triggers), [market hours](#market-hours), [hermes](#hermes), [sending](#sending), [metrics](#metrics), [monitor](#monitor), [guardian lag watcher](#guardian-lag-watcher), [keys](#keys), [deploying](#deploying), [failure modes and runbook](#failure-modes-and-runbook), [costs](#costs), [the price-selection caveat](#the-price-selection-caveat), [step 0: timing measurements](#step-0-timing-measurements), [tests](#tests), [Pyth programs on localnet](#pyth-programs-on-localnet), [going live](#going-live).
+Contents: [architecture](#architecture), [configuration](#configuration), [triggers](#triggers), [liquidation bound](#liquidation-bound), [market hours](#market-hours), [hermes](#hermes), [sending](#sending), [metrics](#metrics), [monitor](#monitor), [guardian lag watcher](#guardian-lag-watcher), [keys](#keys), [deploying](#deploying), [failure modes and runbook](#failure-modes-and-runbook), [costs](#costs), [the price-selection caveat](#the-price-selection-caveat), [step 0: timing measurements](#step-0-timing-measurements), [tests](#tests), [Pyth programs on localnet](#pyth-programs-on-localnet), [going live](#going-live).
 
 ## Architecture
 
@@ -32,7 +32,7 @@ We chose the in-repo service. It takes the feed ids, the program pair and the ad
 
 One pass of the pusher (every `POLL_MS`):
 
-1. Read Hermes' latest parsed prices for every feed and the pinned accounts (`getMultipleAccounts`), in parallel.
+1. Read Hermes' latest parsed prices for every feed and, in one `getMultipleAccounts`, the pinned accounts and the Clock sysvar, in parallel.
 2. Per feed: classify the account (`missing`, or `bad`: wrong owner, not Full, another feed id, so never pushed over), the session (`closed`, `live`, `stalled`) and decide ([triggers](#triggers)).
 3. For the feeds due: fetch the signed update for just those feeds, build with the SDK (VAA post + verify, one `update_price_feed` per feed, close the encoded VAA), sign and [send](#sending).
 4. Read back each transaction's compute units and fee for the metrics.
@@ -49,7 +49,10 @@ Commodities come from the command line, else every one with a feed id in `fronte
 | `RPC_URLS` | mainnet-beta | comma-separated: reads fail over; every one gets each transaction |
 | `JITO_URL`, `JITO_TIP_LAMPORTS` | none, 0 | an extra send-only endpoint, and a tip transfer in the first transaction of each push |
 | `PUSHER_KEYPAIR` | `ANCHOR_WALLET`, then `~/.config/solana/id.json` | the fee payer ([keys](#keys)) |
-| `HEARTBEAT_SECS` | 5 | push when the stored update is this old; at most 10 (§18 #21) |
+| `HEARTBEAT_SECS` | 5 | push when the stored update is this old by the cluster clock; at most 10 (§18 #21), and with `PUSH_LATENCY_SECS` and the keeper's 2 s guard within the default `liq_max_age_secs`, 15 s ([liquidation bound](#liquidation-bound)) |
+| `PUSH_LATENCY_SECS` | 3 | the time a heartbeat push takes to land once due (a poll, Hermes, confirmation), budgeted against `liq_max_age_secs`; at most 30 |
+| `PERPS_COLLATERAL_MINT` | none | the markets' collateral mint: with it the pusher also reads each commodity's market and checks the policy against its own `liq_max_age_secs` (an alarm, not an exit) |
+| `PERPS_PROGRAM_ID` | `Fg6Pa…` | with `PERPS_COLLATERAL_MINT` |
 | `DEVIATION_BPS` | 10 | push when Hermes moved this far from the stored price; at most 10 |
 | `CONF_CHANGE_BPS` | 5 | push when conf/price moved this many bps |
 | `LAG_ALERT_BPS` | 10 | log `lag` (warn) past this (at least `DEVIATION_BPS`) |
@@ -65,7 +68,7 @@ Commodities come from the command line, else every one with a feed id in `fronte
 
 Flags: `--once` (one pass, exit 1 if it failed), `--dry-run` (read, decide and build transactions; no key is loaded, nothing is signed or sent).
 
-Exit codes: 0 stopped (SIGTERM/SIGINT, or `--once`), 1 fatal, 2 configuration, 3 Hermes refused the API key.
+Exit codes: 0 stopped (SIGTERM/SIGINT, or `--once`), 1 fatal, 2 configuration (the environment only: a policy that cannot keep a market at the default `liq_max_age_secs`), 3 Hermes refused the API key. systemd does not restart 2 or 3. A market whose own bound the policy cannot keep is never an exit ([liquidation bound](#liquidation-bound)).
 
 ## Triggers
 
@@ -75,9 +78,23 @@ Exit codes: 0 stopped (SIGTERM/SIGINT, or `--once`), 1 fatal, 2 configuration, 3
 2. Hermes **not newer** than the account: never push. Off hours Hermes repeats the last update, and the push oracle skips an update that is not newer anyway. The transaction would succeed, change nothing and cost the fee ([tests](#tests), step 5).
 3. **deviation** ≥ `DEVIATION_BPS` (integer bps of the stored price, rounded up, across exponents).
 4. **confidence**: conf/|price| differs from the stored ratio by ≥ `CONF_CHANGE_BPS`. perps-core refuses a price whose ratio is above the market's `max_confidence_bps`, so a widening band matters even on a flat price.
-5. **heartbeat**: the stored update is ≥ `HEARTBEAT_SECS` old.
+5. **heartbeat**: the stored update is ≥ `HEARTBEAT_SECS` old by the cluster clock (`Clock::unix_timestamp`, from the Clock sysvar read with the accounts). That is the clock perps-core ages a price by; wall time runs about a second ahead of it (D57 (3)). If an RPC returns no Clock sysvar, the pass falls back to wall time and logs a `warn` once.
 
 Every due feed goes into one push: one VAA serves them all ([costs](#costs)).
+
+## Liquidation bound
+
+Since D57 (2), `liquidate` and `adl` read the pinned price only while it is at most the market's `liq_max_age_secs` old (15 s by default, 1 to 60), where every other read allows `MAX_PRICE_AGE_SECS` (60 s). They also refuse a price published before the position's last fill (`OraclePriceBeforeFill`).
+
+The Rust keeper's liquidator (`backend/keeper`) runs every 3 s. It skips a pass, with a warning, once the pinned price's age plus 2 s of landing time (`LIQ_AGE_GUARD_SECS`) is past `liq_max_age_secs`, so it does not send liquidations that would land on a stale price; the ADL loop does the same. It also leaves out positions whose last fill is newer than the pinned price, and treats `StaleOraclePrice` and `OraclePriceBeforeFill` refusals as transient: the next push lifts them.
+
+A quiet feed is pushed once it is `HEARTBEAT_SECS` old, and the push lands `PUSH_LATENCY_SECS` or so later, so the pinned price gets up to `HEARTBEAT_SECS + PUSH_LATENCY_SECS` old. That age plus the keeper's 2 s must stay within `liq_max_age_secs`; otherwise the keeper sits idle, and past the bound liquidations fail `StaleOraclePrice`, for part of every quiet cycle. The defaults leave 5 s of margin: 5 + 3 + 2 = 10 s against 15 s. The on-chain age reached 8.9 s in D56's live run. `KEEPER_LIQ_AGE_GUARD_SECS` in `src/policy.ts` mirrors the keeper's constant, and the self-test pins it to the keeper's source.
+
+`checkPolicy` enforces it:
+
+- **At configuration, always:** against the default 15 s, the bound `initialize_market` writes. A policy that fails is a configuration error: exit 2.
+- **With `PERPS_COLLATERAL_MINT`:** the pusher also reads each commodity's market (`Market.liq_max_age_secs`, byte 447; 0 reads as 15, as on chain) at its first pass and every minute after. A market whose bound the policy cannot keep is an alarm, at start as later: the pusher logs `liqAgeTooShort` (alarm) and sets `pusher_market_liq_age_too_short{feed}`, then `liqAgeOk` once it is fixed. It keeps pushing every feed, that market's included. An exit would not help: the admin can lower a bound at any time, systemd does not restart an exit 2, and a pusher that stayed down after its next restart would leave every market's price stale. A market not created yet is skipped. The bound is in `/health` (`liqMaxAgeSecs`, `liqAgeTooShort`) and `/metrics`.
+- **Without it:** the pusher logs `liqAgeUnchecked` (warn) at start.
 
 ## Market hours
 
@@ -104,13 +121,13 @@ Hermes requires a Pyth API key for `/v2/updates/price/*` since 2026-08-26 (D53).
 
 ## Metrics
 
-`GET /health` returns 200 while the last pass finished within max(15 s, 5 polls) and nothing is fatal, else 503. Its JSON body has each feed's state, on-chain age, last push and consecutive failures, plus the balance.
+`GET /health` returns 200 while the last pass finished within max(15 s, 5 polls) and nothing is fatal, else 503. Its JSON body has each feed's state, on-chain age, market `liqMaxAgeSecs` (null until read) and `liqAgeTooShort`, last push and consecutive failures, plus the balance.
 
 `GET /metrics` (Prometheus):
 
 | metric | |
 |---|---|
-| `pusher_feed_onchain_age_seconds{feed}` | now − the account's publish time. **Alert** when it exceeds 20 s in session |
+| `pusher_feed_onchain_age_seconds{feed}` | the cluster clock − the account's publish time, the age perps-core sees. **Alert** when it exceeds the market's `liq_max_age_secs` (15 s) in session: liquidations stop there |
 | `pusher_feed_onchain_age_max_seconds{feed}` | the largest seen in session since start |
 | `pusher_feed_hermes_age_seconds{feed}` | now − Hermes' latest publish time |
 | `pusher_feed_state{feed,state}` | one-hot: live, closed, stalled, missing, bad, unknown. **Alert** on stalled, missing, bad |
@@ -121,12 +138,14 @@ Hermes requires a Pyth API key for `/v2/updates/price/*` since 2026-08-26 (D53).
 | `pusher_last_push_latency_ms`, `pusher_priority_fee_micro_lamports` | |
 | `pusher_balance_sol`, `pusher_balance_low` | **alert** on low |
 | `pusher_hermes_errors_total`, `pusher_rpc_errors_total`, `pusher_last_tick_timestamp_seconds` | |
+| `pusher_market_liq_max_age_seconds{feed}` | the market's `liq_max_age_secs`, with `PERPS_COLLATERAL_MINT` ([liquidation bound](#liquidation-bound)) |
+| `pusher_market_liq_age_too_short{feed}` | 1 while the policy cannot keep that bound. **Alert** on 1 |
 
-Logs are one JSON object per line, `{t, level, event, …}`. `level` is `info`, `warn` (degraded, retrying) or `alarm` (page someone): `fatal`, `hermesAuth`, `lowBalance`, `hermesStalled`, `badAccount`, `pushFailing` (3 failures in a row), `lagPersistent`, `stale`. Other events: `lag` (warn: Hermes newer and past `LAG_ALERT_BPS`, normal for a pass before a push), `start`, `pushed` (signatures, bytes, CU, fee, latency), `dryRun`, `marketClosed`, `marketLive`, `feedMissing`, `pushFailed`, `error`, `signal`, `stop`.
+Logs are one JSON object per line, `{t, level, event, …}`. `level` is `info`, `warn` (degraded, retrying) or `alarm` (page someone): `fatal`, `hermesAuth`, `lowBalance`, `hermesStalled`, `badAccount`, `pushFailing` (3 failures in a row), `lagPersistent`, `stale`, `liqAgeTooShort`. Other events: `lag` (warn: Hermes newer and past `LAG_ALERT_BPS`, normal for a pass before a push), `liqAgeUnchecked` (warn), `liqAgeOk`, `start`, `pushed` (signatures, bytes, CU, fee, latency), `dryRun`, `marketClosed`, `marketLive`, `feedMissing`, `pushFailed`, `error`, `signal`, `stop`.
 
 ## Monitor
 
-`src/monitor.ts` raises an alarm when a pinned account is older than `MONITOR_MAX_AGE_SECS` (30, under 60) in session, or is missing, or is unusable. It holds no key and does not use Hermes, so it keeps working when the pusher, its host, its key or its RPCs fail. Run it on another host with other RPC providers. Alarms go to the log (`stale`, level `alarm`), `/metrics` (`pyth_feed_alarm{feed}`, `pyth_feed_onchain_age_seconds{feed}`) and optionally `ALARM_WEBHOOK_URL`. `--once` exits 1 on any alarm, for cron. A closed market never raises an alarm: its feed is meant to be old.
+`src/monitor.ts` raises an alarm when a pinned account is older than its line in session, or is missing, or is unusable. The line is `MONITOR_MAX_AGE_SECS` (default 15, the default `liq_max_age_secs`; under 60), where liquidations and ADL stop. With `PERPS_COLLATERAL_MINT` (and `PERPS_PROGRAM_ID`) it also reads each commodity's market every pass, and a market's own `liq_max_age_secs` lowers that feed's line. The age is measured by the cluster clock, the Clock sysvar read in the same `getMultipleAccounts` as the accounts, which is the clock perps-core and the pusher use; without a Clock sysvar it falls back to wall time and logs a `warn` once. It holds no key and does not use Hermes, so it keeps working when the pusher, its host, its key or its RPCs fail. Run it on another host with other RPC providers. Alarms go to the log (`stale`, level `alarm`), `/metrics` (`pyth_feed_alarm{feed}`, `pyth_feed_onchain_age_seconds{feed}`, and the line in `pyth_feed_max_age_seconds{feed}`) and optionally `ALARM_WEBHOOK_URL`. `--once` exits 1 on any alarm, for cron. A closed market never raises an alarm: its feed is meant to be old.
 
 ```sh
 PYTH_PROGRAMS=pro RPC_URLS=https://rpc-c,https://rpc-d npm run monitor
@@ -197,6 +216,8 @@ Run at least two pushers: on different hosts, with different RPC sets, and with 
 | `badAccount` | the pinned address holds something perps-core would refuse | do not push over it; investigate the account and the program pair. A misconfigured `PYTH_PROGRAMS` shows as every feed `missing` instead |
 | monitor `stale` with the pusher healthy | the pusher pushes another pair, or its RPCs are partitioned | compare the pusher's `start` accounts with the markets' pinned ones |
 | `lagPersistent` | stored price ≥ `LAG_ALERT_BPS` from a newer Hermes for `LAG_ALARM_SECS` | pushes are not landing: see `pushFailed`. The lag watcher pauses the market after its own delay |
+| exit 2 with `heartbeat … must stay within a market at the default's liq_max_age_secs` | `HEARTBEAT_SECS + PUSH_LATENCY_SECS` + 2 is over 15 s | lower `HEARTBEAT_SECS` (or, if pushes land faster, `PUSH_LATENCY_SECS`) in the environment file, then restart ([liquidation bound](#liquidation-bound)) |
+| `liqAgeTooShort` (the pusher keeps running) | the admin set a market's `liq_max_age_secs` below `HEARTBEAT_SECS + PUSH_LATENCY_SECS` + 2: the keeper skips part of every quiet cycle on that market | lower `HEARTBEAT_SECS` (or `PUSH_LATENCY_SECS`) and restart, or have the admin raise the bound ([liquidation bound](#liquidation-bound)) |
 
 Restart safety: the pusher holds no state. A restart reads the accounts and Hermes again; the worst case is one duplicate push, which the push oracle skips.
 
@@ -224,9 +245,9 @@ With all five feeds batched on one heartbeat, a push costs 25,000 lamports + 0.5
 
 ## The price-selection caveat
 
-Anyone can push a newer signed Hermes update into a market's pinned feed. A trader who knows a newer price than the stored one can trade at the stored price and then push the newer one. A liquidator can pick the update in (stored, now] that hurts a position most. perps-core bounds this only by `MAX_PRICE_AGE_SECS` (60 s, §18 #21).
+Anyone can push a newer signed Hermes update into a market's pinned feed. A trader who knows a newer price than the stored one can trade at the stored price and then push the newer one. A liquidator can pick the update in (stored, now] that hurts a position most. perps-core bounds a trade's price by `MAX_PRICE_AGE_SECS` (60 s, §18 #21), and a liquidation's or ADL's by the market's `liq_max_age_secs` (15 s) and the position's last fill (D57 (2)). `PositionLiquidated` carries the `publish_time` of the update used, so the choice can be measured.
 
-The pusher **narrows** the window: the stored price is at most one heartbeat (5 s) plus one confirmation behind, and within `DEVIATION_BPS` of Hermes. It does **not close** it: a move faster than the pusher's poll plus confirmation (about 1–2 s on localnet, more on mainnet) still leaves an edge, and anyone can still choose which signed update in the window to push. Closing it needs an on-chain change (a shorter age for trades, or delayed orders, §18 #21), which this work does not make.
+The pusher **narrows** the window: the stored price is at most one heartbeat (5 s) plus one confirmation behind, and within `DEVIATION_BPS` of Hermes. It does **not close** it: a move faster than the pusher's poll plus confirmation (about 1–2 s on localnet, more on mainnet) still leaves an edge, and anyone can still choose which signed update in the window to push. Closing it needs an on-chain change: the delayed orders (D57), which fill each order at the first update published after its commit.
 
 ## Step 0: timing measurements
 
@@ -264,10 +285,12 @@ First scan, 2026-12-07, pro pair, `--max 200` each, on the public mainnet RPC (i
 
 ## Tests
 
-- **`npm run typecheck && npm run selftest`** (CI job `pusher`), 27 tests:
+- **`npm run typecheck && npm run selftest`** (CI job `pusher`), 33 tests:
   - the triggers (deviation, confidence, heartbeat, nothing newer);
+  - the liquidation bound: `heartbeat + PUSH_LATENCY_SECS + 2 <= liq_max_age_secs` at the edge and one second either side, against the default (configuration, with or without the mint) and a market's own; every accepted policy leaves the keeper a pass, every refused one does not; the guard and the default pinned to the keeper's and perps-core's sources; the cluster clock read from the Clock sysvar and the heartbeat measured by it; a market the policy cannot keep at start raising `liqAgeTooShort` while a full pass still runs (no exit); the markets re-read a minute later, the alarm starting and ending with the bound, a market not yet created skipped;
   - backoff, fee percentile and clamping;
   - market hours, monitor verdicts, Prometheus rendering;
+  - the monitor's line (15 s by default, lowered by a market's own `liq_max_age_secs`) and its age by the Clock sysvar read with the feeds and markets, with the wall-time fallback;
   - configuration;
   - the encoder against a real mainnet update. The VAA digest recovers mainnet guardian set 1's keys 1, 2 and 4, and the Merkle proof checks;
   - a locally signed slot;

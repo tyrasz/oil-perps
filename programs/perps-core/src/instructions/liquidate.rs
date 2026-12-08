@@ -9,7 +9,7 @@ use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use crate::errors::PerpsError;
 use crate::instructions::update_funding::crank_funding;
 use crate::events::PositionLiquidated;
-use crate::oracle::read_price;
+use crate::oracle::read_liq_price_at;
 use crate::pool_math;
 use crate::state::{
     absorb_deficit, apply_payout, assert_backed, credit_insurance, pay_profit, pool_remove, pool_replace, pool_view,
@@ -171,6 +171,13 @@ pub fn house_sub(user: &mut UserAccount, position: &Position, q: u64, x: u64) ->
 
 /// Close what is left of the position's bookkeeping after a full exit:
 /// aggregates, OI, house notional, status and the user's lifetime PnL.
+/// A pending close order is void once nothing is left to close (D57 (11)):
+/// the nonce is cleared. Milestone 6 (commit_close) makes `execute_order`
+/// and `cancel_expired` end such an order unfilled, with no keeper fee and
+/// the whole reserve back, on a position that is no longer Open; until
+/// then neither accepts a Close order (InvalidOrderParams).
+/// A partial stage-1 slice never comes here, so it keeps the pending close,
+/// which then closes the remainder.
 #[inline(never)]
 fn finish_full(m: &mut Market, pool: &mut LpPool, position: &mut Position, user: &mut UserAccount, status: PositionStatus, now: i64) -> Result<()> {
     let size = position.size;
@@ -178,6 +185,7 @@ fn finish_full(m: &mut Market, pool: &mut LpPool, position: &mut Position, user:
     oi_sub(m, position.side, size)?;
     house_sub(user, position, size, size)?;
     position.status = status;
+    position.close_order_nonce = 0;
     position.last_updated_at = now;
     user.realized_pnl = user.realized_pnl.saturating_add(position.realized_pnl);
     Ok(())
@@ -369,7 +377,10 @@ pub fn handler(ctx: Context<Liquidate>) -> Result<()> {
     let a = &mut *ctx.accounts;
     require!(!a.market.is_settled(), PerpsError::MarketSettled);
     require!(a.market.is_in_session(current_time), PerpsError::MarketClosed);
-    let oracle_price = read_price(&a.pyth_price_feed, &a.market, current_time)?;
+    // At most liq_max_age_secs old and not before the position's last fill
+    // (D57 (2)), where every other read allows 60 s
+    let (oracle_price, publish_time) =
+        read_liq_price_at(&a.pyth_price_feed, &a.market, current_time, a.position.last_fill_publish_time)?;
     // Funding due is charged first (D40)
     crank_funding(&mut a.market, oracle_price, current_time);
 
@@ -417,6 +428,7 @@ pub fn handler(ctx: Context<Liquidate>) -> Result<()> {
         solvency_hc: o.solvency_hc,
         bad_debt_hc: o.bad_debt_hc,
         cash_hc: o.cash_hc,
+        publish_time,
     });
 
     Ok(())
@@ -756,5 +768,33 @@ mod tests {
         let mark = 75 * C6;
         let e = pool_math::notional_floor(size, mark) as i128; // well above IM: x_need ≤ 0
         assert_eq!(stage1_slice(size, mark, e, 1_000, 200, 2_000, 0), 1_400_001);
+    }
+
+    /// D57 (11): a liquidation that closes the position in full voids its
+    /// pending close order (the nonce is cleared); a partial stage-1 slice
+    /// keeps it, so the order closes the remainder at its target time.
+    #[test]
+    fn only_a_full_liquidation_voids_a_pending_close() {
+        // Partial stage 1 (`stage1_partial_keeps_the_position_open`)
+        let (mut m, mut pool, mut user) = (market(), pool_with(1_000_000 * C6, stage1_params()), UserAccount::default());
+        let mut p = open(&mut m, &mut pool, &mut user, Side::Long, 100 * C6, 75 * C6, 750 * C6);
+        p.close_order_nonce = 7;
+        let o = liq(&mut m, &mut pool, &mut user, &mut p, 71 * C6).unwrap();
+        assert_eq!((o.stage, p.status == PositionStatus::Open, p.close_order_nonce), (1, true, 7));
+        // Full stage 1 (`stage1_full_close_credits_the_owner`)
+        let params = PoolParams { liq_min_remaining_notional: 100_000 * C6, ..stage1_params() };
+        let (mut m, mut pool, mut user) = (market(), pool_with(1_000_000 * C6, params), UserAccount::default());
+        let mut p = open(&mut m, &mut pool, &mut user, Side::Long, 100 * C6, 75 * C6, 750 * C6);
+        p.close_order_nonce = 7;
+        let o = liq(&mut m, &mut pool, &mut user, &mut p, 71 * C6).unwrap();
+        assert_eq!((o.stage, o.size_remaining, p.close_order_nonce), (1, 0, 0));
+        assert!(p.status == PositionStatus::Liquidated);
+        // Stage 2 (`stage2_residual_goes_to_insurance_then_cash`)
+        let (mut m, mut pool, mut user) = (market(), pool_with(1_000_000 * C6, PoolParams::neutral()), UserAccount::default());
+        let mut p = open(&mut m, &mut pool, &mut user, Side::Long, 100 * C6, 75 * C6, 500 * C6);
+        p.close_order_nonce = u64::MAX;
+        let o = liq(&mut m, &mut pool, &mut user, &mut p, 71_500_000).unwrap();
+        assert_eq!((o.stage, p.close_order_nonce), (2, 0));
+        assert!(p.status == PositionStatus::Liquidated);
     }
 }

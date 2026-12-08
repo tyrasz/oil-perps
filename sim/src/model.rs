@@ -732,6 +732,12 @@ fn acceptable_ok(buy: bool, exec: u64, bound: u64) -> bool {
     bound == 0 || if buy { exec <= bound } else { exec >= bound }
 }
 
+/// `Market::can_increase_*_oi`: `oi + pending + size <= max`, false on
+/// overflow. The sim commits no orders yet, so `pending` is 0 here.
+pub fn oi_fits(oi: u64, pending: u64, size: u64, max: u64) -> bool {
+    oi.checked_add(pending).and_then(|x| x.checked_add(size)).map_or(false, |x| x <= max)
+}
+
 /// open_position by `owner` (house path), with the account constraints first.
 #[allow(clippy::too_many_arguments)]
 pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Side, size: u64, leverage: u32, acceptable_price: u64) -> Result<OpenOut, Rej> {
@@ -755,11 +761,12 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
     }
     let oracle = o.price;
     let ev = crank(&mut st.m, oracle, now);
-    let oi = match side {
-        Side::Long => st.m.long_open_interest,
-        Side::Short => st.m.short_open_interest,
+    // `can_increase_*_oi`: the pending orders' reserved OI counts (D57 (1))
+    let (oi, pending) = match side {
+        Side::Long => (st.m.long_open_interest, st.m.pending_long_oi),
+        Side::Short => (st.m.short_open_interest, st.m.pending_short_oi),
     };
-    if oi.checked_add(size).map_or(true, |x| x > st.m.max_open_interest) {
+    if !oi_fits(oi, pending, size, st.m.max_open_interest) {
         return Err(core("OpenInterestCapExceeded"));
     }
     if st.pool.lp_shares == 0 {
@@ -780,11 +787,18 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
     if u.collateral_balance < margin.saturating_add(fee) {
         return Err(core("InsufficientCollateral"));
     }
-    // 7-8. Caps, at the oracle, against capNAV
+    // 7-8. Caps, at the oracle, against capNAV, on cap option A's worst
+    // case (D57 (1)): the pending orders on this side filled first, and the
+    // account's pending bounds in its house notional (`open_caps`)
     let v = view_touch(st, oracle, now)?;
     let p = st.pool.params;
-    let after = v.net + delta;
-    if after.unsigned_abs() > v.net.unsigned_abs() {
+    let pending = match side {
+        Side::Long => st.m.pending_buy_size as i128,
+        Side::Short => -(st.m.pending_sell_size as i128),
+    };
+    let net = v.net + pending;
+    let after = net + delta;
+    if after.unsigned_abs() > net.unsigned_abs() {
         if st.pool.pending_bad_debt_long > 0 || st.pool.pending_bad_debt_short > 0 {
             return Err(core("PoolAdlPending"));
         }
@@ -798,13 +812,14 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
         // Always on with the weekend bound (D43), not only inside W
         // Against capNAV net of the trade's skew-premium shortfall (D43)
         if pm::weekend_bound_on(p.weekend_cap_window_secs) {
-            let short = pm::premium_shortfall(v.net, after, oracle, exec, size, p.skew_scale, p.max_impact_bps).ok_or_else(overflow)?;
+            let short = pm::premium_shortfall(net, after, oracle, exec, size, p.skew_scale, p.max_impact_bps).ok_or_else(overflow)?;
             if !pm::weekend_cap_ok(nn, g_bps(&st.m, &p), p.weekend_lp_loss_bps, v.cap_nav.saturating_sub(short)) {
                 return Err(core("PoolWeekendExposureLimit"));
             }
         }
     }
-    if !pm::per_account_ok(u.house_entry_notional, notional_exec, p.per_account_cap_bps, p.k_net_bps, v.cap_nav) {
+    let house = u.house_entry_notional.checked_add(u.pending_house_notional).ok_or_else(overflow)?;
+    if !pm::per_account_ok(house, notional_exec, p.per_account_cap_bps, p.k_net_bps, v.cap_nav) {
         return Err(core("AccountExposureLimit"));
     }
     // 9. Effects
@@ -825,8 +840,8 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
         owner: u.owner, market: Default::default(), side, size, collateral: margin, entry_price: exec, leverage,
         realized_pnl: 0, last_funding_payment: f, opened_at: now, last_updated_at: now, status: PositionStatus::Open,
         execution_source: ExecutionSource::OrderBook, bump: 0, opened_price: exec,
-        // open_position records no fill publish time yet (D57)
-        close_order_nonce: 0, last_fill_publish_time: 0,
+        // The fill's update, which a liquidation's price may not predate (D57 (2))
+        close_order_nonce: 0, last_fill_publish_time: o.published_at,
     };
     Ok(OpenOut { position, exec, notional: notional_exec, fee, funding: ev })
 }
@@ -1070,6 +1085,8 @@ fn finish_full(st: &mut St, p: &mut Position, u: &mut UserAccount, status: Posit
     oi_sub(&mut st.m, p.side, size)?;
     house_sub(u, p, size, size)?;
     p.status = status;
+    // A full exit voids a pending close order (D57 (11))
+    p.close_order_nonce = 0;
     p.last_updated_at = now;
     u.realized_pnl = u.realized_pnl.saturating_add(p.realized_pnl);
     Ok(())
@@ -1191,10 +1208,7 @@ pub fn liquidate(st: &mut St, p: &mut Position, u: &mut UserAccount, o: &OracleV
     if !in_session(&st.m, now) {
         return Err(core("MarketClosed"));
     }
-    if let Some(r) = oracle_check(&st.m, o, now, MAX_PRICE_AGE_SECS) {
-        return Err(r);
-    }
-    let mark = o.price;
+    let mark = liq_price(&st.m, p, o, now)?;
     let ev = crank(&mut st.m, mark, now);
     let mut out = liquidate_core(st, p, u, mark, now)?;
     out.funding = ev;
@@ -1230,6 +1244,19 @@ fn mark_price(m: &Market, o: &OracleView, now: i64) -> Result<u64, Rej> {
     }
     if let Some(r) = oracle_check(m, o, now, MAX_PRICE_AGE_SECS) {
         return Err(r);
+    }
+    Ok(o.price)
+}
+
+/// `read_liq_price` (liquidate, unsettled adl; D57 (2)): the oracle checks
+/// at the market's `liq_max_age()`, then not published before the
+/// position's last fill.
+fn liq_price(m: &Market, p: &Position, o: &OracleView, now: i64) -> Result<u64, Rej> {
+    if let Some(r) = oracle_check(m, o, now, m.liq_max_age()) {
+        return Err(r);
+    }
+    if o.published_at < p.last_fill_publish_time {
+        return Err(core("OraclePriceBeforeFill"));
     }
     Ok(o.price)
 }
@@ -1382,7 +1409,13 @@ pub fn adl(st: &mut St, p: &mut Position, u: &mut UserAccount, mode: u8, size: u
             return Err(core("MarketSettled"));
         }
     }
-    let mark = mark_price(&st.m, o, now)?;
+    let mark = if settled(&st.m) {
+        st.m.settlement_price
+    } else if !in_session(&st.m, now) {
+        return Err(core("MarketClosed"));
+    } else {
+        liq_price(&st.m, p, o, now)?
+    };
     let ev = crank(&mut st.m, mark, now);
     let mut out = adl_core(st, p, u, mode, size, mark, now)?;
     out.funding = ev;
@@ -1476,6 +1509,8 @@ pub fn adl_core(st: &mut St, p: &mut Position, u: &mut UserAccount, mode: u8, si
     p.last_updated_at = now;
     if x == q {
         p.status = PositionStatus::Closed;
+        // As a full liquidation: the pending close is void (D57 (11))
+        p.close_order_nonce = 0;
         u.realized_pnl = u.realized_pnl.saturating_add(p.realized_pnl);
     } else {
         p.size = q - x;

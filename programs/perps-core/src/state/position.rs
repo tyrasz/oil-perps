@@ -271,6 +271,14 @@ pub struct UserAccount {
 
 impl UserAccount {
     pub const LEN: usize = 8 + 32 + 8 + 4 + 8 + 8 + 1 + 8 + 8 * 3 + 8; // 109: 8 bytes of padding
+
+    /// The house notional the per-account cap counts under cap option A
+    /// (D57 (1)): the open positions' plus the live open orders' bounds, so
+    /// neither an immediate open nor another commit takes the room a pending
+    /// order reserved. `None` on overflow.
+    pub fn house_with_pending(&self) -> Option<u64> {
+        self.house_entry_notional.checked_add(self.pending_house_notional)
+    }
 }
 
 #[cfg(test)]

@@ -1181,11 +1181,11 @@ describe("oil-perps", () => {
     });
 
     it("should decode a PendingOrder by byte offset and derive the order PDAs (D57)", () => {
-      // state/order.rs sample_order(), serialized without the 64 padding bytes
+      // state/order.rs sample_order(), serialized without the 36 padding bytes
       const fixture = fs.readFileSync(`${__dirname}/../programs/perps-core/tests/fixtures/pending_order.bin`);
-      expect(fixture.length).to.equal(PENDING_ORDER_LEN - 64);
+      expect(fixture.length).to.equal(PENDING_ORDER_LEN - 36);
       expect(() => decodePendingOrder(fixture)).to.throw(/PendingOrder/);
-      const o = decodePendingOrder(Buffer.concat([fixture, Buffer.alloc(64)]));
+      const o = decodePendingOrder(Buffer.concat([fixture, Buffer.alloc(36)]));
       const key = (b: number) => new PublicKey(Buffer.alloc(32, b)).toBase58();
       const big = (lo: number) => new BN("0800000000000000", 16).addn(lo).toString();
       expect([o.owner, o.market, o.position, o.oracleProgram, o.referrer].map((k) => k.toBase58())).to.deep.equal(
@@ -1200,7 +1200,10 @@ describe("oil-perps", () => {
         ["-" + big(8), big(9), big(10), big(11), big(12)]
       );
       expect([o.referralDiscountBps, o.referralRewardBps, o.openFeeBps]).to.deep.equal([0x0201, 0x0202, 0x0203]);
-      expect([PENDING_ORDER_OFFSETS.owner, PENDING_ORDER_OFFSETS.market, PENDING_ORDER_OFFSETS.minSharesOut]).to.deep.equal([8, 40, 293]);
+      // D57 (13): the opens' pool terms at commit
+      expect([o.skewScale, o.npsPeak, o.npsPeakAt].map(String)).to.deep.equal([big(13), big(14), "-" + big(15)]);
+      expect([o.maxImpactBps, o.ddFreezeBps]).to.deep.equal([0x0204, 0x0205]);
+      expect([PENDING_ORDER_OFFSETS.owner, PENDING_ORDER_OFFSETS.market, PENDING_ORDER_OFFSETS.minSharesOut, PENDING_ORDER_OFFSETS.npsPeakAt]).to.deep.equal([8, 40, 293, 321]);
 
       // The golden addresses of order.rs order_and_position_seeds
       const owner = new PublicKey("11111111111111111111111111111112");

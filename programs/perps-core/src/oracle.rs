@@ -48,12 +48,18 @@ pub fn validated_price(update: &PriceUpdateV2View, market: &Market) -> core::res
 /// update's price, confidence and exponent.
 pub fn price_rejection_error(rejection: PriceRejection, update: &PriceUpdateV2View) -> Error {
     log_price_rejection(rejection, update);
+    price_rejection_code(rejection).into()
+}
+
+/// The error of a `validate_price` refusal: InvalidOraclePrice,
+/// OracleConfidenceTooWide or OraclePriceBelowFloor. An order's execution
+/// reports it as the reason it did not fill.
+pub fn price_rejection_code(rejection: PriceRejection) -> PerpsError {
     match rejection {
         PriceRejection::Invalid => PerpsError::InvalidOraclePrice,
         PriceRejection::ConfidenceTooWide => PerpsError::OracleConfidenceTooWide,
         PriceRejection::BelowFloor => PerpsError::OraclePriceBelowFloor,
     }
-    .into()
 }
 
 fn log_price_rejection(rejection: PriceRejection, update: &PriceUpdateV2View) {
@@ -108,6 +114,20 @@ pub fn load_pinnable_update(feed: &AccountInfo, oracle_program: &Pubkey, feed_id
 pub fn read_pinned_publish_time(feed: &AccountInfo, market: &Market) -> Result<i64> {
     require_keys_eq!(*feed.key, market.pyth_price_feed, PerpsError::InvalidOracleAccount);
     Ok(load_update(feed, &market.oracle_program, &market.pyth_feed_id)?.publish_time)
+}
+
+/// `read_pinned_publish_time` and the pinned price under `validate_price`
+/// (refused with `price_rejection_error`'s error): commit_order's anchor
+/// p_c, and the price it checks an open's caps at under cap option A
+/// (D57 (1)). No age check, as for the anchor: a stale pinned price values
+/// the caps at the last pushed price, the drift from commit to t* that
+/// option A accepts.
+#[inline(never)]
+pub fn read_pinned_anchor(feed: &AccountInfo, market: &Market) -> Result<(i64, u64)> {
+    require_keys_eq!(*feed.key, market.pyth_price_feed, PerpsError::InvalidOracleAccount);
+    let update = load_update(feed, &market.oracle_program, &market.pyth_feed_id)?;
+    let price = validated_price(&update, market).map_err(|rejection| price_rejection_error(rejection, &update))?;
+    Ok((update.publish_time, price))
 }
 
 /// The update an order fills at, as `read_order_update` found it.
@@ -222,10 +242,18 @@ pub fn read_order_update(
 /// position with no recorded fill time (0) is held to the age only.
 #[inline(never)]
 pub fn read_liq_price(feed: &AccountInfo, market: &Market, now: i64, last_fill_publish_time: i64) -> Result<u64> {
+    read_liq_price_at(feed, market, now, last_fill_publish_time).map(|(price, _)| price)
+}
+
+/// `read_liq_price` and the `publish_time` of the update the price came
+/// from, which `PositionLiquidated` reports so the liquidator's choice of
+/// update within the bounds can be monitored.
+#[inline(never)]
+pub fn read_liq_price_at(feed: &AccountInfo, market: &Market, now: i64, last_fill_publish_time: i64) -> Result<(u64, i64)> {
     let (price, publish_time) = read_price_at(feed, market, now, market.liq_max_age())?;
     if publish_time < last_fill_publish_time {
         msg!("Oracle price published at {} is older than the position's last fill at {}", publish_time, last_fill_publish_time);
         return err!(PerpsError::OraclePriceBeforeFill);
     }
-    Ok(price)
+    Ok((price, publish_time))
 }

@@ -6,6 +6,7 @@
 //! - programs/perps-core/src/state/position.rs: `unrealized_pnl`,
 //!   `accrued_funding`, `equity`, `mark_notional`, `opened_notional`,
 //!   `is_liquidatable`
+//! - oracle.rs: `read_liq_price`'s fill bound (`accepts_price_published_at`)
 //! - instructions/update_funding.rs: `apply_funding` (D40: liquidate and adl
 //!   crank funding before they decide, so the keeper projects the crank)
 //! - instructions/liquidate.rs: `slice_funding`
@@ -96,6 +97,15 @@ impl PositionData {
             return equity < 0;
         }
         equity * 10_000 < (mmr as u128 * n) as i128
+    }
+
+    /// `oracle::read_liq_price`'s second bound (D57 (2)): liquidate and an
+    /// unsettled adl refuse a price published before the position's last
+    /// fill (`OraclePriceBeforeFill`). An order can fill from an update
+    /// newer than the pinned account, so a position can wait for the
+    /// pusher; 0 (no fill time recorded) accepts any price.
+    pub fn accepts_price_published_at(&self, publish_time: i64) -> bool {
+        publish_time >= self.last_fill_publish_time
     }
 
     /// A slice `x` with the same side and entry (for its PnL).

@@ -3,8 +3,8 @@
 // paging-worthy), so a log shipper can route on it.
 export type Level = 'info' | 'warn' | 'alarm';
 
-const ALARMS = new Set(['fatal', 'lowBalance', 'hermesAuth', 'stale', 'hermesStalled', 'badAccount', 'pushFailing', 'lagPersistent']);
-const WARNS = new Set(['error', 'warn', 'hermesError', 'rpcError', 'pushFailed', 'noHermesPrice', 'adminKey', 'unknown', 'lagging', 'lag']);
+const ALARMS = new Set(['fatal', 'lowBalance', 'hermesAuth', 'stale', 'hermesStalled', 'badAccount', 'pushFailing', 'lagPersistent', 'liqAgeTooShort']);
+const WARNS = new Set(['error', 'warn', 'hermesError', 'rpcError', 'pushFailed', 'noHermesPrice', 'adminKey', 'unknown', 'lagging', 'lag', 'liqAgeUnchecked']);
 
 export function log(event: string, fields: Record<string, unknown> = {}, level?: Level): void {
   const lv = level ?? (ALARMS.has(event) ? 'alarm' : WARNS.has(event) ? 'warn' : 'info');

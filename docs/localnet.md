@@ -168,7 +168,7 @@ Run with `SOLANA_RPC_URL`, `KEEPER_KEYPAIR`, `PERPS_PROGRAM_ID`, `USDC_MINT`
 `.env` from its working directory). The only keeper change for localnet: its
 poll intervals and back-offs, tuned for CME hours, can be set from the
 environment (defaults unchanged): `KEEPER_FUNDING_CHECK_SECS` (60; localnet
-5), `KEEPER_LIQUIDATION_CHECK_SECS` (10; 3), `KEEPER_ADL_CHECK_SECS` (10; 5),
+5), `KEEPER_LIQUIDATION_CHECK_SECS` (3; 3), `KEEPER_ADL_CHECK_SECS` (10; 5),
 `KEEPER_POOL_CHECK_SECS` (30; 10), `KEEPER_ERROR_BACKOFF_SECS` (60/300; 10),
 `KEEPER_SETTLE_PERIOD_SECS` (900; 120). Its session decisions come from the
 shared `session.rs`, so it knows the test schedule with no change. Its key
@@ -665,9 +665,9 @@ With `pyth`, `up.sh` does the following:
 2. Writes a genesis with a **local guardian set** (`e2e/genesis.ts`), replacing mainnet's guardian set at the same index and with the same layout.
 3. Loads the Receiver, the push oracle and the Wormhole receiver as `--bpf-program`. They are sBPF v0 and run on solana-test-validator 4.4.1 with no feature flag ([pusher.md](pusher.md#pyth-programs-on-localnet)).
 4. Starts the mock Hermes. It needs a random bearer key, so the authorization path runs, and serves the OIL feed with updates signed by the local guardians. Its Merkle proofs have mainnet's 12 nodes.
-5. Starts the pusher (`MARKET_HOURS=test-hourly`, 500 ms polls, 5 s heartbeat, two RPC URLs, its own fee-payer key).
+5. Starts the pusher (`MARKET_HOURS=test-hourly`, 500 ms polls, 5 s heartbeat, two RPC URLs, its own fee-payer key). The collateral mint's key is made before it, so the pusher gets `PERPS_COLLATERAL_MINT` and checks its policy against the market's `liq_max_age_secs` once setup has created the market.
 6. Runs `setup.ts`. Setup publishes the start price and waits for the pusher's first push to create the account, before `initialize_market` pins it.
-7. Starts the staleness monitor, and the components as usual.
+7. Starts the staleness monitor, alarming at the liquidation bound (`MONITOR_MAX_AGE_SECS` 15, lowered to the market's `liq_max_age_secs` through `PERPS_COLLATERAL_MINT`), and the components as usual.
 
 The price driver's path is unchanged:
 

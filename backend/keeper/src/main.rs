@@ -52,6 +52,11 @@ pub const DEFAULT_MARKETS: &str = "OIL,GOLD,SILVER,NATGAS,COPPER";
 /// (or a few) later, after the close (`MarketClosed`).
 pub const SESSION_EDGE_GUARD_SECS: i64 = 2;
 
+/// The liquidation, ADL and pool loops' wait after a failed pass
+/// (KEEPER_ERROR_BACKOFF_SECS); the funding loop's is
+/// `funding::FUNDING_ERROR_BACKOFF_SECS`.
+pub const ERROR_BACKOFF_SECS: u64 = 60;
+
 /// A positive number of seconds from env var `name`, else `default`. The poll
 /// intervals and back-offs are tuned for CME hours; a localnet run on the
 /// one-hour test week (docs/localnet.md) sets them shorter.
@@ -242,6 +247,37 @@ mod tests {
         let users: std::collections::HashSet<_> =
             markets.iter().map(|m| get_user_account_pda(&program, &owner, m).0).collect();
         assert_eq!(users.len(), 5);
+    }
+
+    /// docs/localnet.md lists each poll interval and back-off as `NAME`
+    /// (default; localnet value): the defaults are the code's, and the
+    /// localnet values scripts/localnet/up.sh's.
+    #[test]
+    fn documented_intervals_match_the_code_and_the_localnet_script() {
+        let doc = include_str!("../../../docs/localnet.md").split_whitespace().collect::<Vec<_>>().join(" ");
+        let up = include_str!("../../../scripts/localnet/up.sh");
+        let cases = [
+            ("KEEPER_FUNDING_CHECK_SECS", funding::FUNDING_CHECK_INTERVAL_SECS.to_string()),
+            ("KEEPER_LIQUIDATION_CHECK_SECS", liquidator::LIQUIDATION_CHECK_INTERVAL_SECS.to_string()),
+            ("KEEPER_ADL_CHECK_SECS", adl::ADL_CHECK_INTERVAL_SECS.to_string()),
+            ("KEEPER_POOL_CHECK_SECS", settle::POOL_CHECK_INTERVAL_SECS.to_string()),
+            ("KEEPER_ERROR_BACKOFF_SECS", format!("{}/{}", ERROR_BACKOFF_SECS, funding::FUNDING_ERROR_BACKOFF_SECS)),
+            ("KEEPER_SETTLE_PERIOD_SECS", settle::SETTLE_PERIOD_SECS.to_string()),
+        ];
+        for (name, default) in cases {
+            let key = format!("`{}` (", name);
+            let at = doc.find(&key).unwrap_or_else(|| panic!("{} is not in docs/localnet.md", name));
+            let rest = &doc[at + key.len()..];
+            let (documented, localnet) = rest[..rest.find(')').unwrap()].split_once(';').unwrap();
+            assert_eq!(documented.trim(), default, "{}'s default in docs/localnet.md", name);
+            let localnet = localnet.trim().trim_start_matches("localnet").trim();
+            assert!(
+                up.contains(&format!("{name}=\"${{{name}:-{localnet}}}\"")),
+                "{}'s localnet value {} is not scripts/localnet/up.sh's",
+                name,
+                localnet
+            );
+        }
     }
 
     #[test]

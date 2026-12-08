@@ -5,6 +5,7 @@ import * as path from 'path';
 import { Keypair, PublicKey } from '@solana/web3.js';
 import { PYTH_FEED_IDS, PYTH_PROGRAM_SETS, type PythProgramSet } from '../../../frontend/src/config/pythFeeds';
 import { parseHours, type Hours } from './hours';
+import { DEFAULT_LIQ_MAX_AGE_SECS, PERPS_CORE_PROGRAM_ID } from './perps';
 import { DEFAULT_POLICY, checkPolicy, type PusherPolicy } from './policy';
 
 export const DEFAULT_HERMES_URLS = ['https://hermes.pyth.network'];
@@ -44,6 +45,13 @@ export interface Config {
   once: boolean;
   dryRun: boolean;
   commodities: string[];
+  /**
+   * Where the commodities' markets are (PERPS_COLLATERAL_MINT, with
+   * PERPS_PROGRAM_ID), to check the policy against each one's
+   * `liq_max_age_secs` as well as the default (D57 (2)); a market that fails
+   * is an alarm. null: the default only.
+   */
+  markets: { program: PublicKey; mint: PublicKey } | null;
 }
 
 export function num(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -78,6 +86,22 @@ export function commodities(argv: string[]): string[] {
   return named.length ? named : known.filter((c) => PYTH_FEED_IDS[c]);
 }
 
+/** Where the markets are: PERPS_COLLATERAL_MINT, with PERPS_PROGRAM_ID; null without the mint. */
+export function marketsFrom(env: NodeJS.ProcessEnv): { program: PublicKey; mint: PublicKey } | null {
+  const key = (name: string, v: string) => {
+    try {
+      return new PublicKey(v);
+    } catch {
+      throw new Error(`${name} is not a public key: ${v}`);
+    }
+  };
+  if (!env.PERPS_COLLATERAL_MINT) return null;
+  return {
+    program: env.PERPS_PROGRAM_ID ? key('PERPS_PROGRAM_ID', env.PERPS_PROGRAM_ID) : PERPS_CORE_PROGRAM_ID,
+    mint: key('PERPS_COLLATERAL_MINT', env.PERPS_COLLATERAL_MINT),
+  };
+}
+
 export function defaultKeypairFile(env: NodeJS.ProcessEnv): string {
   return env.PUSHER_KEYPAIR || env.ANCHOR_WALLET || path.join(os.homedir(), '.config/solana/id.json');
 }
@@ -93,8 +117,15 @@ export function loadConfig(argv: string[], env: NodeJS.ProcessEnv = process.env)
     heartbeatSecs: num(env, 'HEARTBEAT_SECS', DEFAULT_POLICY.heartbeatSecs),
     confChangeBps: num(env, 'CONF_CHANGE_BPS', DEFAULT_POLICY.confChangeBps),
     lagAlertBps: num(env, 'LAG_ALERT_BPS', DEFAULT_POLICY.lagAlertBps),
+    pushLatencySecs: num(env, 'PUSH_LATENCY_SECS', DEFAULT_POLICY.pushLatencySecs),
   };
-  checkPolicy(policy);
+  const markets = marketsFrom(env);
+  // Exit 2 is for the environment alone: the policy must keep a market at
+  // the bound initialize_market writes. A market's own bound, read with
+  // PERPS_COLLATERAL_MINT, is an alarm, never an exit (Pusher.checkMarkets):
+  // the admin can lower it at any time, and a pusher that stayed down after
+  // its next restart would leave every feed stale
+  checkPolicy(policy, DEFAULT_LIQ_MAX_AGE_SECS, 'a market at the default');
   const rpcUrls = list(env.RPC_URLS, ['https://api.mainnet-beta.solana.com']);
   if (!rpcUrls.length) throw new Error('RPC_URLS is empty');
   const hermesUrls = list(env.HERMES_URLS ?? env.HERMES_URL, DEFAULT_HERMES_URLS);
@@ -136,6 +167,7 @@ export function loadConfig(argv: string[], env: NodeJS.ProcessEnv = process.env)
     once: argv.includes('--once'),
     dryRun,
     commodities: commodities(argv),
+    markets,
   };
 }
 
