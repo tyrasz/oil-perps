@@ -118,7 +118,8 @@ export const useTriggerOrderStore = create<TriggerOrderState>()(
     {
       name: 'trigger-orders-storage',
       partialize: (state) => ({
-        triggerOrders: state.triggerOrders.filter((o) => o.status === 'active'),
+        // A pending trigger's close order may still fill after a reload
+        triggerOrders: state.triggerOrders.filter((o) => o.status === 'active' || o.status === 'pending'),
         priceAlerts: state.priceAlerts.filter((a) => !a.triggered),
       }),
     }

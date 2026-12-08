@@ -122,29 +122,32 @@ async fn deficit_book() -> (Base, Trader, Pubkey, i64) {
 // The fill's publish time
 // ---------------------------------------------------------------------------
 
-/// Critique #11: open_position records the publish time of the pinned
-/// update it filled at (not the clock), at the offset the keeper reads; a
-/// liquidation on an update published before it is refused, one at it
-/// lands.
+/// Critique #11: an open records the publish time of the update it filled
+/// at (not the clock): an order's qualifying update, at its t* (D57 (2)),
+/// whatever the age of the pinned price its commit read, at the offset the
+/// keeper reads; a liquidation on an update published before it is
+/// refused, one at it lands.
 #[tokio::test]
-async fn open_position_records_its_fill_publish_time() {
+async fn an_open_records_its_fill_publish_time() {
     let mut base = start(ProgramTest::default()).await;
     let alice = trader(&mut base, 1_000 * USDC).await;
     let keeper = trader(&mut base, 0).await;
     let t = now(&mut base).await;
     price_at(&mut base, 75.0, t - 7).await;
     let p = open(&mut base, &alice, 0, 100, 10).await.unwrap(); // $750
+    // Committed at t: t* = t + min_delay (3 s), the update published then
+    let ts = t + 3;
     let q = position(&mut base, p).await;
-    assert_eq!((q.last_fill_publish_time, q.opened_at, q.close_order_nonce), (t - 7, t, 0));
+    assert_eq!((q.last_fill_publish_time, q.opened_at, q.close_order_nonce), (ts, ts, 0));
     let data = raw(&mut base, p).await.unwrap().data;
-    assert_eq!(i64::from_le_bytes(data[LAST_FILL_PUBLISH_TIME_OFFSET..LAST_FILL_PUBLISH_TIME_OFFSET + 8].try_into().unwrap()), t - 7);
+    assert_eq!(i64::from_le_bytes(data[LAST_FILL_PUBLISH_TIME_OFFSET..LAST_FILL_PUBLISH_TIME_OFFSET + 8].try_into().unwrap()), ts);
     // At $71: E = $350 < 5% of $7,100. The update before the fill is fresh
-    // (8 s old) but older than the fill
-    price_at(&mut base, 71.0, t - 8).await;
+    // (1 s old) but older than the fill
+    price_at(&mut base, 71.0, ts - 1).await;
     assert_eq!(custom_error(liquidate(&mut base, &keeper, &alice.key(), p).await), perr(PerpsError::OraclePriceBeforeFill));
-    price_at(&mut base, 71.0, t - 7).await;
+    price_at(&mut base, 71.0, ts).await;
     let ev = liquidate_event(&mut base, &keeper, &alice.key(), p).await;
-    assert_eq!((ev.publish_time, ev.mark, ev.size_closed), (t - 7, 71 * USDC, 100 * CONTRACT));
+    assert_eq!((ev.publish_time, ev.mark, ev.size_closed), (ts, 71 * USDC, 100 * CONTRACT));
     assert!(position(&mut base, p).await.status == PositionStatus::Liquidated);
     assert_buckets(&mut base).await;
 }

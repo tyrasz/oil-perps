@@ -8,6 +8,7 @@ import {
   TradeError,
   errorCode,
   errorName,
+  explainOrderOutcome,
   explainProgramError,
   programErrorCode,
   triggerRetryAt,
@@ -83,5 +84,56 @@ describe('TP/SL retries', () => {
     expect(triggerRetryAt(new TradeError('wait', 'ProfitCloseQuiet', 120), 1_000)).toBe(1_000 + 121_000);
     expect(triggerRetryAt(new TradeError('cap', 'PoolExposureLimit'), 1_000)).toBe(1_000 + TRIGGER_RETRY_BACKOFF_MS);
     expect(triggerRetryAt(new Error('rpc'), 0)).toBe(TRIGGER_RETRY_BACKOFF_MS);
+  });
+});
+
+describe('delayed orders (docs/lp-pool.md D57)', () => {
+  it('explains the commit refusals', () => {
+    expect(explainProgramError('PoolParamsChangePending')).toMatch(/pool parameter change takes effect before this order could execute/);
+    expect(explainProgramError('OracleChangePending')).toMatch(/price feed is being rotated/);
+    expect(explainProgramError('ClosePending', { action: 'close' })).toMatch(/already pending for this position/);
+    expect(explainProgramError('ClosePending')).toMatch(/cannot be settled or deleveraged/);
+    expect(explainProgramError('OrderNonceMismatch')).toMatch(/committed at the same time.*Try again/);
+    expect(explainProgramError('ClockBehindFeed')).toMatch(/Try again in a few seconds/);
+    expect(explainProgramError('BeforeExecDeadline', { action: 'cancel' })).toMatch(/only be cancelled once its deadline/);
+    expect(explainProgramError('MarketPaused')).toMatch(/Closes still work/);
+    expect(explainProgramError('SlippageExceeded', { action: 'open' })).toMatch(/10%/);
+    expect(explainProgramError('InsufficientCollateral', { action: 'open' })).toMatch(/max collateral, the open fee at its limit and the keeper fee/);
+    // A deposit order reserves the amount and the keeper fee, nothing of an open's
+    const deposit = explainProgramError('InsufficientCollateral', { action: 'lpDeposit' });
+    expect(deposit).toMatch(/the deposit plus the keeper fee/);
+    expect(deposit).not.toMatch(/max collateral|open fee/);
+    expect(parseAnchorError({ code: errorCode('PoolParamsChangePending') })).toMatch(/pool parameter change/);
+  });
+
+  it('explains every outcome, with the fee only where the trader caused the miss', () => {
+    const miss = (reason: string, traderCaused: boolean, kind: 'open' | 'close' | 'lpDeposit' | 'lpWithdraw' = 'open') =>
+      explainOrderOutcome({ outcome: 'notFilled', kind, reason, traderCaused, keeperFee: traderCaused ? 100_000n : 0n, refund: 1n, execPrice: 0n, oraclePrice: 0n, publishTime: 0 });
+    expect(miss('MaxCollateralExceeded', true)).toBe(
+      'Not filled: the margin at the fill price was more than your max collateral. Keeper fee $0.10 charged; the rest of the reserve came back.'
+    );
+    expect(miss('MarketClosed', false)).toMatch(/^Not filled: the market was closed at the fill time.*No fee; the whole reserve came back\.$/);
+    expect(miss('ProfitCloseQuiet', false, 'close')).toMatch(/quiet time.*No fee/);
+    expect(miss('PoolCashInsufficient', false, 'lpWithdraw')).toMatch(/could not cover the claim.*Your request stays; you can claim again\.$/);
+    expect(miss('SlippageExceeded', false, 'lpDeposit')).toMatch(/fewer shares than your minimum.*No fee/);
+    expect(miss('OracleConfidenceTooWide', false)).toMatch(/oracle price at the fill time was refused/);
+    expect(
+      explainOrderOutcome({ outcome: 'filled', kind: 'lpDeposit', fillPrice: 0n, execPrice: 0n, publishTime: 0, keeperFee: 100_000n, refund: 0n, shares: 1_234_500_000n })
+    ).toBe('Deposit filled: 1,234.5 shares minted. Keeper fee $0.10.');
+    expect(
+      explainOrderOutcome({ outcome: 'filled', kind: 'lpWithdraw', fillPrice: 0n, execPrice: 0n, publishTime: 0, keeperFee: 0n, refund: 0n, value: 3_900_000_000n })
+    ).toBe('Claim filled: $3,900.00 credited to your collateral balance.');
+    expect(explainOrderOutcome({ outcome: 'cancelled', kind: 'open', cause: 'expired', refund: 803_875_000n })).toBe(
+      'Cancelled: no keeper executed it before its deadline. The whole reserve ($803.88) came back, no fee.'
+    );
+    expect(explainOrderOutcome({ outcome: 'cancelled', kind: 'open', cause: 'paused', refund: 1_000_000n })).toMatch(/paused after it was committed/);
+    expect(explainOrderOutcome({ outcome: 'resolved', kind: 'open', filled: null })).toMatch(/check your balance/);
+  });
+
+  it('retries a TP/SL whose close did not fill after a backoff, or after the quiet time it was judged in', () => {
+    const quiet = { outcome: 'notFilled', reason: 'ProfitCloseQuiet' };
+    expect(triggerRetryAt(quiet, 1_000, 60)).toBe(1_000 + 61_000);
+    expect(triggerRetryAt(quiet, 1_000)).toBe(1_000 + TRIGGER_RETRY_BACKOFF_MS);
+    expect(triggerRetryAt({ outcome: 'notFilled', reason: 'SlippageExceeded' }, 1_000, 60)).toBe(1_000 + TRIGGER_RETRY_BACKOFF_MS);
   });
 });

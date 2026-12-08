@@ -20,6 +20,7 @@ export interface Position {
   warningThreshold?: number;        // Margin ratio (%) to warn below
   settled?: boolean;                // Market settled: closes at the settlement price
   closeBlockedReason?: string | null; // Why it can't be closed right now
+  closePending?: boolean;           // A close order is pending (Position.close_order_nonce, docs/lp-pool.md D57)
 }
 
 export interface ClosedPosition {
@@ -89,11 +90,18 @@ export interface OrderBook {
 
 export interface UserAccount {
   address: string;
+  /** Free balance, USDC: what new orders can reserve and what can be withdrawn. */
   collateralBalance: number;
   totalPositions: number;
   realizedPnl: number;
   /** Opened notional of open house (LP-pool) positions, USDC: the per-account cap's measure. */
   houseEntryNotional?: number;
+  /** Held by pending orders until their outcome (docs/lp-pool.md D57), USDC; not withdrawable. */
+  reservedCollateral?: number;
+  /** Notional bounds of pending open orders, USDC: counted against the per-account cap (D57 (1)). */
+  pendingHouseNotional?: number;
+  /** The last order nonce used; the next order is this + 1. */
+  orderNonce?: string;
 }
 
 export type OrderSide = 'long' | 'short';
@@ -107,7 +115,8 @@ export interface TriggerOrder {
   triggerPrice: number;
   closePercent: number; // 0-100, percentage of position to close
   createdAt: number;
-  status: 'active' | 'triggered' | 'cancelled';
+  /** 'pending': its close order is committed and waiting for its outcome; 'triggered' only once it filled. */
+  status: 'active' | 'pending' | 'triggered' | 'cancelled';
 }
 
 // Price alert

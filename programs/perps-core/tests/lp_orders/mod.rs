@@ -68,153 +68,24 @@ fn mul_div(a: u64, b: u64, c: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Harness: LPs with a UserAccount, and the four instructions
+// Harness: the LP order helpers are in support/market_env.rs (`LpUser`,
+// `lp_user`, `commit_deposit`, `commit_claim`, `execute_lp_at`, ...)
 // ---------------------------------------------------------------------------
 
-/// An LP with a UserAccount in the market (D57 (8)): LP orders reserve from
-/// and pay into its free balance.
-struct LpUser {
-    kp: Keypair,
-    tokens: Pubkey,
-    user: Pubkey,
-    position: Pubkey,
+/// support's `start_with` on a market that charges the default keeper fee
+/// (D57 (5)), which these tests price in; test markets charge none unless
+/// set (`set_keeper_fee`).
+async fn start_with(pt: ProgramTest, params: PoolParams) -> Base {
+    let mut base = crate::support::start_with(pt, params).await;
+    set_keeper_fee(&mut base, KEEPER_FEE).await;
+    base
 }
 
-impl LpUser {
-    fn key(&self) -> Pubkey {
-        self.kp.pubkey()
-    }
-
-    fn lp(&self) -> Lp {
-        Lp { kp: self.kp.insecure_clone(), tokens: self.tokens, position: self.position }
-    }
-
-    fn trader(&self) -> Trader {
-        Trader { kp: self.kp.insecure_clone(), tokens: self.tokens, user: self.user }
-    }
-}
-
-fn init_user_ix(base: &Base, owner: &Pubkey) -> Instruction {
-    let accounts = perps_core::accounts::InitializeUser {
-        owner: *owner, market: base.market, user_account: user_pda(owner, &base.market), system_program: system_program::ID,
-    };
-    ix(perps_core::ID, accounts, perps_core::instruction::InitializeUser {})
-}
-
-fn update_funding_ix(base: &Base) -> Instruction {
-    let accounts = perps_core::accounts::UpdateFunding { keeper: base.ctx.payer.pubkey(), market: base.market, pyth_price_feed: base.oracle };
-    ix(perps_core::ID, accounts, perps_core::instruction::UpdateFunding {})
-}
-
-/// Send `ixs`, preceded by an update_funding crank when funding is not
-/// current (the immediate LP flows require it, §8).
-async fn send_current(base: &mut Base, ixs: &[Instruction], signer: &Keypair) -> Result<(), BanksClientError> {
-    let t = now(base).await;
-    let mut all = Vec::new();
-    if !market(base).await.funding_current(t) {
-        all.push(update_funding_ix(base));
-    }
-    all.extend_from_slice(ixs);
-    send(&mut base.ctx, &all, &[signer]).await
-}
-
-/// A wallet with an LpPosition and a UserAccount: `pooled` deposited into
-/// the pool through the immediate lp_deposit, `free` deposited as free
-/// collateral, nothing left in the wallet.
-async fn lp_user(base: &mut Base, pooled: u64, free: u64) -> LpUser {
-    let kp = funded_keypair(base).await;
-    let tokens = token_account(base, &kp.pubkey(), pooled + free).await;
-    let position = lp_position_pda(&base.lp_pool, &kp.pubkey(), 0);
-    let init = ix(perps_core::ID, perps_core::accounts::InitLpPosition {
-        owner: kp.pubkey(), lp_pool: base.lp_pool, lp_position: position, system_program: system_program::ID,
-    }, perps_core::instruction::InitLpPosition { class: 0 });
-    let u = LpUser { user: user_pda(&kp.pubkey(), &base.market), kp, tokens, position };
-    let iu = init_user_ix(base, &u.key());
-    send(&mut base.ctx, &[init, iu], &[&u.kp]).await.unwrap();
-    if pooled > 0 {
-        let d = lp_deposit_ix(base, &u.lp(), pooled, 0);
-        send_current(base, &[d], &u.kp).await.unwrap();
-    }
-    if free > 0 {
-        deposit(base, &u.trader(), free).await.unwrap();
-    }
-    u
-}
-
-/// The protocol's seed LP (the admin) with a UserAccount holding `free`.
-async fn seed_user(base: &mut Base, free: u64) -> LpUser {
-    let kp = base.seed_lp.kp.insecure_clone();
-    let u = LpUser { user: user_pda(&kp.pubkey(), &base.market), tokens: base.seed_lp.tokens, position: base.seed_lp.position, kp };
-    let iu = init_user_ix(base, &u.key());
-    send(&mut base.ctx, &[iu], &[&u.kp]).await.unwrap();
-    if free > 0 {
-        mint_to(base, u.tokens, free).await;
-        deposit(base, &u.trader(), free).await.unwrap();
-    }
-    u
-}
-
-async fn request(base: &mut Base, u: &LpUser, shares: u64) -> Result<(), BanksClientError> {
-    let r = lp_request_ix(base, &u.lp(), shares);
-    send_current(base, &[r], &u.kp).await
-}
-
-fn lp_cancel_ix(base: &Base, u: &LpUser) -> Instruction {
-    ix(perps_core::ID, perps_core::accounts::LpCancelWithdrawal {
-        owner: u.key(), lp_pool: base.lp_pool, lp_position: u.position,
-    }, perps_core::instruction::LpCancelWithdrawal {})
-}
-
-async fn cancel_request(base: &mut Base, u: &LpUser) -> Result<(), BanksClientError> {
-    let c = lp_cancel_ix(base, u);
-    send(&mut base.ctx, &[c], &[&u.kp]).await
-}
-
-fn commit_deposit_ix(base: &Base, owner: &Pubkey, nonce: u64, amount: u64, min_shares_out: u64) -> Instruction {
-    ix(perps_core::ID, perps_core::accounts::CommitLpDeposit {
-        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, lp_pool: base.lp_pool,
-        lp_position: lp_position_pda(&base.lp_pool, owner, 0), pyth_price_feed: base.oracle,
-        order: order_pda(owner, &base.market, nonce), system_program: system_program::ID,
-    }, perps_core::instruction::CommitLpDeposit { nonce, amount, min_shares_out })
-}
-
-fn commit_claim_ix(base: &Base, owner: &Pubkey, nonce: u64) -> Instruction {
-    ix(perps_core::ID, perps_core::accounts::CommitLpWithdraw {
-        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, lp_pool: base.lp_pool,
-        lp_position: lp_position_pda(&base.lp_pool, owner, 0), pyth_price_feed: base.oracle,
-        order: order_pda(owner, &base.market, nonce), system_program: system_program::ID,
-    }, perps_core::instruction::CommitLpWithdraw { nonce })
-}
-
-/// execute_lp_order of `o` (at `order`) by `executor`, reading
-/// `price_update`; `keeper_fee` passes the executor's UserAccount.
-fn execute_lp_ix(base: &Base, executor: &Pubkey, order: Pubkey, o: &PendingOrder, price_update: Pubkey, keeper_fee: bool) -> Instruction {
-    ix(perps_core::ID, perps_core::accounts::ExecuteLpOrder {
-        executor: *executor, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
-        lp_pool: base.lp_pool, lp_position: o.position, order, price_update,
-        keeper_fee_account: keeper_fee.then(|| user_pda(executor, &base.market)),
-    }, perps_core::instruction::ExecuteLpOrder {})
-}
-
-fn cancel_lp_ix(base: &Base, signer: &Pubkey, order: Pubkey, o: &PendingOrder) -> Instruction {
-    ix(perps_core::ID, perps_core::accounts::CancelExpiredLp {
-        signer: *signer, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
-        lp_position: o.position, order,
-    }, perps_core::instruction::CancelExpiredLp {})
-}
-
-async fn commit_deposit(base: &mut Base, u: &LpUser, amount: u64, min_shares_out: u64) -> Result<Pubkey, BanksClientError> {
-    let nonce = next_nonce(base, &u.key()).await;
-    let ix = commit_deposit_ix(base, &u.key(), nonce, amount, min_shares_out);
-    send(&mut base.ctx, &[ix], &[&u.kp]).await?;
-    Ok(order_pda(&u.key(), &base.market, nonce))
-}
-
-async fn commit_claim(base: &mut Base, u: &LpUser) -> Result<Pubkey, BanksClientError> {
-    let nonce = next_nonce(base, &u.key()).await;
-    let ix = commit_claim_ix(base, &u.key(), nonce);
-    send(&mut base.ctx, &[ix], &[&u.kp]).await?;
-    Ok(order_pda(&u.key(), &base.market, nonce))
+/// support's `start_seeded` with the default keeper fee.
+async fn start_seeded(pt: ProgramTest, params: PoolParams, seed: u64) -> Base {
+    let mut base = crate::support::start_seeded(pt, params, seed).await;
+    set_keeper_fee(&mut base, KEEPER_FEE).await;
+    base
 }
 
 /// The pinned account as `o`'s qualifying update (prev = t* − 1, publish =
@@ -222,34 +93,6 @@ async fn commit_claim(base: &mut Base, u: &LpUser) -> Result<Pubkey, BanksClient
 async fn qualify_at(base: &mut Base, o: &PendingOrder, dollars: f64) {
     let view = update_view(OIL_FEED_ID, pyth_dollars(dollars), 0, -8, o.target_time, o.target_time - 1);
     set_feed(base, view.to_bytes(), PYTH_PROGRAM).await;
-}
-
-/// Execute an LP order as `keeper` at its target time: the clock to t*,
-/// the pinned account restamped as the qualifying update at its price, the
-/// keeper's UserAccount for the fee unless the keeper is the owner.
-async fn execute_lp_at(base: &mut Base, keeper: &Trader, order: Pubkey) -> Outcome {
-    outcome_in(&execute_lp_at_logs(base, keeper, order).await)
-}
-
-async fn execute_lp_at_logs(base: &mut Base, keeper: &Trader, order: Pubkey) -> Vec<String> {
-    let o = load_order(base, order).await;
-    set_clock(base, o.target_time).await;
-    let update = qualifying_update(base, &o).await;
-    let ix = execute_lp_ix(base, &keeper.key(), order, &o, update, keeper.key() != o.owner);
-    send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap()
-}
-
-/// Execute with what the pinned account holds, at the clock as it is.
-async fn execute_lp_now(base: &mut Base, keeper: &Trader, order: Pubkey) -> Result<Outcome, BanksClientError> {
-    let o = load_order(base, order).await;
-    let ix = execute_lp_ix(base, &keeper.key(), order, &o, base.oracle, keeper.key() != o.owner);
-    Ok(outcome_in(&send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await?))
-}
-
-async fn cancel_lp(base: &mut Base, signer: &Trader, order: Pubkey) -> Result<Outcome, BanksClientError> {
-    let o = load_order(base, order).await;
-    let ix = cancel_lp_ix(base, &signer.key(), order, &o);
-    Ok(outcome_in(&send_logs(&mut base.ctx, &[ix], &[&signer.kp]).await?))
 }
 
 async fn balance(base: &mut Base, owner: &Pubkey) -> u64 {
@@ -935,13 +778,15 @@ async fn the_lp_cannot_block_its_own_execution() {
     let s = lp_pos(&mut base, &l).await.shares;
     request(&mut base, &l, s).await.unwrap();
     let requested = lp_pos(&mut base, &l).await.requested_value;
+    // l's own deposit order took nonce 1
+    let n = next_nonce(&mut base, &l.key()).await;
     let ixs = [
-        commit_deposit_ix(&base, &l.key(), 1, 100 * USDC, 0),
-        commit_deposit_ix(&base, &l.key(), 2, 100 * USDC, u64::MAX),
-        commit_claim_ix(&base, &l.key(), 3),
+        commit_deposit_ix(&base, &l.key(), n, 100 * USDC, 0),
+        commit_deposit_ix(&base, &l.key(), n + 1, 100 * USDC, u64::MAX),
+        commit_claim_ix(&base, &l.key(), n + 2),
     ];
     send(&mut base.ctx, &ixs, &[&l.kp]).await.unwrap();
-    let orders: Vec<Pubkey> = (1..=3).map(|n| order_pda(&l.key(), &base.market, n)).collect();
+    let orders: Vec<Pubkey> = (n..n + 3).map(|n| order_pda(&l.key(), &base.market, n)).collect();
     let free = balance(&mut base, &l.key()).await;
     assert_eq!(free, 500 * USDC - 3 * KEEPER_FEE - 200 * USDC);
     withdraw(&mut base, &l.trader(), free).await.unwrap();
@@ -1004,6 +849,9 @@ async fn pause_and_settlement_resolve_lp_orders() {
     let claim = commit_claim(&mut base, &l).await.unwrap();
     let reserved = load_order(&mut base, claim).await.reserved;
     settle(&mut base, usd(75.0)).await.unwrap();
+    // The settled lp_withdraw refuses the request a claim was pending on
+    // too, until the claim is resolved (WithdrawalClaimPending)
+    assert_eq!(custom_error(lp_withdraw(&mut base, &l.lp()).await), perr(PerpsError::WithdrawalClaimPending));
     let e = cancel_lp(&mut base, &keeper, claim).await.unwrap().cancelled();
     assert_eq!((e.cause, e.refund), (OrderCancelled::CAUSE_SETTLED, reserved));
     assert_eq!(lp_pos(&mut base, &l).await.claim_nonce, 0);
@@ -1065,8 +913,7 @@ async fn the_exit_room_at_the_net_cap_holds_through_claims() {
     let v = pool_view_at(&mut base, mark).await;
     let cap = v.cap_nav * prod.k_net_bps as u128 / 10_000;
     let n_max = (cap * 1_000_000 / mark as u128) as u64;
-    let (ix5, _) = open_ix(&mut base, &traders[4].key(), LONG, n_max - v.net as u64, 5_000).await;
-    send(&mut base.ctx, &[ix5], &[&traders[4].kp]).await.unwrap();
+    open_with(&mut base, &traders[4], LONG, n_max - v.net as u64, 5_000, 0).await.unwrap();
     assert_eq!(pool_view_at(&mut base, mark).await.net as u64, n_max);
 
     // A week later (past the 4 d delay, outside W, inside the claim window)
@@ -1118,22 +965,23 @@ async fn lp_toggle_cannot_flip_an_order() {
         let carol = lp_user(&mut base, 3_000_000 * USDC, 400_000 * USDC).await;
         let c = carol.trader();
         let n = 20_000 * CONTRACT;
+        // carol's own deposit order took nonce 1
+        let k = next_nonce(&mut base, &carol.key()).await;
         let ixs = [
-            commit_order_ix(&base, &carol.key(), open_params(1, LONG, n, 10_000, usd(76.0), 160_000 * USDC)),
-            commit_order_ix(&base, &carol.key(), open_params(2, LONG, n, 10_000, usd(76.0), 160_000 * USDC)),
+            commit_order_ix(&base, &carol.key(), open_params(k, LONG, n, 10_000, usd(76.0), 160_000 * USDC)),
+            commit_order_ix(&base, &carol.key(), open_params(k + 1, LONG, n, 10_000, usd(76.0), 160_000 * USDC)),
         ];
         send(&mut base.ctx, &ixs, &[&carol.kp]).await.unwrap();
-        let (first, second) = (order_pda(&carol.key(), &base.market, 1), order_pda(&carol.key(), &base.market, 2));
+        let (first, second) = (order_pda(&carol.key(), &base.market, k), order_pda(&carol.key(), &base.market, k + 1));
         execute_at(&mut base, &c, first).await.filled();
         let o = load_order(&mut base, second).await;
         let exec = execute_order_ix(&base, &carol.key(), second, &o, base.oracle, false);
         let e = if toggle {
             let shares = lp_pos(&mut base, &carol).await.shares;
-            // With the request alone, an immediate open of one more contract
-            // is over the net cap
+            // With the request alone, an open of one more contract is over
+            // the net cap
             request(&mut base, &carol, shares).await.unwrap();
-            let (one, _) = open_ix(&mut base, &carol.key(), LONG, CONTRACT, 10_000).await;
-            assert_eq!(custom_error(send(&mut base.ctx, &[one], &[&carol.kp]).await), perr(PerpsError::PoolExposureLimit));
+            assert_eq!(commit_refused(open(&mut base, &c, LONG, 1, 10).await), perr(PerpsError::PoolExposureLimit));
             cancel_request(&mut base, &carol).await.unwrap();
             let ixs = [lp_request_ix(&base, &carol.lp(), shares), exec, lp_cancel_ix(&base, &carol)];
             outcome_in(&send_logs(&mut base.ctx, &ixs, &[&carol.kp]).await.unwrap()).filled()
@@ -1501,21 +1349,23 @@ async fn lp_orders_fit_the_compute_budget() {
     let l = lp_user(&mut base, 1_000 * USDC, 1_000 * USDC).await;
     let thin = lp_user(&mut base, 1_000 * USDC, 30_000).await;
     let s = lp_pos(&mut base, &thin).await.shares;
+    let requested_at = now(&mut base).await;
     request(&mut base, &thin, s).await.unwrap();
 
     // A day later, funding a day stale: the claim and a deposit
-    set_time(&mut base, WEDNESDAY + DAY).await;
+    set_time(&mut base, requested_at + DAY).await;
     let nonce = next_nonce(&mut base, &thin.key()).await;
     let commit = commit_claim_ix(&base, &thin.key(), nonce);
     let (r, claim_commit_units) = simulate(&mut base.ctx, &[commit.clone()], &[&thin.kp]).await;
     r.unwrap();
     send(&mut base.ctx, &[commit], &[&thin.kp]).await.unwrap();
     let claim = order_pda(&thin.key(), &base.market, nonce);
-    let commit = commit_deposit_ix(&base, &l.key(), 1, 100 * USDC, 0);
+    let ln = next_nonce(&mut base, &l.key()).await;
+    let commit = commit_deposit_ix(&base, &l.key(), ln, 100 * USDC, 0);
     let (r, deposit_commit_units) = simulate(&mut base.ctx, &[commit.clone()], &[&l.kp]).await;
     r.unwrap();
     send(&mut base.ctx, &[commit], &[&l.kp]).await.unwrap();
-    let dep = order_pda(&l.key(), &base.market, 1);
+    let dep = order_pda(&l.key(), &base.market, ln);
     let expire = commit_deposit(&mut base, &l, 100 * USDC, 0).await.unwrap();
 
     let o = load_order(&mut base, claim).await;

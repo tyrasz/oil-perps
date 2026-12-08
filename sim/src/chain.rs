@@ -13,6 +13,7 @@ use solana_hash::Hash;
 use solana_sdk::instruction::InstructionError;
 use solana_signature::Signature;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 /// Why a transaction failed.
 #[derive(Clone, Debug)]
@@ -58,6 +59,9 @@ pub struct Chain {
     pub failed_transactions: u64,
     /// Resends after the test bank's AccountInUse lock race (reported)
     pub lock_retries: u64,
+    /// Waits for a new blockhash: a transaction identical to one already
+    /// sent on the current blockhash (each costs the bank's next slot)
+    pub blockhash_waits: u64,
     /// Program id -> short name, for decoding logs
     names: Vec<(Pubkey, &'static str)>,
 }
@@ -73,7 +77,7 @@ impl Chain {
             (solana_sdk::system_program::ID, "system"),
             (solana_sdk::compute_budget::ID, "compute_budget"),
         ];
-        Chain { base, blockhash, sent: HashSet::new(), compute: BTreeMap::new(), transactions: 0, failed_transactions: 0, lock_retries: 0, names }
+        Chain { base, blockhash, sent: HashSet::new(), compute: BTreeMap::new(), transactions: 0, failed_transactions: 0, lock_retries: 0, blockhash_waits: 0, names }
     }
 
     fn program_name(&self, id: &str) -> String {
@@ -95,6 +99,7 @@ impl Chain {
         let mut tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, self.blockhash);
         if self.sent.contains(&tx.signatures[0]) {
             // Identical to a transaction already sent with this blockhash
+            self.blockhash_waits += 1;
             self.blockhash = self.base.ctx.banks_client.get_new_latest_blockhash(&self.blockhash).await.expect("new blockhash");
             self.sent.clear();
             tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &all, self.blockhash);
@@ -217,6 +222,18 @@ fn anchor_error_name(line: &str) -> Option<String> {
     }
 }
 
+/// Each program's `#[error_code]` variants in source order (codes from 6000),
+/// read from the program's own source so the table cannot drift.
+static PERPS: LazyLock<Vec<&'static str>> = LazyLock::new(|| error_variants(include_str!("../../programs/perps-core/src/errors.rs")));
+static MM: LazyLock<Vec<&'static str>> = LazyLock::new(|| error_variants(include_str!("../../programs/mm-registry/src/errors.rs")));
+static BOOK: LazyLock<Vec<&'static str>> = LazyLock::new(|| error_variants(include_str!("../../programs/orderbook/src/lib.rs")));
+
+/// perps-core's error name for `code`: an OrderNotFilled event reports its
+/// reason as the code, in both modes.
+pub fn perps_error_name(code: u32) -> Option<&'static str> {
+    PERPS.get(code.checked_sub(anchor_lang::error::ERROR_CODE_OFFSET)? as usize).copied()
+}
+
 /// Native runs only: an Anchor 1.2 program run natively logs no `msg!` lines,
 /// so no "Error Code: <Name>." line names its error (docs/lp-pool.md D48).
 /// Name the custom code the way the SBF log would: from the failing program's
@@ -224,10 +241,6 @@ fn anchor_error_name(line: &str) -> Option<String> {
 /// from the program's own source so the table cannot drift), or below 6000
 /// from Anchor's framework codes the programs' account checks raise.
 fn native_error_name(program: &str, code: u32) -> Option<String> {
-    use std::sync::LazyLock;
-    static PERPS: LazyLock<Vec<&'static str>> = LazyLock::new(|| error_variants(include_str!("../../programs/perps-core/src/errors.rs")));
-    static MM: LazyLock<Vec<&'static str>> = LazyLock::new(|| error_variants(include_str!("../../programs/mm-registry/src/errors.rs")));
-    static BOOK: LazyLock<Vec<&'static str>> = LazyLock::new(|| error_variants(include_str!("../../programs/orderbook/src/lib.rs")));
     let names: &[&str] = match program {
         "perps_core" => &PERPS,
         "mm_registry" => &MM,

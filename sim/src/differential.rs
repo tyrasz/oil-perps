@@ -377,3 +377,702 @@ fn house_opens_match_the_engine() {
         assert!(outcomes.contains_key(k), "opens never reached {}: {:?}", k, outcomes);
     }
 }
+
+/// Delayed orders (D57): the order model against the engine's own
+/// commit_order, commit_close, commit_lp_deposit, commit_lp_withdraw,
+/// execute_order, execute_lp_order and cancel_expired, natively, through
+/// the sim's own checked paths (executor.rs), so every prediction is
+/// compared as in a run: the refusal, or every account field, the order
+/// and the outcome event; and invariant 17 holds. Each case patches a
+/// random pool state in (net skew, pending debt fresh or due for write-off,
+/// the drawdown peak, fill params, funding due, a pool-params proposal or
+/// a feed rotation pending), commits at
+/// random bounds, scripts the Pythnet seconds around t* (the price moved,
+/// the confidence widened, an outage at t*), and executes by the keeper or
+/// the owner, early, at a later update, after a pause or bad debt booked
+/// since the commit, or not at all (the deadline's cancellation). Traders' and LPs' free balances are topped up
+/// by patch (the pool's free-collateral bucket with them), so the commits
+/// reach the order rules rather than the balance. Then scripted cases
+/// reach the branches random states do not (`scripted_cases`): closes whose
+/// positions a liquidation took and claims whose request is gone
+/// (cancelled, by execute_order or execute_lp_order and early by
+/// cancel_expired or cancel_expired_lp), the claim's misses (drawdown
+/// block, cash, the hard-net line), an open's drawdown freeze at its fill,
+/// an open's and a close's update published across the daily break, and a
+/// settlement with every kind pending.
+///
+/// It runs in a process of its own: program-test installs its syscall
+/// stubs process-wide, and the engine functions the other tests here call
+/// directly cannot log under them.
+#[test]
+fn execute_outcomes_match_the_engine() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "differential::execute_outcomes_in_a_bank", "--ignored", "--nocapture", "--test-threads", "1"])
+        .env("RUST_LOG", "solana_program_test=info")
+        .output()
+        .unwrap();
+    let tail = |b: &[u8]| {
+        let s = String::from_utf8_lossy(b);
+        s.chars().rev().take(6_000).collect::<Vec<_>>().into_iter().rev().collect::<String>()
+    };
+    assert!(out.status.success(), "the bank's run failed:\n{}\n{}", tail(&out.stdout), tail(&out.stderr));
+}
+
+#[tokio::test]
+#[ignore = "run by execute_outcomes_match_the_engine, in a process of its own"]
+async fn execute_outcomes_in_a_bank() {
+    use crate::executor::{Executor, Posted};
+    use crate::ledger::PendingEnd;
+    use crate::scenario::Scenario;
+    use crate::support::*;
+    use crate::world::{Config, Sim};
+    use perps_core::state::LpPosition;
+
+    const CASES: usize = 300;
+    async fn fund(sim: &mut Sim, user: Pubkey) {
+        let pool_key = sim.chain.base.lp_pool;
+        patch::<UserAccount>(sim.chain.base(), user, |u| u.collateral_balance += 100_000 * C6).await;
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| p.free_collateral += 100_000 * C6).await;
+        sim.shadow = Some(sim.st().await);
+    }
+    let cfg = Config { seed: 11, days: 1.0, tick_secs: 300, report: None, scenario: Scenario::Normal, strict_solvency: true };
+    let mut sim = Sim::new(cfg).await;
+    let mut rng = StdRng::seed_from_u64(12);
+    let traders: Vec<usize> = (0..sim.agents.len()).filter(|&i| sim.agents[i].mm.is_none()).collect();
+    let (market, pool_key) = (sim.chain.base.market, sim.chain.base.lp_pool);
+    let mut t0 = sim.now + 60;
+    let mut refusals = std::collections::BTreeMap::<String, u32>::new();
+    for _ in 0..CASES {
+        // Two minutes of open session per case
+        t0 += 120;
+        while !crate::schedule::is_open(t0) || !crate::schedule::is_open(t0 + 120) {
+            t0 += 60;
+        }
+        sim.move_clock(t0).await;
+        sim.tick_end = t0 + 119;
+        let p0 = rng.gen_range(71_000_000..79_000_000u64);
+        // The seconds around t* = t0 + 3: the price moved at t*, the
+        // confidence sometimes too wide, sometimes nothing published at t*
+        let moved = (p0 as f64 * (1.0 + rng.gen_range(-0.03..0.03))) as u64;
+        let conf = if rng.gen_bool(0.1) { moved / 50 } else { moved / 5_000 };
+        let outage = if rng.gen_bool(0.15) { rng.gen_range(1..10) } else { 0 };
+        let seconds: Vec<Option<(u64, u64)>> = (0..120).map(|s| match s {
+            0..=2 => Some((p0, p0 / 5_000)),
+            s if s < 3 + outage => None,
+            _ => Some((moved, conf)),
+        }).collect();
+        sim.oracle.script(t0, t0 - 1, seconds);
+        let first = sim.oracle.update_at(t0).unwrap();
+        sim.write_pinned(first);
+        // A random state, patched in
+        let skew = rng.gen_range(0..3_000) * C6;
+        let skew_side = if rng.gen_bool(0.5) { Side::Long } else { Side::Short };
+        let fund_lag = if rng.gen_bool(0.3) { rng.gen_range(3_600..7_000) } else { 0 };
+        let write_off_due = rng.gen_bool(0.1);
+        let fresh_debt = !write_off_due && rng.gen_bool(0.1);
+        let peak_up = rng.gen_bool(0.1);
+        let (fee_bps, skew_scale) = ([0u16, 5, 30][rng.gen_range(0..3)], [0u64, 5_000_000 * C6, 200_000 * C6][rng.gen_range(0..3)]);
+        let adverse = rng.gen_bool(0.3);
+        // A pool-params proposal or a feed rotation due before the deadline
+        // (refused), or a proposal already due (applied by the commit, D57)
+        let rule = rng.gen_range(0..20);
+        // A position the pool holds against, at p0 and today's index, taken out again at the end
+        let cf = sim.market().await.cumulative_funding;
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+            model::pool_add(p, skew_side, skew, p0, cf).unwrap();
+            p.params.open_fee_bps = fee_bps;
+            p.params.skew_scale = skew_scale;
+            if write_off_due {
+                p.pending_bad_debt_long = rng.gen_range(1..500) * C6;
+                p.pending_since_long = t0 - 4 * 86_400;
+            } else if fresh_debt {
+                p.pending_bad_debt_short = rng.gen_range(1..500) * C6;
+                p.pending_since_short = t0 - 60;
+            }
+            if peak_up {
+                p.nps_peak = p.nps_peak.max(1_000_000) * 3;
+                p.nps_peak_at = t0 - 10;
+            }
+            if rule < 2 {
+                p.pending_params = p.params;
+                p.pending_params_at = if rule == 0 { t0 + 20 } else { t0 - 1 };
+            }
+        }).await;
+        patch::<Market>(sim.chain.base(), market, |m| {
+            match skew_side {
+                Side::Long => m.long_open_interest += skew,
+                Side::Short => m.short_open_interest += skew,
+            }
+            if fund_lag > 0 {
+                m.last_funding_time = t0 - fund_lag;
+            }
+            m.conf_adverse_fill = adverse;
+            if rule == 2 {
+                m.pending_oracle_at = t0 + 20;
+            }
+        }).await;
+        // The shadow (invariants 2a, 2c, 15 step from it) follows the patches
+        sim.shadow = Some(sim.st().await);
+        // The case; whatever happens, its patches are undone after
+        'case: {
+            let what = rng.gen_range(0..10);
+            let pi = if what < 6 {
+                // An open, at random bounds
+                let i = traders[rng.gen_range(0..traders.len())];
+                let user = sim.agents[i].t.user;
+                fund(&mut sim, user).await;
+                let side = if rng.gen_bool(0.5) { Side::Long } else { Side::Short };
+                let size = rng.gen_range(1..400) * CONTRACT / [1, 10][rng.gen_range(0..2)];
+                let leverage = [1_000, 5_000, 10_000, 20_000][rng.gen_range(0..4)];
+                let st = sim.st().await;
+                let (a, maxc) = crate::orders::open_bounds(&st, &sim.ov(), sim.now, side, size, leverage, rng.gen_range(-100.0..300.0));
+                let (a, maxc) = match rng.gen_range(0..20) {
+                    0 => (0, maxc),
+                    1 => (a, maxc / 3),
+                    2 => (a / 2, maxc),
+                    _ => (a, maxc),
+                };
+                sim.commit_open(i, side, size, leverage, a, maxc.max(1), "commit_order_probe").await
+            } else if what < 8 {
+                // A close of some position the sim holds, at a random bound (or none)
+                let open: Vec<usize> = traders.iter().flat_map(|&i| sim.ledger.closable_of(i)).collect();
+                if open.is_empty() {
+                    break 'case;
+                }
+                let idx = open[rng.gen_range(0..open.len())];
+                let side = sim.ledger.positions[idx].side();
+                let tol = rng.gen_range(-0.01..0.04);
+                let bound = if rng.gen_bool(0.3) { 0 } else if side == Side::Long { (p0 as f64 * (1.0 - tol)) as u64 } else { (p0 as f64 * (1.0 + tol)) as u64 };
+                sim.commit_close(idx, bound, "commit_close_probe").await
+            } else if what < 9 || sim.lps.len() < 2 {
+                // An LP deposit, some with a share bound no fill meets
+                let l = rng.gen_range(1..sim.lps.len());
+                let user = sim.lps[l].user;
+                fund(&mut sim, user).await;
+                let min_out = if rng.gen_bool(0.3) { u64::MAX / 4 } else { 0 };
+                sim.commit_lp_deposit(l, rng.gen_range(1..20_000) * C6, min_out, "commit_lp_deposit_probe").await
+            } else {
+                // A claim of a request made now and matured by a patch
+                let l = rng.gen_range(1..sim.lps.len());
+                let pos = sim.lp_position(l).await;
+                if pos.shares < 10 || pos.pending_shares > 0 {
+                    break 'case;
+                }
+                sim.crank_funding().await;
+                if !sim.lp_request(l, pos.shares / 4, "lp_request").await {
+                    break 'case;
+                }
+                let (key, now) = (sim.lps[l].lp.position, sim.now);
+                patch::<LpPosition>(sim.chain.base(), key, |p| p.unlock_at = now - 1).await;
+                sim.shadow = Some(sim.st().await);
+                sim.commit_lp_claim(l, "commit_lp_withdraw_probe").await
+            };
+            let Some(pi) = pi else { break 'case };
+            let o = sim.ledger.pending[pi].order.clone();
+            let lp = matches!(o.kind, perps_core::state::OrderKind::LpDeposit | perps_core::state::OrderKind::LpWithdraw);
+            let (exec_label, probe_label) = if lp { ("execute_lp_order", "execute_lp_order_probe") } else { ("execute_order", "execute_order_probe") };
+            let t_star = o.target_time;
+            let u = sim.oracle.first_update_at_or_after(t_star, t_star + 30).expect("scripted");
+            let by = if rng.gen_bool(0.2) { Executor::Owner } else { Executor::Keeper };
+            let mode = rng.gen_range(0..10);
+            let n0 = sim.chain.transactions;
+            if mode == 0 {
+                // Early: OrderNotReady
+                sim.move_clock(t_star - 1).await;
+                sim.execute_pending(pi, Posted::qualifying(u), by, probe_label).await;
+            } else if mode == 1 {
+                // A later update in the window: PriceOutsideOrderWindow
+                if let Some(later) = sim.oracle.update_at(u.publish_time + 1) {
+                    sim.move_clock(u.publish_time + 1).await;
+                    sim.execute_pending(pi, Posted::qualifying(later), by, probe_label).await;
+                }
+            } else if mode == 4 || mode == 5 {
+                // Bad debt booked since the commit: the freezes are re-checked
+                // at the fill, a miss the trader did not cause (D57 (1))
+                let now = sim.now;
+                patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+                    p.pending_bad_debt_short = 100 * C6;
+                    p.pending_since_short = now - 60;
+                }).await;
+                sim.shadow = Some(sim.st().await);
+            } else if mode == 2 && !lp {
+                // Paused since the commit: an open is cancelled, a close goes on
+                let guardian = sim.chain.base.guardian.insecure_clone();
+                let accounts = perps_core::accounts::PauseMarket { signer: guardian.pubkey(), config: config_pda(), market };
+                let mut st = sim.st().await;
+                model::pause_market(&mut st.m, sim.now);
+                if sim.run("pause_market", &[ix(perps_core::ID, accounts, perps_core::instruction::PauseMarket {})], &[&guardian], None).await.is_ok() {
+                    sim.expect_st("pause_market", &st).await;
+                }
+            }
+            if sim.chain.transactions > n0 {
+                if let Some(f) = &sim.last_failure {
+                    *refusals.entry(f.key()).or_default() += 1;
+                }
+            }
+            if mode == 3 {
+                // Never executed: cancelled at the deadline, the whole reserve back
+                sim.move_clock(o.exec_deadline).await;
+                sim.cancel_pending(pi, if lp { "cancel_expired_lp" } else { "cancel_expired" }).await;
+            } else if sim.ledger.pending[pi].live {
+                let at = (t_star + rng.gen_range(0..8)).max(u.publish_time).max(sim.now);
+                sim.move_clock(at).await;
+                sim.execute_pending(pi, Posted::qualifying(u), by, exec_label).await;
+            }
+            if sim.market().await.is_paused {
+                let admin = sim.chain.base.admin.insecure_clone();
+                let params = cme_config();
+                let accounts = perps_core::accounts::UpdateMarketConfig { authority: admin.pubkey(), config: config_pda(), market };
+                let mut st = sim.st().await;
+                let predicted = model::update_market_config(&mut st.m, &params, sim.now).err();
+                if sim.run("update_market_config", &[ix(perps_core::ID, accounts, perps_core::instruction::UpdateMarketConfig { params })], &[&admin], predicted).await.is_ok() {
+                    sim.expect_st("update_market_config", &st).await;
+                }
+            }
+        }
+        // Undo the debt, the peak, the skew and the rules, so the next case starts afresh
+        patch::<Market>(sim.chain.base(), market, |m| {
+            match skew_side {
+                Side::Long => m.long_open_interest -= skew,
+                Side::Short => m.short_open_interest -= skew,
+            }
+            m.pending_oracle_at = 0;
+        }).await;
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+            model::pool_remove(p, skew_side, skew, p0, cf).unwrap();
+            p.pending_params_at = 0;
+            p.pending_bad_debt_long = 0;
+            p.pending_bad_debt_short = 0;
+            p.pending_since_long = 0;
+            p.pending_since_short = 0;
+            if peak_up {
+                p.nps_peak = 0;
+            }
+        }).await;
+        sim.shadow = Some(sim.st().await);
+    }
+    scripted_cases(&mut sim, &traders, t0 + 600).await;
+    let bad: Vec<String> = sim.checks.violations.iter().filter(|v| sim.checks.fatal(v.invariant)).map(|v| format!("[{}] {}", v.invariant, v.detail)).collect();
+    assert!(bad.is_empty(), "{} violations, first ones:\n{}", bad.len(), bad.iter().take(15).cloned().collect::<Vec<_>>().join("\n"));
+    // Every kind of outcome was reached
+    let mut ends = std::collections::BTreeMap::<String, u32>::new();
+    for t in &sim.ledger.pending {
+        let k = match &t.end {
+            Some(PendingEnd::Filled { keeper_fee, .. }) => format!("{:?}:filled{}", t.kind, if *keeper_fee > 0 { "+fee" } else { "" }),
+            Some(PendingEnd::NotFilled { reason, keeper_fee }) => format!("{:?}:{}{}", t.kind, reason, if *keeper_fee > 0 { "+fee" } else { "" }),
+            Some(PendingEnd::Cancelled { cause }) => format!("{:?}:cancelled{}", t.kind, cause),
+            None => format!("{:?}:live", t.kind),
+        };
+        *ends.entry(k).or_default() += 1;
+    }
+    eprintln!("order outcomes {:?}\nexecution refusals {:?}\nnot sent {:?}", ends, refusals, sim.metrics.skips);
+    for ((label, e), entry) in &sim.checks.errors {
+        eprintln!("  {} {} x{}", label, e, entry.count);
+    }
+    for k in [
+        "Open:filled+fee", "Open:filled", "Open:SlippageExceeded+fee", "Open:OracleConfidenceTooWide", "Open:PoolAdlPending", "Open:cancelled0", "Open:cancelled1",
+        "Close:filled+fee", "Close:SlippageExceeded+fee", "LpDeposit:filled+fee", "LpDeposit:SlippageExceeded", "LpWithdraw:filled+fee",
+        // scripted_cases
+        "Open:cancelled2", "Close:cancelled2", "LpDeposit:cancelled2", "LpWithdraw:cancelled2", "Close:cancelled3", "LpWithdraw:cancelled4",
+        "LpWithdraw:PoolWithdrawalsBlocked", "LpWithdraw:PoolCashInsufficient", "LpWithdraw:PoolCapWouldBreach",
+        "Open:MarketClosed", "Open:PoolDrawdownFreeze", "Close:MarketClosed",
+    ] {
+        assert!(ends.contains_key(k), "orders never ended {}: {:?}", k, ends);
+    }
+
+    for k in ["perps_core:OrderNotReady", "perps_core:PriceOutsideOrderWindow"] {
+        assert!(refusals.contains_key(k), "executions never refused with {}: {:?}", k, refusals);
+    }
+    let commit_refusals: Vec<&String> = sim.checks.errors.keys().map(|(_, e)| e).collect();
+    for k in [
+        "perps_core:PriceBoundRequired", "perps_core:MaxCollateralExceeded", "perps_core:SlippageExceeded",
+        "perps_core:PoolParamsChangePending", "perps_core:OracleChangePending",
+    ] {
+        assert!(commit_refusals.iter().any(|e| e.as_str() == k), "commits never refused with {}: {:?}", k, commit_refusals);
+    }
+    // A due proposal applied by a commit, and due debt written off by commits and executions
+    for k in ["commit.applied_pool_params", "commit_order.write_off", "execute_order.write_off"] {
+        assert!(sim.metrics.paths.contains_key(k), "never reached {}: {:?}", k, sim.metrics.paths.keys().collect::<Vec<_>>());
+    }
+}
+
+/// The first minute from `t` with `secs` seconds of open session ahead.
+#[cfg(test)]
+fn session_from(mut t: i64, secs: i64) -> i64 {
+    while !crate::schedule::is_open(t) || !crate::schedule::is_open(t + secs) {
+        t += 60;
+    }
+    t
+}
+
+/// The first minute from `t` at which LP orders can commit and fill: in
+/// session for the last half hour (the reopen quiet time) and the next
+/// fifteen minutes, and more than a day before the weekly close (the
+/// window W).
+#[cfg(test)]
+fn lp_open_from(mut t: i64) -> i64 {
+    loop {
+        t = session_from(t, 900);
+        if crate::schedule::is_open(t - 1_800) && crate::schedule::is_open(t - 900) && crate::schedule::next_weekly_close(t) - t > 86_400 + 900 {
+            return t;
+        }
+        t += 60;
+    }
+}
+
+/// A flat Pythnet path at `p` over `secs` seconds from `t`; the clock and
+/// the pinned account at `t`.
+#[cfg(test)]
+async fn flat(sim: &mut crate::world::Sim, t: i64, p: u64, secs: usize) {
+    sim.move_clock(t).await;
+    sim.tick_end = t + secs as i64 - 1;
+    sim.oracle.script(t, t - 1, vec![Some((p, p / 5_000)); secs]);
+    let u = sim.oracle.update_at(t).unwrap();
+    sim.write_pinned(u);
+}
+
+/// Free collateral for `account`, patched in with the pool's bucket and
+/// minted into the vault, so the transactions that check the vault's
+/// backing (a liquidation's reward) see it backed.
+#[cfg(test)]
+async fn top_up(sim: &mut crate::world::Sim, account: Pubkey) {
+    use crate::support::*;
+    let (pool_key, vault_token) = (sim.chain.base.lp_pool, sim.chain.base.vault_token);
+    patch::<UserAccount>(sim.chain.base(), account, |u| u.collateral_balance += 100_000 * C6).await;
+    patch::<LpPool>(sim.chain.base(), pool_key, |p| p.free_collateral += 100_000 * C6).await;
+    mint_to(sim.chain.base(), vault_token, 100_000 * C6).await;
+    sim.vault_expected += 100_000 * C6 as i128;
+    sim.shadow = Some(sim.st().await);
+}
+
+/// An open by trader `i` committed now and filled by the keeper at its t*:
+/// its ledger index.
+#[cfg(test)]
+async fn opened(sim: &mut crate::world::Sim, i: usize, side: Side, size: u64, leverage: u32) -> usize {
+    use crate::executor::Executor;
+    let user = sim.agents[i].t.user;
+    top_up(sim, user).await;
+    let st = sim.st().await;
+    let (a, maxc) = crate::orders::open_bounds(&st, &sim.ov(), sim.now, side, size, leverage, 100.0);
+    let n = sim.ledger.positions.len();
+    let pi = sim.commit_open(i, side, size, leverage, a, maxc.max(1), "commit_order_probe").await.expect("the open commits");
+    let out = execute_now(sim, pi, Executor::Keeper).await;
+    assert!(matches!(out, Some(crate::orders::Outcome::Filled { .. })), "the open fills: {:?}", out);
+    n
+}
+
+/// Execute order `pi` by `by` at its t* (or now, if later) with the
+/// first update the path has from t*.
+#[cfg(test)]
+async fn execute_now(sim: &mut crate::world::Sim, pi: usize, by: crate::executor::Executor) -> Option<crate::orders::Outcome> {
+    let o = sim.ledger.pending[pi].order.clone();
+    let lp = matches!(o.kind, perps_core::state::OrderKind::LpDeposit | perps_core::state::OrderKind::LpWithdraw);
+    let u = sim.oracle.first_update_at_or_after(o.target_time, o.target_time + 30).unwrap_or(sim.pinned);
+    let at = o.target_time.max(sim.now).max(u.publish_time.min(o.exec_deadline - 1));
+    sim.move_clock(at).await;
+    sim.execute_pending(pi, crate::executor::Posted::qualifying(u), by, if lp { "execute_lp_order" } else { "execute_order" }).await
+}
+
+/// A claim by LP wallet `l` of a request made now (or the one it has),
+/// matured by a patch: the order's ledger index.
+#[cfg(test)]
+async fn claim(sim: &mut crate::world::Sim, l: usize) -> usize {
+    use crate::support::*;
+    use perps_core::state::LpPosition;
+    let pos = sim.lp_position(l).await;
+    if pos.pending_shares == 0 {
+        sim.crank_funding().await;
+        assert!(sim.lp_request(l, pos.shares / 8, "lp_request").await, "the request lands");
+    }
+    let (key, now) = (sim.lps[l].lp.position, sim.now);
+    patch::<LpPosition>(sim.chain.base(), key, |p| p.unlock_at = now - 1).await;
+    sim.shadow = Some(sim.st().await);
+    sim.commit_lp_claim(l, "commit_lp_withdraw_probe").await.expect("the claim commits")
+}
+
+/// The ledger's end of order `pi`, as the outcome keys of
+/// `execute_outcomes_in_a_bank` spell it.
+#[cfg(test)]
+fn end_of(sim: &crate::world::Sim, pi: usize) -> String {
+    use crate::ledger::PendingEnd;
+    let t = &sim.ledger.pending[pi];
+    match &t.end {
+        Some(PendingEnd::Filled { .. }) => format!("{:?}:filled", t.kind),
+        Some(PendingEnd::NotFilled { reason, .. }) => format!("{:?}:{}", t.kind, reason),
+        Some(PendingEnd::Cancelled { cause }) => format!("{:?}:cancelled{}", t.kind, cause),
+        None => format!("{:?}:live", t.kind),
+    }
+}
+
+/// A scripted case's future, on the heap: inline, the cases' futures
+/// overflow the test thread's stack in a debug build.
+#[cfg(test)]
+type Case<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+
+/// The scripted cases' price.
+#[cfg(test)]
+const P: u64 = 75_000_000;
+
+/// The scripted cases of `execute_outcomes_in_a_bank` (review finding: the
+/// random states never reached these branches of the order model), from
+/// cluster time `t`, each through the sim's checked paths. Each asserts the
+/// outcome it scripts, so a case that stops reaching its branch fails here.
+#[cfg(test)]
+fn scripted_cases<'a>(sim: &'a mut crate::world::Sim, traders: &'a [usize], t: i64) -> Case<'a> {
+    Box::pin(async move {
+        use crate::support::*;
+        // The random cases' top-ups patched free collateral in with no
+        // tokens: back it, so the liquidations' vault check holds
+        let (st, vault_token) = (sim.st().await, sim.chain.base.vault_token);
+        let owed = perps_core::state::bucket_total(&st.pool, &st.m);
+        let held = vault_token_balance(sim.chain.base()).await as u128;
+        if owed > held {
+            mint_to(sim.chain.base(), vault_token, (owed - held) as u64).await;
+            sim.vault_expected += (owed - held) as i128;
+        }
+        let (i, j, l) = (traders[0], traders[1], 1);
+        positions_gone(sim, i, t).await;
+        claims_gone(sim, l).await;
+        claim_misses(sim, l).await;
+        drawdown_freeze(sim, j).await;
+        daily_break(sim, i, j).await;
+        settled_with_orders_pending(sim, i, j, l).await;
+    })
+}
+
+/// Closes whose positions a liquidation took: cancelled by execute_order and by cancel_expired.
+#[cfg(test)]
+fn positions_gone<'a>(sim: &'a mut crate::world::Sim, i: usize, t: i64) -> Case<'a> {
+    Box::pin(async move {
+        use crate::executor::Executor;
+        use crate::support::*;
+        use perps_core::state::PositionStatus;
+        // Closes whose positions a liquidation took in full: cancelled
+        // (position gone) by execute_order, and before the deadline by
+        // cancel_expired
+        let t = session_from(t, 900);
+        // Seven seconds at P (the two opens fill at t + 3 and t + 6, the
+        // closes commit at t + 6), then the drop: the paths must not overlap
+        flat(sim, t, P, 7).await;
+        let a = opened(sim, i, Side::Long, 5 * CONTRACT, 10_000).await;
+        let b = opened(sim, i, Side::Long, 5 * CONTRACT, 10_000).await;
+        let ca = sim.commit_close(a, 0, "commit_close_probe").await.expect("a's close commits");
+        let cb = sim.commit_close(b, 0, "commit_close_probe").await.expect("b's close commits");
+        assert!(sim.now < t + 7);
+        // 9.5% down: equity under the backstop line, a full liquidation
+        let now = t + 7;
+        let drop = P * 905 / 1_000;
+        sim.move_clock(now).await;
+        sim.oracle.script(now, now - 1, vec![Some((drop, drop / 5_000)); 200]);
+        let u = sim.oracle.update_at(now).unwrap();
+        sim.write_pinned(u);
+        for idx in [a, b] {
+            sim.liquidate_one(idx, "liquidate").await.expect("liquidated");
+            let p: Position = load(sim.chain.base(), sim.ledger.positions[idx].address).await;
+            assert!(p.status == PositionStatus::Liquidated, "a full liquidation");
+        }
+        execute_now(sim, ca, Executor::Keeper).await;
+        assert_eq!(end_of(sim, ca), "Close:cancelled3");
+        sim.cancel_pending(cb, "cancel_expired").await;
+        assert_eq!(end_of(sim, cb), "Close:cancelled3");
+    })
+}
+
+/// Claims whose request is gone: cancelled by execute_lp_order and by cancel_expired_lp.
+#[cfg(test)]
+fn claims_gone<'a>(sim: &'a mut crate::world::Sim, l: usize) -> Case<'a> {
+    Box::pin(async move {
+        use crate::executor::Executor;
+        use crate::support::*;
+        use perps_core::state::LpPosition;
+        // Claims whose request is no longer the one claimed (the marker
+        // patched away): cancelled (claim gone) by execute_lp_order, and early
+        // by cancel_expired_lp
+        let t = lp_open_from(sim.now + 600);
+        flat(sim, t, P, 300).await;
+        let key = sim.lps[l].lp.position;
+        let c1 = claim(sim, l).await;
+        patch::<LpPosition>(sim.chain.base(), key, |p| p.claim_nonce = 0).await;
+        execute_now(sim, c1, Executor::Keeper).await;
+        assert_eq!(end_of(sim, c1), "LpWithdraw:cancelled4");
+        let c2 = claim(sim, l).await;
+        patch::<LpPosition>(sim.chain.base(), key, |p| p.claim_nonce = 0).await;
+        sim.cancel_pending(c2, "cancel_expired_lp").await;
+        assert_eq!(end_of(sim, c2), "LpWithdraw:cancelled4");
+    })
+}
+
+/// The claim's misses at execution.
+#[cfg(test)]
+fn claim_misses<'a>(sim: &'a mut crate::world::Sim, l: usize) -> Case<'a> {
+    Box::pin(async move {
+        use crate::executor::Executor;
+        use crate::support::*;
+        let (market, pool_key) = (sim.chain.base.market, sim.chain.base.lp_pool);
+        // The claim's misses: the drawdown block against the commit's peak,
+        // a value the cash cannot pay, the hard-net line on what is left
+        let t = lp_open_from(sim.now + 600);
+        flat(sim, t, P, 300).await;
+        let st = sim.st().await;
+        let nps = model::view(&st.pool, &st.m, P, sim.now).unwrap().nps;
+        let now = sim.now;
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+            p.params.dd_withdraw_block_bps = 100;
+            p.nps_peak = nps * 2;
+            p.nps_peak_at = now;
+        }).await;
+        sim.shadow = Some(sim.st().await);
+        let c3 = claim(sim, l).await;
+        execute_now(sim, c3, Executor::Keeper).await;
+        assert_eq!(end_of(sim, c3), "LpWithdraw:PoolWithdrawalsBlocked");
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+            p.params.dd_withdraw_block_bps = 0;
+            p.nps_peak = 0;
+            p.nps_peak_at = 0;
+        }).await;
+        sim.shadow = Some(sim.st().await);
+        // Traders long 20,000 at twice the price: the LPs' NAV holds half of
+        // their loss, but the cash is 1 USDC
+        let cf = sim.market().await.cumulative_funding;
+        let c4 = claim(sim, l).await;
+        let (skew, cash) = (20_000 * CONTRACT, sim.pool().await.cash);
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+            model::pool_add(p, Side::Long, skew, 2 * P, cf).unwrap();
+            p.cash = C6;
+        }).await;
+        patch::<Market>(sim.chain.base(), market, |m| m.long_open_interest += skew).await;
+        sim.shadow = Some(sim.st().await);
+        execute_now(sim, c4, Executor::Keeper).await;
+        assert_eq!(end_of(sim, c4), "LpWithdraw:PoolCashInsufficient");
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| {
+            model::pool_remove(p, Side::Long, skew, 2 * P, cf).unwrap();
+            p.cash = cash;
+        }).await;
+        patch::<Market>(sim.chain.base(), market, |m| m.long_open_interest -= skew).await;
+        sim.shadow = Some(sim.st().await);
+        // A net worth twice the cash at the price: past hard_net of B after the claim
+        let c5 = claim(sim, l).await;
+        let cash = sim.pool().await.cash;
+        let skew = (cash / P * 2 + 1) * CONTRACT;
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| model::pool_add(p, Side::Long, skew, P, cf).unwrap()).await;
+        patch::<Market>(sim.chain.base(), market, |m| m.long_open_interest += skew).await;
+        sim.shadow = Some(sim.st().await);
+        execute_now(sim, c5, Executor::Keeper).await;
+        assert_eq!(end_of(sim, c5), "LpWithdraw:PoolCapWouldBreach");
+        patch::<LpPool>(sim.chain.base(), pool_key, |p| model::pool_remove(p, Side::Long, skew, P, cf).unwrap()).await;
+        patch::<Market>(sim.chain.base(), market, |m| m.long_open_interest -= skew).await;
+        sim.shadow = Some(sim.st().await);
+    })
+}
+
+/// An open's drawdown freeze at its fill.
+#[cfg(test)]
+fn drawdown_freeze<'a>(sim: &'a mut crate::world::Sim, j: usize) -> Case<'a> {
+    Box::pin(async move {
+        use crate::executor::Executor;
+        use crate::support::*;
+        use perps_core::state::PendingOrder;
+        // An open that raises the net, its commit's peak snapshot patched
+        // above the pool now (and its freeze line to 1%): a drawdown freeze at
+        // the fill, a miss the trader did not cause
+        let t = session_from(sim.now + 600, 900);
+        flat(sim, t, P, 300).await;
+        let m = sim.market().await;
+        let side = if m.long_open_interest >= m.short_open_interest { Side::Long } else { Side::Short };
+        let user = sim.agents[j].t.user;
+        top_up(sim, user).await;
+        let st = sim.st().await;
+        let (a_, maxc) = crate::orders::open_bounds(&st, &sim.ov(), sim.now, side, 5 * CONTRACT, 5_000, 100.0);
+        let po = sim.commit_open(j, side, 5 * CONTRACT, 5_000, a_, maxc, "commit_order_probe").await.expect("the open commits");
+        let nps = model::view(&st.pool, &st.m, P, sim.now).unwrap().nps;
+        let (address, now) = (sim.ledger.pending[po].address, sim.now);
+        let raise = |o: &mut PendingOrder| {
+            o.dd_freeze_bps = 100;
+            o.nps_peak = nps * 2;
+            o.nps_peak_at = now;
+        };
+        patch::<PendingOrder>(sim.chain.base(), address, raise).await;
+        raise(&mut sim.ledger.pending[po].order);
+        execute_now(sim, po, Executor::Keeper).await;
+        assert_eq!(end_of(sim, po), "Open:PoolDrawdownFreeze");
+    })
+}
+
+/// An open's and a close's update published across the daily break.
+#[cfg(test)]
+fn daily_break<'a>(sim: &'a mut crate::world::Sim, i: usize, j: usize) -> Case<'a> {
+    Box::pin(async move {
+        use crate::executor::Executor;
+        use crate::support::*;
+        // The daily break (17:00 to 18:00 ET): an open and a close committed
+        // 13 s before it, so t* is in session, and nothing published from t*
+        // until 5 s into the break: that update qualifies, but the market was
+        // not open throughout from t* to it, so both miss with MarketClosed
+        let mut c = session_from(sim.now + 600, 900);
+        while !(crate::schedule::is_open(c - 1) && !crate::schedule::is_open(c) && crate::schedule::is_open(c + 3_600)) {
+            c += 1;
+        }
+        let start = c - 600;
+        flat(sim, start, P, 1).await;
+        let seconds: Vec<Option<(u64, u64)>> = (start..c + 60).map(|s| if s <= c - 11 || s >= c + 5 { Some((P, P / 5_000)) } else { None }).collect();
+        sim.oracle.script(start, start - 1, seconds);
+        sim.tick_end = c + 59;
+        let k = opened(sim, i, Side::Short, 5 * CONTRACT, 5_000).await;
+        sim.move_clock(c - 13).await;
+        let u = sim.oracle.update_at(c - 13).unwrap();
+        sim.write_pinned(u);
+        let user = sim.agents[j].t.user;
+        top_up(sim, user).await;
+        let st = sim.st().await;
+        let (a_, maxc) = crate::orders::open_bounds(&st, &sim.ov(), sim.now, Side::Long, 5 * CONTRACT, 5_000, 100.0);
+        let bo = sim.commit_open(j, Side::Long, 5 * CONTRACT, 5_000, a_, maxc, "commit_order_probe").await.expect("the open commits");
+        let bc = sim.commit_close(k, 0, "commit_close_probe").await.expect("the close commits");
+        assert_eq!(sim.ledger.pending[bo].order.target_time, c - 10);
+        for o in [bo, bc] {
+            execute_now(sim, o, Executor::Keeper).await;
+        }
+        assert_eq!((end_of(sim, bo), end_of(sim, bc)), ("Open:MarketClosed".to_string(), "Close:MarketClosed".to_string()));
+    })
+}
+
+/// A settlement with every kind of order pending.
+#[cfg(test)]
+fn settled_with_orders_pending<'a>(sim: &'a mut crate::world::Sim, i: usize, j: usize, l: usize) -> Case<'a> {
+    Box::pin(async move {
+        use crate::executor::Executor;
+        use crate::support::*;
+        let market = sim.chain.base.market;
+        // A settlement with every kind pending: the open and the deposit are
+        // cancelled by their executions, the close and the claim early by
+        // cancel_expired and cancel_expired_lp (settled)
+        let t = lp_open_from(sim.now + 600);
+        flat(sim, t, P, 300).await;
+        let k = opened(sim, i, Side::Long, 5 * CONTRACT, 5_000).await;
+        let user = sim.agents[j].t.user;
+        top_up(sim, user).await;
+        let st = sim.st().await;
+        let (a_, maxc) = crate::orders::open_bounds(&st, &sim.ov(), sim.now, Side::Long, 5 * CONTRACT, 5_000, 100.0);
+        let so = sim.commit_open(j, Side::Long, 5 * CONTRACT, 5_000, a_, maxc, "commit_order_probe").await.expect("the open commits");
+        let sc = sim.commit_close(k, 0, "commit_close_probe").await.expect("the close commits");
+        let sw = claim(sim, l).await;
+        let lu = sim.lps[2.min(sim.lps.len() - 1)].user;
+        let ld = 2.min(sim.lps.len() - 1);
+        top_up(sim, lu).await;
+        let sd = sim.commit_lp_deposit(ld, 1_000 * C6, 0, "commit_lp_deposit_probe").await.expect("the deposit commits");
+        sim.move_clock(sim.now + 1).await;
+        let admin = sim.chain.base.admin.insecure_clone();
+        let accounts = perps_core::accounts::SettleMarket { authority: admin.pubkey(), config: config_pda(), market };
+        let mut st = sim.st().await;
+        let predicted = model::settle_market(&mut st.m, P, sim.now).err();
+        assert!(predicted.is_none());
+        sim.run("settle_market", &[ix(perps_core::ID, accounts, perps_core::instruction::SettleMarket { settlement_price: P })], &[&admin], None).await.expect("settled");
+        sim.expect_st("settle_market", &st).await;
+        for o in [so, sd] {
+            execute_now(sim, o, Executor::Keeper).await;
+        }
+        sim.cancel_pending(sc, "cancel_expired").await;
+        sim.cancel_pending(sw, "cancel_expired_lp").await;
+        let ends: Vec<String> = [so, sc, sd, sw].iter().map(|&o| end_of(sim, o)).collect();
+        assert_eq!(ends, ["Open:cancelled2", "Close:cancelled2", "LpDeposit:cancelled2", "LpWithdraw:cancelled2"]);
+    })
+}

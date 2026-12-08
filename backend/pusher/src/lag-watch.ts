@@ -1,20 +1,19 @@
-// The lag watcher's decision (docs/lp-pool.md D55), free of I/O: pause a
-// market once its stored price has lagged Hermes past the alert line for
-// `pauseAfterSecs` in a row. One observation that is not lagging, or that
-// could not be made (Hermes down, account unreadable), restarts the count:
-// the watcher pauses on evidence, never on a missing reading.
+// The lag watcher's decision (docs/lp-pool.md D55, D57), free of I/O:
+// pause a market once its stored price has been too old for liquidations
+// (src/watcher.ts `observe`: Hermes newer and the account past the market's
+// liq_max_age_secs) for `pauseAfterSecs` in a row. One observation that is
+// not lagging, or that could not be made (Hermes down, account unreadable),
+// restarts the count: the watcher pauses on evidence, never on a missing
+// reading.
 
 export interface WatchPolicy {
-  /** Lagging = Hermes newer than the stored update and at least this far from it (bps). */
-  lagBps: number;
   /** Pause after lagging continuously for this long (s). */
   pauseAfterSecs: number;
 }
 
-export const DEFAULT_WATCH_POLICY: WatchPolicy = { lagBps: 10, pauseAfterSecs: 5 };
+export const DEFAULT_WATCH_POLICY: WatchPolicy = { pauseAfterSecs: 5 };
 
 export function checkWatchPolicy(p: WatchPolicy): void {
-  if (!Number.isFinite(p.lagBps) || p.lagBps <= 0) throw new Error(`lag threshold ${p.lagBps} bps: must be positive`);
   if (!Number.isFinite(p.pauseAfterSecs) || p.pauseAfterSecs < 0 || p.pauseAfterSecs > 60) {
     throw new Error(`pause delay ${p.pauseAfterSecs} s: must be in [0, 60]`);
   }

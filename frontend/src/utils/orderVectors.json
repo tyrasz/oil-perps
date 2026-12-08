@@ -1,0 +1,2213 @@
+{
+ "comment": "Delayed-order vectors (docs/lp-pool.md D57), shared by frontend/src/utils/orders.test.ts and programs/perps-core/tests/order_vectors.rs. Integers above 2^53 are decimal strings. A case overrides baseMarket, basePool (and its params) and baseUser key by key.",
+ "baseMarket": {
+  "maxLeverage": 20000,
+  "maintenanceMarginRatio": 500,
+  "initialMarginRatio": 1000,
+  "takerFee": 5,
+  "longOpenInterest": "0",
+  "shortOpenInterest": "0",
+  "maxOpenInterest": "10000000000000",
+  "cumulativeFunding": "0",
+  "lastFundingTime": 1794416340,
+  "fundingInterval": 3600,
+  "isPaused": false,
+  "sessionSchedule": 1,
+  "preCloseWindowSecs": 7200,
+  "weekendInitialMarginRatio": 2000,
+  "weekendMaintenanceMarginRatio": 1000,
+  "maxConfidenceBps": 0,
+  "settlementPrice": "0",
+  "settledAt": 0,
+  "minDelaySecs": 3,
+  "publishWindowSecs": 30,
+  "keeperFee": "100000",
+  "pausedAt": 0,
+  "pendingLongOi": "0",
+  "pendingShortOi": "0",
+  "pendingBuySize": "0",
+  "pendingSellSize": "0",
+  "confAdverseFill": false,
+  "pendingOracleAt": 0
+ },
+ "basePool": {
+  "cash": "1000000000000",
+  "lpShares": "1000000000000",
+  "longEntrySum": "0",
+  "shortEntrySum": "0",
+  "openPositions": "0",
+  "npsPeak": "0",
+  "npsPeakAt": 0,
+  "pendingBadDebtLong": "0",
+  "pendingBadDebtShort": "0",
+  "pendingSinceLong": 0,
+  "pendingSinceShort": 0,
+  "pendingParamsAt": 0,
+  "params": {
+   "skewScale": "2500000000000",
+   "insuranceTarget": "250000000000",
+   "insuranceClaimCapPerWindow": "0",
+   "liqMinRemainingNotional": "100000000",
+   "kNetBps": 4000,
+   "hardNetBps": 6000,
+   "perAccountCapBps": 2500,
+   "weekendLpLossBps": 1000,
+   "weekendGapBps": 0,
+   "weekendCapWindowSecs": 86400,
+   "withdrawalDelaySecs": 345600,
+   "withdrawalClaimWindowSecs": 259200,
+   "lpReopenQuietSecs": 1800,
+   "adlNetTargetBps": 2000,
+   "adlExposureScoreFloorBps": 0,
+   "ddFreezeBps": 1000,
+   "ddAdlBps": 1500,
+   "ddWithdrawBlockBps": 0,
+   "redeemLossHaircutBps": 5000,
+   "openFeeBps": 5,
+   "maxImpactBps": 100,
+   "liqPenaltyBps": 200,
+   "liqKeeperShareBps": 2000,
+   "backstopThresholdBps": 6667,
+   "minLiqSliceBps": 2000,
+   "treasuryFeeBps": 1000,
+   "lpLossCapWindowBps": 500,
+   "profitCloseQuietSecs": 300
+  }
+ },
+ "baseUser": {
+  "collateralBalance": "10000000000",
+  "houseEntryNotional": "0",
+  "pendingHouseNotional": "0"
+ },
+ "pdas": [
+  {
+   "name": "nonce 1 (pinned in state/order.rs)",
+   "owner": "11111111111111111111111111111112",
+   "market": "6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9",
+   "nonce": "1",
+   "expect": {
+    "order": "6PRXrpvS1xxEYcW6EpgNAqBa2rt3C1hPfM8R3ahhbSi3",
+    "position": "HDV5FU1bdGwjYRbdZmNv89npf6wrvinSYtbGkFecYzSs"
+   }
+  },
+  {
+   "name": "nonce 2",
+   "owner": "11111111111111111111111111111112",
+   "market": "6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9",
+   "nonce": "2",
+   "expect": {
+    "order": "7n5kW9ZMJKsai9cvZ2BwDkVe8wGYXfHkqj3j32aBh754",
+    "position": "9PUaNEeH7tRn42oSzxVhUV72rY5aS9CUZd1JULiWuSi1"
+   }
+  },
+  {
+   "name": "nonce 256 (second byte)",
+   "owner": "11111111111111111111111111111112",
+   "market": "6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9",
+   "nonce": "256",
+   "expect": {
+    "order": "BH8Re5whyAUUYHYT1XyhQNwDKHfMhaJoybv3g8QX9mcr",
+    "position": "BAKWgi1S91X61rETd9Ak6mfqmAED6VJNaee3qNh55AQN"
+   }
+  },
+  {
+   "name": "nonce past 2^53",
+   "owner": "11111111111111111111111111111112",
+   "market": "6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9",
+   "nonce": "9007199254740993",
+   "expect": {
+    "order": "CXSmRhgJ6vmk3vF2kqbKna6YGUdnw1Ci4PwDKYZsFKUR",
+    "position": "HERa3CLXLnGDLBWkE32Abs4QRLdP4fvQGhPqAQBpCPHn"
+   }
+  },
+  {
+   "name": "nonce u64::MAX",
+   "owner": "11111111111111111111111111111112",
+   "market": "6Chy7k9ArMFQamqogr5jsYVoRTbnP9TaCxvDqRV6ntD9",
+   "nonce": "18446744073709551615",
+   "expect": {
+    "order": "4skkZZ4uEW5zPvoaRE81JodtgmZrx4m1jR5iBmz7FbDj",
+    "position": "9YgnoQ5RWXZYDhVBEPqnzpG9nsngT9FvhfSc5PBqF6gu"
+   }
+  },
+  {
+   "name": "another owner and market",
+   "owner": "So11111111111111111111111111111111111111112",
+   "market": "GcCG6HTriTyV36D5MqC4YL5dP28j5VZBNL9uTUUWMfso",
+   "nonce": "7",
+   "expect": {
+    "order": "F99xizgqaVYLuEj6Dfa1rUusMrjBx2RvGwe52VnjrcjT",
+    "position": "9GVgG7fKuJfxc8Tc9PsVyEk8X8FE4EvNCW9zhtyMap9y"
+   }
+  }
+ ],
+ "targetTimes": [
+  {
+   "name": "clock ahead of the feed",
+   "tc": 1794416400,
+   "pc": 1794416395,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": {
+    "tStar": 1794416403
+   }
+  },
+  {
+   "name": "equal",
+   "tc": 1794416400,
+   "pc": 1794416400,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": {
+    "tStar": 1794416403
+   }
+  },
+  {
+   "name": "feed 2 s ahead",
+   "tc": 1794416400,
+   "pc": 1794416402,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": {
+    "tStar": 1794416405
+   }
+  },
+  {
+   "name": "feed min_delay ahead: accepted",
+   "tc": 1794416400,
+   "pc": 1794416403,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": {
+    "tStar": 1794416406
+   }
+  },
+  {
+   "name": "feed min_delay + 1 ahead: ClockBehindFeed",
+   "tc": 1794416400,
+   "pc": 1794416404,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "a lead moves the clock term",
+   "tc": 1794416400,
+   "pc": 1794416395,
+   "minDelay": 3,
+   "lead": 2,
+   "expect": {
+    "tStar": 1794416405
+   }
+  },
+  {
+   "name": "a lead moves the refusal line",
+   "tc": 1000,
+   "pc": 1007,
+   "minDelay": 3,
+   "lead": 4,
+   "expect": {
+    "tStar": 1010
+   }
+  },
+  {
+   "name": "past the moved line",
+   "tc": 1000,
+   "pc": 1008,
+   "minDelay": 3,
+   "lead": 4,
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "max delay",
+   "tc": 1794416400,
+   "pc": 1794416430,
+   "minDelay": 30,
+   "lead": 0,
+   "expect": {
+    "tStar": 1794416460
+   }
+  }
+ ],
+ "clockBehindFeed": [
+  {
+   "name": "at the line",
+   "tc": 1794416400,
+   "pc": 1794416403,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": false
+  },
+  {
+   "name": "past it",
+   "tc": 1794416400,
+   "pc": 1794416404,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": true
+  },
+  {
+   "name": "feed behind",
+   "tc": 1794416400,
+   "pc": 1794416390,
+   "minDelay": 3,
+   "lead": 0,
+   "expect": false
+  },
+  {
+   "name": "lead",
+   "tc": 1000,
+   "pc": 1008,
+   "minDelay": 3,
+   "lead": 4,
+   "expect": true
+  }
+ ],
+ "execDeadline": [
+  {
+   "name": "default window",
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": 1794416445
+  },
+  {
+   "name": "min window",
+   "tStar": 1794416400,
+   "window": 5,
+   "expect": 1794416420
+  },
+  {
+   "name": "max window",
+   "tStar": 1794416400,
+   "window": 40,
+   "expect": 1794416455
+  }
+ ],
+ "orderTimes": [
+  {
+   "name": "defaults",
+   "tc": 1794416400,
+   "pc": 1794416399,
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448
+   }
+  },
+  {
+   "name": "zero params read as the defaults",
+   "tc": 1794416400,
+   "pc": 1794416399,
+   "market": {
+    "minDelaySecs": 0,
+    "publishWindowSecs": 0
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448
+   }
+  },
+  {
+   "name": "feed ahead: t* from the feed",
+   "tc": 1794416400,
+   "pc": 1794416402,
+   "expect": {
+    "tStar": 1794416405,
+    "execDeadline": 1794416450
+   }
+  },
+  {
+   "name": "ClockBehindFeed",
+   "tc": 1794416400,
+   "pc": 1794416404,
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "max bounds: the 115 s lifetime",
+   "tc": 1794416400,
+   "pc": 1794416430,
+   "market": {
+    "minDelaySecs": 30,
+    "publishWindowSecs": 40
+   },
+   "expect": {
+    "tStar": 1794416460,
+    "execDeadline": 1794416515
+   }
+  }
+ ],
+ "orderWindow": [
+  {
+   "name": "first update at t*",
+   "prev": 1794416399,
+   "publish": 1794416400,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "ok"
+  },
+  {
+   "name": "prev = t*: NotFirst",
+   "prev": 1794416400,
+   "publish": 1794416401,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "NotFirst"
+  },
+  {
+   "name": "a later update",
+   "prev": 1794416401,
+   "publish": 1794416402,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "NotFirst"
+  },
+  {
+   "name": "publish = t* − 1: BeforeTarget",
+   "prev": 1794416398,
+   "publish": 1794416399,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "BeforeTarget"
+  },
+  {
+   "name": "prev = t* − 1 accepted",
+   "prev": 1794416399,
+   "publish": 1794416401,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "ok"
+  },
+  {
+   "name": "publish = t* + window",
+   "prev": 1794416395,
+   "publish": 1794416430,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "ok"
+  },
+  {
+   "name": "publish = t* + window + 1: PastWindow",
+   "prev": 1794416395,
+   "publish": 1794416431,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "PastWindow"
+  },
+  {
+   "name": "NotFirst before PastWindow",
+   "prev": 1794416400,
+   "publish": 1794416431,
+   "tStar": 1794416400,
+   "window": 30,
+   "expect": "NotFirst"
+  },
+  {
+   "name": "real update, t* = publish",
+   "prev": 1795746733,
+   "publish": 1795746734,
+   "tStar": 1795746734,
+   "window": 30,
+   "expect": "ok"
+  },
+  {
+   "name": "real update, t* = publish + 1",
+   "prev": 1795746733,
+   "publish": 1795746734,
+   "tStar": 1795746735,
+   "window": 30,
+   "expect": "BeforeTarget"
+  }
+ ],
+ "openThroughout": [
+  {
+   "name": "Wednesday, 30 s",
+   "schedule": 1,
+   "a": 1794416400,
+   "b": 1794416430,
+   "expect": true
+  },
+  {
+   "name": "up to the last second before the close",
+   "schedule": 1,
+   "a": 1794607170,
+   "b": 1794607199,
+   "expect": true
+  },
+  {
+   "name": "touching the close",
+   "schedule": 1,
+   "a": 1794607170,
+   "b": 1794607200,
+   "expect": false
+  },
+  {
+   "name": "across the daily break",
+   "schedule": 1,
+   "a": 1794520795,
+   "b": 1794524400,
+   "expect": false
+  },
+  {
+   "name": "from the reopen",
+   "schedule": 1,
+   "a": 1794783600,
+   "b": 1794783610,
+   "expect": true
+  },
+  {
+   "name": "from a second before it",
+   "schedule": 1,
+   "a": 1794783599,
+   "b": 1794783610,
+   "expect": false
+  },
+  {
+   "name": "b < a",
+   "schedule": 0,
+   "a": 6,
+   "b": 5,
+   "expect": false
+  },
+  {
+   "name": "always open",
+   "schedule": 0,
+   "a": 5,
+   "b": 5,
+   "expect": true
+  }
+ ],
+ "validatePrice": [
+  {
+   "name": "OIL at expo -8",
+   "price": "7500000000",
+   "conf": "1000000",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "price": "75000000"
+   }
+  },
+  {
+   "name": "confidence at the 1% default line",
+   "price": "7500000000",
+   "conf": "75000000",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "price": "75000000"
+   }
+  },
+  {
+   "name": "one unit past the default line",
+   "price": "7500000000",
+   "conf": "75000001",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "error": "OracleConfidenceTooWide"
+   }
+  },
+  {
+   "name": "the market's own 200 bps line",
+   "price": "7500000000",
+   "conf": "150000000",
+   "expo": -8,
+   "maxConfidenceBps": 200,
+   "minOraclePrice": "0",
+   "expect": {
+    "price": "75000000"
+   }
+  },
+  {
+   "name": "one unit past 200 bps",
+   "price": "7500000000",
+   "conf": "150000001",
+   "expo": -8,
+   "maxConfidenceBps": 200,
+   "minOraclePrice": "0",
+   "expect": {
+    "error": "OracleConfidenceTooWide"
+   }
+  },
+  {
+   "name": "at the floor",
+   "price": "7500000000",
+   "conf": "1000000",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "75000000",
+   "expect": {
+    "price": "75000000"
+   }
+  },
+  {
+   "name": "below the floor",
+   "price": "7500000000",
+   "conf": "1000000",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "75000001",
+   "expect": {
+    "error": "OraclePriceBelowFloor"
+   }
+  },
+  {
+   "name": "too wide and below the floor: the confidence first",
+   "price": "7500000000",
+   "conf": "7500000000",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "100000000",
+   "expect": {
+    "error": "OracleConfidenceTooWide"
+   }
+  },
+  {
+   "name": "XAU at expo -3 (the real update)",
+   "price": "3652722",
+   "conf": "212",
+   "expo": -3,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "price": "3652722000"
+   }
+  },
+  {
+   "name": "zero",
+   "price": "0",
+   "conf": "0",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "error": "InvalidOraclePrice"
+   }
+  },
+  {
+   "name": "negative",
+   "price": "-7500000000",
+   "conf": "1000000",
+   "expo": -8,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "error": "InvalidOraclePrice"
+   }
+  },
+  {
+   "name": "rounds to nothing in 6 decimals",
+   "price": "999",
+   "conf": "0",
+   "expo": -9,
+   "maxConfidenceBps": 0,
+   "minOraclePrice": "0",
+   "expect": {
+    "error": "InvalidOraclePrice"
+   }
+  }
+ ],
+ "band": [
+  {
+   "name": "buy at 90%",
+   "buy": true,
+   "acceptablePrice": "67500000",
+   "mark": "75000000",
+   "expect": true
+  },
+  {
+   "name": "buy below 90%",
+   "buy": true,
+   "acceptablePrice": "67499999",
+   "mark": "75000000",
+   "expect": false
+  },
+  {
+   "name": "sell at 110%",
+   "buy": false,
+   "acceptablePrice": "82500000",
+   "mark": "75000000",
+   "expect": true
+  },
+  {
+   "name": "sell above 110%",
+   "buy": false,
+   "acceptablePrice": "82500001",
+   "mark": "75000000",
+   "expect": false
+  },
+  {
+   "name": "sell far below",
+   "buy": false,
+   "acceptablePrice": "1",
+   "mark": "75000000",
+   "expect": true
+  }
+ ],
+ "coversSize": [
+  {
+   "name": "90% of size·mark",
+   "bound": "6750000000",
+   "size": "100000000",
+   "mark": "75000000",
+   "expect": true
+  },
+  {
+   "name": "one unit under",
+   "bound": "6749999999",
+   "size": "100000000",
+   "mark": "75000000",
+   "expect": false
+  }
+ ],
+ "openReserve": [
+  {
+   "name": "long, the price bound binds",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "openFeeBps": 5,
+   "keeperFee": "100000",
+   "expect": {
+    "bound": "7550000000",
+    "openFee": "3775000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "long, the margin binds",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "700000000",
+   "openFeeBps": 5,
+   "keeperFee": "100000",
+   "expect": {
+    "bound": "7000000000",
+    "openFee": "3500000",
+    "reserved": "703600000"
+   }
+  },
+  {
+   "name": "short, only the margin",
+   "isLong": false,
+   "size": "100000000",
+   "leverage": 5000,
+   "acceptablePrice": "74500000",
+   "maxCollateral": "1600000000",
+   "openFeeBps": 5,
+   "keeperFee": "100000",
+   "expect": {
+    "bound": "8000000000",
+    "openFee": "4000000",
+    "reserved": "1604100000"
+   }
+  },
+  {
+   "name": "fee rounds up",
+   "isLong": true,
+   "size": "1000001",
+   "leverage": 3333,
+   "acceptablePrice": "75000001",
+   "maxCollateral": "23000000",
+   "openFeeBps": 7,
+   "keeperFee": "0",
+   "expect": {
+    "bound": "75000076",
+    "openFee": "52501",
+    "reserved": "23052501"
+   }
+  },
+  {
+   "name": "leverage 0",
+   "isLong": true,
+   "size": "1000000",
+   "leverage": 0,
+   "acceptablePrice": "75000000",
+   "maxCollateral": "1000000",
+   "openFeeBps": 5,
+   "keeperFee": "0",
+   "expect": null
+  }
+ ],
+ "defaultMaxCollateral": [
+  {
+   "name": "long 10x, Wednesday",
+   "size": "100000000",
+   "leverage": 10000,
+   "worstExec": "75377500",
+   "tStar": 1794416403,
+   "deadline": 1794416448,
+   "expect": "837527778"
+  },
+  {
+   "name": "short 10x, Wednesday",
+   "size": "100000000",
+   "leverage": 10000,
+   "worstExec": "75377500",
+   "tStar": 1794416403,
+   "deadline": 1794416448,
+   "expect": "837527778"
+  },
+  {
+   "name": "long 5x, deadline in the pre-close window",
+   "size": "100000000",
+   "leverage": 5000,
+   "worstExec": "75377500",
+   "tStar": 1794599980,
+   "deadline": 1794600025,
+   "expect": "1598916667"
+  },
+  {
+   "name": "conf-adverse market",
+   "size": "40000000",
+   "leverage": 8000,
+   "worstExec": "80123457",
+   "tStar": 1794416403,
+   "deadline": 1794416448,
+   "market": {
+    "confAdverseFill": true,
+    "maxConfidenceBps": 50
+   },
+   "expect": "449753815"
+  },
+  {
+   "name": "no impact",
+   "size": "3000000",
+   "leverage": 2000,
+   "worstExec": "1999999",
+   "tStar": 1794416403,
+   "deadline": 1794416448,
+   "pool": {
+    "params": {
+     "maxImpactBps": 0
+    }
+   },
+   "expect": "2999999"
+  },
+  {
+   "name": "10x in the weekend margins: invalid",
+   "size": "100000000",
+   "leverage": 10000,
+   "worstExec": "75377500",
+   "tStar": 1794603600,
+   "deadline": 1794603645,
+   "expect": null
+  }
+ ],
+ "commitOpen": [
+  {
+   "name": "long fills the checks",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "short fills the checks",
+   "isLong": false,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "74500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "8000000000",
+    "reserved": "804100000"
+   }
+  },
+  {
+   "name": "settled",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "settlementPrice": "75000000",
+    "settledAt": 1794416300,
+    "isPaused": true
+   },
+   "expect": {
+    "error": "MarketSettled"
+   }
+  },
+  {
+   "name": "paused",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "isPaused": true,
+    "pausedAt": 1794416390
+   },
+   "expect": {
+    "error": "MarketPaused"
+   }
+  },
+  {
+   "name": "feed min_delay ahead",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416403,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "tStar": 1794416406,
+    "execDeadline": 1794416451,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "ClockBehindFeed",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416404,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "a params change due before the deadline",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "pendingParamsAt": 1794416430
+   },
+   "expect": {
+    "error": "PoolParamsChangePending"
+   }
+  },
+  {
+   "name": "a params change due at the deadline",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "pendingParamsAt": 1794416448
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "a due params change is applied first",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "pendingParamsAt": 1794416399,
+    "pendingParams": {
+     "openFeeBps": 50
+    }
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "837850000"
+   }
+  },
+  {
+   "name": "a feed rotation due before the deadline",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "pendingOracleAt": 1794416447
+   },
+   "expect": {
+    "error": "OracleChangePending"
+   }
+  },
+  {
+   "name": "a feed rotation due at the deadline",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "pendingOracleAt": 1794416448
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "size 0",
+   "isLong": true,
+   "size": "0",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "PositionTooSmall"
+   }
+  },
+  {
+   "name": "leverage above max",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 25000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "ExcessiveLeverage"
+   }
+  },
+  {
+   "name": "closed at the clock",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794607199,
+   "tc": 1794607260,
+   "mark": "75000000",
+   "expect": {
+    "error": "MarketClosed"
+   }
+  },
+  {
+   "name": "no price bound",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "0",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "PriceBoundRequired"
+   }
+  },
+  {
+   "name": "no margin bound",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "0",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "InvalidOrderParams"
+   }
+  },
+  {
+   "name": "no LPs",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "lpShares": "0",
+    "cash": "0"
+   },
+   "expect": {
+    "error": "PoolHasNoLps"
+   }
+  },
+  {
+   "name": "OI cap counts pending OI",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "maxOpenInterest": "1000000000",
+    "longOpenInterest": "500000000",
+    "pendingLongOi": "450000000"
+   },
+   "expect": {
+    "error": "OpenInterestCapExceeded"
+   }
+  },
+  {
+   "name": "OI cap with room for exactly the size",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "maxOpenInterest": "1000000000",
+    "longOpenInterest": "500000000",
+    "pendingLongOi": "400000000"
+   },
+   "pool": {
+    "longEntrySum": "37500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "t* past the weekly close",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794607197,
+   "tc": 1794607198,
+   "mark": "75000000",
+   "expect": {
+    "error": "MarketClosed"
+   }
+  },
+  {
+   "name": "10x with weekend margins by the deadline",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794599989,
+   "tc": 1794599990,
+   "mark": "75000000",
+   "expect": {
+    "error": "ExcessiveLeverage"
+   }
+  },
+  {
+   "name": "5x with weekend margins by the deadline",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 5000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "1600000000",
+   "pc": 1794599989,
+   "tc": 1794599990,
+   "mark": "75000000",
+   "expect": {
+    "tStar": 1794599993,
+    "execDeadline": 1794600038,
+    "bound": "7550000000",
+    "reserved": "1603875000"
+   }
+  },
+  {
+   "name": "short below its margin at the bound",
+   "isLong": false,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "74500000",
+   "maxCollateral": "744000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "MaxCollateralExceeded"
+   }
+  },
+  {
+   "name": "long bound under the band",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "67499999",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "SlippageExceeded"
+   }
+  },
+  {
+   "name": "short bound over the band",
+   "isLong": false,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "82500001",
+   "maxCollateral": "900000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "SlippageExceeded"
+   }
+  },
+  {
+   "name": "notional bound under 90% of size·mark",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "600000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "expect": {
+    "error": "MaxCollateralExceeded"
+   }
+  },
+  {
+   "name": "reserve over the balance",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "user": {
+    "collateralBalance": "803000000"
+   },
+   "expect": {
+    "error": "InsufficientCollateral"
+   }
+  },
+  {
+   "name": "reserve exactly the balance",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "user": {
+    "collateralBalance": "803875000"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "net cap on the worst case of pending buys",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "pendingBuySize": "5300000000",
+    "pendingLongOi": "5300000000"
+   },
+   "expect": {
+    "error": "PoolExposureLimit"
+   }
+  },
+  {
+   "name": "a short is judged on pending sells only",
+   "isLong": false,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "74500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "pendingBuySize": "5300000000",
+    "pendingLongOi": "5300000000"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "8000000000",
+    "reserved": "804100000"
+   }
+  },
+  {
+   "name": "per-account cap counts pending bounds",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "user": {
+    "pendingHouseNotional": "92500000000"
+   },
+   "expect": {
+    "error": "AccountExposureLimit"
+   }
+  },
+  {
+   "name": "per-account cap with room",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "user": {
+    "pendingHouseNotional": "92000000000"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "ADL pending freezes net-raising opens",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "pendingBadDebtLong": "10000000",
+    "pendingSinceLong": 1794412800
+   },
+   "expect": {
+    "error": "PoolAdlPending"
+   }
+  },
+  {
+   "name": "debt due for write-off is written off first",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "pendingBadDebtLong": "10000000",
+    "pendingSinceLong": 1794157200
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "bound": "7550000000",
+    "reserved": "803875000"
+   }
+  },
+  {
+   "name": "drawdown freeze",
+   "isLong": true,
+   "size": "100000000",
+   "leverage": 10000,
+   "acceptablePrice": "75500000",
+   "maxCollateral": "800000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "pool": {
+    "npsPeak": "1200000",
+    "npsPeakAt": 1794416340
+   },
+   "expect": {
+    "error": "PoolDrawdownFreeze"
+   }
+  }
+ ],
+ "commitClose": [
+  {
+   "name": "a close",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  },
+  {
+   "name": "the free balance short of the keeper fee",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "user": {
+    "collateralBalance": "40000"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "40000"
+   }
+  },
+  {
+   "name": "settled",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "settlementPrice": "75000000",
+    "settledAt": 1794416300,
+    "isPaused": true
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "MarketSettled"
+   }
+  },
+  {
+   "name": "opening",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "opening"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "PositionNotOpen"
+   }
+  },
+  {
+   "name": "closed",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "closed"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "PositionAlreadyClosed"
+   }
+  },
+  {
+   "name": "close pending",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open",
+    "closeOrderNonce": "5"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "ClosePending"
+   }
+  },
+  {
+   "name": "paused: closes still commit",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "isPaused": true,
+    "pausedAt": 1794416390
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  },
+  {
+   "name": "ClockBehindFeed",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416404,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "params change due before the deadline",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1",
+    "pendingParamsAt": 1794416440
+   },
+   "expect": {
+    "error": "PoolParamsChangePending"
+   }
+  },
+  {
+   "name": "feed rotation due before the deadline",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "pendingOracleAt": 1794416440
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "OracleChangePending"
+   }
+  },
+  {
+   "name": "closed at the clock",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794779600,
+   "tc": 1794783590,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "MarketClosed"
+   }
+  },
+  {
+   "name": "t* in the daily break",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794520797,
+   "tc": 1794520798,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1"
+   },
+   "expect": {
+    "error": "MarketClosed"
+   }
+  },
+  {
+   "name": "a venue leg raises |net| past the cap",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "shortOpenInterest": "100000000"
+   },
+   "pool": {
+    "cash": "1000000000",
+    "lpShares": "1000000000",
+    "longEntrySum": "7500000000000000",
+    "shortEntrySum": "7500000000000000",
+    "openPositions": "2"
+   },
+   "expect": {
+    "error": "PoolExposureLimit"
+   }
+  },
+  {
+   "name": "a venue leg within the cap",
+   "position": {
+    "isLong": true,
+    "size": "5000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "shortOpenInterest": "100000000"
+   },
+   "pool": {
+    "cash": "1000000000",
+    "lpShares": "1000000000",
+    "longEntrySum": "7500000000000000",
+    "shortEntrySum": "7500000000000000",
+    "openPositions": "2"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  },
+  {
+   "name": "pending sells take the headroom",
+   "position": {
+    "isLong": true,
+    "size": "5000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "shortOpenInterest": "100000000",
+    "pendingSellSize": "3000000"
+   },
+   "pool": {
+    "cash": "1000000000",
+    "lpShares": "1000000000",
+    "longEntrySum": "7500000000000000",
+    "shortEntrySum": "7500000000000000",
+    "openPositions": "2"
+   },
+   "expect": {
+    "error": "PoolExposureLimit"
+   }
+  },
+  {
+   "name": "pending buys do not",
+   "position": {
+    "isLong": true,
+    "size": "5000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "shortOpenInterest": "100000000",
+    "pendingBuySize": "3000000"
+   },
+   "pool": {
+    "cash": "1000000000",
+    "lpShares": "1000000000",
+    "longEntrySum": "7500000000000000",
+    "shortEntrySum": "7500000000000000",
+    "openPositions": "2"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  },
+  {
+   "name": "an exit that cuts the real net is never refused",
+   "position": {
+    "isLong": true,
+    "size": "100000000",
+    "status": "open"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "mark": "75000000",
+   "market": {
+    "longOpenInterest": "100000000",
+    "pendingSellSize": "1000000000000"
+   },
+   "pool": {
+    "longEntrySum": "7500000000000000",
+    "openPositions": "1",
+    "cash": "1000000000",
+    "lpShares": "1000000000"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  }
+ ],
+ "lpDeposit": [
+  {
+   "name": "a deposit",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "1000100000"
+   }
+  },
+  {
+   "name": "settled",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "market": {
+    "settlementPrice": "75000000",
+    "settledAt": 1794416300,
+    "isPaused": true
+   },
+   "expect": {
+    "error": "MarketSettled"
+   }
+  },
+  {
+   "name": "paused",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "market": {
+    "isPaused": true,
+    "pausedAt": 1794416395
+   },
+   "expect": {
+    "error": "MarketPaused"
+   }
+  },
+  {
+   "name": "ClockBehindFeed",
+   "amount": "1000000000",
+   "pc": 1794416404,
+   "tc": 1794416400,
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "params change due before the deadline",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "pool": {
+    "pendingParamsAt": 1794416410
+   },
+   "expect": {
+    "error": "PoolParamsChangePending"
+   }
+  },
+  {
+   "name": "feed rotation due before the deadline",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "market": {
+    "pendingOracleAt": 1794416410
+   },
+   "expect": {
+    "error": "OracleChangePending"
+   }
+  },
+  {
+   "name": "amount 0",
+   "amount": "0",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "error": "InvalidLpAmount"
+   }
+  },
+  {
+   "name": "no LPs: the seed stays immediate",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "pool": {
+    "lpShares": "0",
+    "cash": "0"
+   },
+   "expect": {
+    "error": "PoolHasNoLps"
+   }
+  },
+  {
+   "name": "closed at the clock",
+   "amount": "1000000000",
+   "pc": 1794779600,
+   "tc": 1794783590,
+   "expect": {
+    "error": "MarketClosed"
+   }
+  },
+  {
+   "name": "t* in the reopen quiet time",
+   "amount": "1000000000",
+   "pc": 1794783650,
+   "tc": 1794783660,
+   "expect": {
+    "error": "LpFlowWindowClosed"
+   }
+  },
+  {
+   "name": "ADL pending",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "pool": {
+    "pendingBadDebtShort": "1",
+    "pendingSinceShort": 1794416340
+   },
+   "expect": {
+    "error": "PoolAdlPending"
+   }
+  },
+  {
+   "name": "debt due for write-off",
+   "amount": "1000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "pool": {
+    "pendingBadDebtShort": "1",
+    "pendingSinceShort": 1794243600
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "1000100000"
+   }
+  },
+  {
+   "name": "reserve over the balance",
+   "amount": "10000000000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "error": "InsufficientCollateral"
+   }
+  },
+  {
+   "name": "reserve exactly the balance",
+   "amount": "9999900000",
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "10000000000"
+   }
+  }
+ ],
+ "lpClaim": [
+  {
+   "name": "a claim",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  },
+  {
+   "name": "the free balance short of the keeper fee",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "user": {
+    "collateralBalance": "0"
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "0"
+   }
+  },
+  {
+   "name": "settled: lp_withdraw instead",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "market": {
+    "settlementPrice": "75000000",
+    "settledAt": 1794416300,
+    "isPaused": true
+   },
+   "expect": {
+    "error": "MarketSettled"
+   }
+  },
+  {
+   "name": "paused: claims still commit",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "market": {
+    "isPaused": true,
+    "pausedAt": 1794416395
+   },
+   "expect": {
+    "tStar": 1794416403,
+    "execDeadline": 1794416448,
+    "reserved": "100000"
+   }
+  },
+  {
+   "name": "ClockBehindFeed",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416404,
+   "tc": 1794416400,
+   "expect": {
+    "error": "ClockBehindFeed"
+   }
+  },
+  {
+   "name": "params change due before the deadline",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "pool": {
+    "pendingParamsAt": 1794416410
+   },
+   "expect": {
+    "error": "PoolParamsChangePending"
+   }
+  },
+  {
+   "name": "no request",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "0",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "error": "NoWithdrawalPending"
+   }
+  },
+  {
+   "name": "a claim pending",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "3"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "error": "WithdrawalClaimPending"
+   }
+  },
+  {
+   "name": "before unlock",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794416401,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "error": "WithdrawalDelayNotElapsed"
+   }
+  },
+  {
+   "name": "lapsed",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1793811600,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "expect": {
+    "error": "WithdrawalExpired"
+   }
+  },
+  {
+   "name": "t* in the pre-close window W",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794600000,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794603599,
+   "tc": 1794603600,
+   "expect": {
+    "error": "LpFlowWindowClosed"
+   }
+  },
+  {
+   "name": "t* in the reopen quiet time",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794697200,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794783650,
+   "tc": 1794783660,
+   "expect": {
+    "error": "LpFlowWindowClosed"
+   }
+  },
+  {
+   "name": "ADL pending",
+   "lpPosition": {
+    "shares": "10000000000",
+    "pendingShares": "4000000000",
+    "requestedValue": "3900000000",
+    "unlockAt": 1794412800,
+    "claimWindowSecs": 259200,
+    "claimNonce": "0"
+   },
+   "pc": 1794416398,
+   "tc": 1794416400,
+   "pool": {
+    "pendingBadDebtLong": "5",
+    "pendingSinceLong": 1794416340
+   },
+   "expect": {
+    "error": "PoolAdlPending"
+   }
+  }
+ ]
+}

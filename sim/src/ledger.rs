@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Route {
-    /// open_position at the oracle, against the vault
+    /// A house open order (D57: committed, filled at t* against the pool)
     House,
     MmRegistry,
     Orderbook,
@@ -120,6 +120,77 @@ pub struct TrackedOrder {
     pub end: Option<OrderEnd>,
 }
 
+/// Who committed a delayed order (docs/lp-pool.md D57): an agent, or an LP
+/// wallet (its LP orders go through its UserAccount, D57 (8)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    Agent(usize),
+    Lp(usize),
+}
+
+/// How a delayed order ended, as the chain's event reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingEnd {
+    Filled { keeper_fee: u64, publish_time: i64, price: u64 },
+    NotFilled { reason: String, keeper_fee: u64 },
+    Cancelled { cause: u8 },
+}
+
+/// A delayed order the sim committed, what the sim knew when it did, and
+/// how it ended (invariant 17 recomputes its window from these).
+#[derive(Clone)]
+pub struct TrackedPending {
+    pub address: Pubkey,
+    pub kind: perps_core::state::OrderKind,
+    pub who: Who,
+    /// The Position it opens (Opening) or closes, or the LpPosition
+    pub position: Pubkey,
+    /// A close's ledger index
+    pub position_idx: Option<usize>,
+    /// The clock and the pinned publish time at the commit, as the sim set them
+    pub committed_at: i64,
+    pub anchor_publish_time: i64,
+    /// The pinned price at the commit
+    pub anchor_price: u64,
+    /// `min_delay` and `publish_window` in force at the commit
+    pub min_delay: i64,
+    pub window: i64,
+    pub keeper_fee: u64,
+    pub reserved: u64,
+    /// The commit's instruction label
+    pub label: String,
+    /// The order as commit wrote it (read back once it landed)
+    pub order: perps_core::state::PendingOrder,
+    /// Still on chain
+    pub live: bool,
+    pub end: Option<PendingEnd>,
+    /// When it ended (the clock of the transaction that ended it)
+    pub ended_at: i64,
+    /// The executor held a qualifying update and did not execute (a
+    /// withheld order: its would-be fill price, for the report)
+    pub withheld: Option<u64>,
+    /// Who executes it: its owner (no keeper fee) or the keeper
+    pub self_execute: bool,
+    /// Invariant 15 judged its commit: an open (on its side's worst case),
+    /// or a close that raised the real |net|. A close that did not is never
+    /// refused at its commit (the exit-cap rule, `reserved_close_caps`), so
+    /// its fill is the tracker's `exit_rule`, not `order_fill`
+    pub commit_judged: bool,
+}
+
+impl TrackedPending {
+    /// The target time recomputed from what the sim knew at the commit
+    /// (D57): `max(t_c, p_c) + min_delay`.
+    pub fn t_star(&self) -> i64 {
+        self.committed_at.max(self.anchor_publish_time) + self.min_delay
+    }
+
+    /// `t* + publish_window + EXEC_GRACE_SECS`.
+    pub fn deadline(&self) -> i64 {
+        self.t_star() + self.window + crate::orders::EXEC_GRACE_SECS
+    }
+}
+
 /// A VenueApproval and exactly what it must hold: the owner's last grant,
 /// minus the margin every fill since committed (invariant 5).
 pub struct TrackedApproval {
@@ -140,6 +211,8 @@ pub struct Ledger {
     pub approval_index: HashMap<Pubkey, usize>,
     /// Quote address -> fills, in creation order
     pub quote_fills: Vec<(Pubkey, u32)>,
+    /// Every delayed order committed, in commit order (D57)
+    pub pending: Vec<TrackedPending>,
 }
 
 impl Ledger {
@@ -189,6 +262,26 @@ impl Ledger {
 
     pub fn open_of(&self, owner: usize) -> Vec<usize> {
         self.open.iter().copied().filter(|&i| self.positions[i].owner == owner).collect()
+    }
+
+    /// Open positions of `owner` with no close pending: the ones it may close.
+    pub fn closable_of(&self, owner: usize) -> Vec<usize> {
+        self.open_of(owner).into_iter().filter(|&i| self.positions[i].state.close_order_nonce == 0).collect()
+    }
+
+    /// Indices of the live delayed orders, in commit order.
+    pub fn live_pending(&self) -> Vec<usize> {
+        (0..self.pending.len()).filter(|&i| self.pending[i].live).collect()
+    }
+
+    /// Whether `who` has a live delayed order of `kind`.
+    pub fn has_pending(&self, who: Who, kind: perps_core::state::OrderKind) -> bool {
+        self.pending.iter().any(|p| p.live && p.who == who && p.kind == kind)
+    }
+
+    /// Whether `who` has any live delayed order.
+    pub fn any_pending(&self, who: Who) -> bool {
+        self.pending.iter().any(|p| p.live && p.who == who)
     }
 
     /// The owner granted `cap` (approve or update), or the account now holds it.

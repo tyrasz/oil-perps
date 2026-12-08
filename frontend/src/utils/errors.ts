@@ -2,6 +2,8 @@
 // order: Anchor numbers them from 6000. errors.test.ts checks this list
 // against the program source.
 
+import type { CancelCause, OrderKindName, OrderOutcome } from './orders';
+
 /** `[name, program message]`, index = code - 6000. */
 export const PERPS_ERRORS: [string, string][] = [
   ['MarketPaused', 'Market is currently paused'],
@@ -157,7 +159,7 @@ export function programErrorCode(error: unknown): number | undefined {
 
 /** What the user was doing, so the same error can be explained for that action. */
 export interface ErrorContext {
-  action?: 'open' | 'close' | 'deposit' | 'withdraw' | 'margin' | 'lpDeposit' | 'lpRequest' | 'lpWithdraw' | 'lpCancel' | 'admin';
+  action?: 'open' | 'close' | 'deposit' | 'withdraw' | 'margin' | 'lpDeposit' | 'lpRequest' | 'lpWithdraw' | 'lpCancel' | 'cancel' | 'admin';
   /** ProfitCloseQuiet: seconds until a profitable close is accepted. */
   quietLeft?: number;
   /** LpFlowWindowClosed: which window is in force. */
@@ -182,7 +184,46 @@ export function explainProgramError(name: string, ctx: ErrorContext = {}): strin
   const a = ctx.action;
   switch (name) {
     case 'InsufficientCollateral':
+      // What each commit reserves: an open its max collateral, the open fee
+      // at its limit and the keeper fee; an LP deposit the amount and the
+      // keeper fee (lp_deposit_commit_check)
+      if (a === 'open') return 'Your free collateral does not cover what this order reserves (the max collateral, the open fee at its limit and the keeper fee). Deposit more USDC or reduce the size.';
+      if (a === 'lpDeposit') return 'Your free collateral does not cover what this deposit order reserves (the deposit plus the keeper fee). Deposit more USDC or reduce the amount.';
       return 'Insufficient collateral. Please deposit more USDC first.';
+    case 'MarketPaused':
+      return 'The market is paused: new positions and LP deposits are refused, and pending ones are cancelled with their reserve returned. Closes still work.';
+    case 'MarketSettled':
+      return "The market is settled: positions close at the settlement price and LPs withdraw immediately; no new orders.";
+    case 'ClosePending':
+      return a === 'close'
+        ? 'A close order is already pending for this position. Wait for its outcome (or cancel it once it expires).'
+        : 'This position has a close order pending; it cannot be settled or deleveraged until that order resolves.';
+    case 'ClockBehindFeed':
+      return "The cluster clock is behind the price feed by more than the order delay, so the fill time cannot be set yet. Try again in a few seconds.";
+    case 'PriceBoundRequired':
+      return 'An open order needs a worst acceptable price.';
+    case 'OrderNonceMismatch':
+      return 'Another order from this account was committed at the same time. Try again: the next order number is re-read.';
+    case 'PoolParamsChangePending':
+      return "A pool parameter change takes effect before this order could execute, so new orders wait until it is applied (a few minutes at most). Try again after it lands.";
+    case 'OracleChangePending':
+      return "The market's price feed is being rotated before this order could execute, so new orders wait until the new feed is applied. Try again shortly.";
+    case 'BeforeExecDeadline':
+      return 'This order can still be executed: it can only be cancelled once its deadline has passed on the cluster clock.';
+    case 'PastExecDeadline':
+      return 'This order is past its execution deadline: it can no longer fill, only be cancelled (which returns the whole reserve).';
+    case 'OrderNotReady':
+      return 'The order has not reached its fill time yet.';
+    case 'PriceOutsideOrderWindow':
+      return "This price update is not the order's: an order fills only at the first update published at or after its fill time.";
+    case 'MaxCollateralExceeded':
+      return a === 'open'
+        ? 'The max collateral is too low for this order: it must cover the margin at its worst price (and at least 90% of the size at the current price). Raise it or reduce the size.'
+        : "Margin at the fill price exceeds the order's max collateral.";
+    case 'WithdrawalClaimPending':
+      return 'A claim order is pending on this withdrawal request; wait for its outcome before claiming again or cancelling the request.';
+    case 'PositionNotOpen':
+      return 'This position is still opening: its order has not filled yet.';
     case 'StaleOraclePrice':
       return 'Oracle price is stale. Please try again.';
     case 'MarketClosed':
@@ -190,6 +231,8 @@ export function explainProgramError(name: string, ctx: ErrorContext = {}): strin
     case 'SlippageExceeded':
       return a === 'lpDeposit'
         ? 'The pool NAV moved: this deposit would mint fewer shares than your minimum. Try again.'
+        : a === 'open'
+        ? 'The worst price is more than 10% from the current price: an order that far off could not fill. Use a price closer to the market.'
         : 'The execution price moved past your slippage limit (skew impact or an oracle move). Try again, or allow more slippage.';
     case 'OpenInterestCapExceeded':
       return "This trade would take the market's open interest past its cap (counted in contracts per side).";
@@ -293,10 +336,100 @@ export const TRIGGER_RETRY_BACKOFF_MS = 10_000;
 /**
  * When (ms) to retry a trigger order whose close failed: just after the
  * profit-close quiet time (D23) the error reports, else after a backoff.
+ * A close order that resolved without filling (`OrderOutcome`) waits out the
+ * quiet time it was judged in at t* (`quietLeft`, seconds, when known), and
+ * otherwise backs off: each price-bound miss costs the keeper fee.
  */
-export function triggerRetryAt(error: unknown, nowMs: number): number {
+export function triggerRetryAt(error: unknown, nowMs: number, quietLeft?: number): number {
   if (error instanceof TradeError && error.programError === 'ProfitCloseQuiet' && error.retryAfter !== undefined) {
     return nowMs + error.retryAfter * 1000 + 1000;
   }
+  const o = error as Partial<OrderOutcome> | null;
+  if (o && o.outcome === 'notFilled' && o.reason === 'ProfitCloseQuiet' && quietLeft !== undefined) {
+    return nowMs + quietLeft * 1000 + 1000;
+  }
   return nowMs + TRIGGER_RETRY_BACKOFF_MS;
+}
+
+const usdOf = (x: bigint) => `$${(Number(x) / 1e6).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const priceOf = (x: bigint) => `$${(Number(x) / 1e6).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+
+/** Why a not-filled order missed, for its kind (OrderNotFilled.reason). */
+function missText(kind: OrderKindName, reason: string, execPrice: bigint): string {
+  const action: ErrorContext['action'] = kind === 'open' ? 'open' : kind === 'close' ? 'close' : kind === 'lpDeposit' ? 'lpDeposit' : 'lpWithdraw';
+  switch (reason) {
+    case 'SlippageExceeded':
+      if (kind === 'lpDeposit') return 'the pool NAV at the fill time would have minted fewer shares than your minimum';
+      return `the price at the fill time${execPrice > 0n ? ` (${priceOf(execPrice)})` : ''} was past your worst price`;
+    case 'MaxCollateralExceeded':
+      return 'the margin at the fill price was more than your max collateral';
+    case 'PositionTooSmall':
+      return 'the position rounded to nothing at the fill price';
+    case 'MarketClosed':
+      return 'the market was closed at the fill time (or closed before the price update was published)';
+    case 'ExcessiveLeverage':
+      return 'the leverage was above what the margin in force at the fill time allows';
+    case 'InvalidOraclePrice':
+    case 'OracleConfidenceTooWide':
+    case 'OraclePriceBelowFloor':
+      return 'the oracle price at the fill time was refused (too uncertain, or below the floor)';
+    case 'PoolAdlPending':
+      return 'the pool had bad debt awaiting auto-deleveraging at the fill time';
+    case 'PoolDrawdownFreeze':
+      return "the pool's NAV was in drawdown past its freeze line at the fill time";
+    case 'ProfitCloseQuiet':
+      return 'profitable closes wait a few minutes after each session open (and after settlement), and the fill time was inside that quiet time';
+    case 'PoolCashInsufficient':
+      return action === 'close' ? "the pool's cash could not pay this profit at the fill time" : "the pool's cash could not cover the claim at the fill time";
+    default: {
+      const text = explainProgramError(reason, { action });
+      return text.charAt(0).toLowerCase() + text.slice(1).replace(/\.$/, '');
+    }
+  }
+}
+
+const CANCEL_TEXT: Record<CancelCause, string> = {
+  expired: 'no keeper executed it before its deadline',
+  paused: 'the market was paused after it was committed',
+  settled: 'the market was settled',
+  positionGone: 'the position was liquidated, deleveraged or closed before the close executed',
+  claimGone: 'the withdrawal request it claimed is gone',
+};
+
+/**
+ * A delayed order's outcome as one sentence for the user (docs/lp-pool.md
+ * D57): filled at what price and where the money went; not filled, why, and
+ * whether the keeper fee was charged (only for the trader's own bounds:
+ * the price bound, the collateral bound, dust); or cancelled, why, with the
+ * whole reserve back.
+ */
+export function explainOrderOutcome(o: OrderOutcome): string {
+  const fee = (k: bigint) => (k > 0n ? ` Keeper fee ${usdOf(k)}.` : '');
+  switch (o.outcome) {
+    case 'filled':
+      switch (o.kind) {
+        case 'open':
+          return `Filled at ${priceOf(o.execPrice)}.${fee(o.keeperFee)}${o.refund > 0n ? ` ${usdOf(o.refund)} of the reserve came back to your balance.` : ''}`;
+        case 'close':
+          return `Closed at ${priceOf(o.execPrice)}${o.payout !== undefined ? `; ${usdOf(o.payout > o.keeperFee ? o.payout - o.keeperFee : 0n)} credited to your collateral balance` : '; the payout was credited to your collateral balance'}.${fee(o.keeperFee)}`;
+        case 'lpDeposit':
+          return `Deposit filled${o.shares !== undefined ? `: ${(Number(o.shares) / 1e6).toLocaleString(undefined, { maximumFractionDigits: 6 })} shares minted` : ''}.${fee(o.keeperFee)}`;
+        case 'lpWithdraw':
+          return `Claim filled${o.value !== undefined ? `: ${usdOf(o.value)} credited to your collateral balance` : ''}.${fee(o.keeperFee)}`;
+      }
+      return 'Filled.';
+    case 'notFilled': {
+      const charged = o.traderCaused && o.keeperFee > 0n;
+      const after = o.kind === 'lpWithdraw' ? ' Your request stays; you can claim again.' : '';
+      return (
+        `Not filled: ${missText(o.kind, o.reason, o.execPrice)}. ` +
+        (charged ? `Keeper fee ${usdOf(o.keeperFee)} charged; the rest of the reserve came back.` : 'No fee; the whole reserve came back.') +
+        after
+      );
+    }
+    case 'cancelled':
+      return `Cancelled: ${CANCEL_TEXT[o.cause]}. ${o.refund > 0n ? `The whole reserve (${usdOf(o.refund)}) came back` : 'Nothing was charged'}, no fee.`;
+    case 'resolved':
+      return o.filled === true ? 'Filled.' : o.filled === false ? 'Not filled; the reserve came back to your balance.' : 'The order has been resolved; check your balance and positions.';
+  }
 }

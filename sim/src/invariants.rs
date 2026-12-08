@@ -7,7 +7,8 @@ use crate::model;
 use crate::pool_math as pm;
 use crate::support::*;
 use crate::world::Sim;
-use perps_core::state::{ExecutionSource, Position, PositionStatus, Side, UserAccount, VenueApproval};
+use crate::ledger::Who;
+use perps_core::state::{ExecutionSource, OrderKind, Position, PositionStatus, Side, UserAccount, VenueApproval};
 use serde_json::json;
 
 /// Why a liquidatable position may legitimately still be open after the
@@ -38,17 +39,89 @@ pub fn open_claim(collateral: u64, r: i128, u: i128, cash: i128) -> i128 {
 }
 
 impl Sim {
-    /// Σ (collateral_balance + reserved_collateral) over every UserAccount the
-    /// sim created (agents and keeper): what `LpPool.free_collateral` backs.
-    pub async fn free_total(&mut self) -> i128 {
-        let mut free = 0i128;
-        // Free collateral backs balances and order reserves alike (D57)
+    /// Every UserAccount the sim created: the agents', the LP wallets' (their
+    /// LP orders go through one, D57 (8)) and the keeper's.
+    pub async fn users(&mut self) -> (Vec<UserAccount>, Vec<UserAccount>, UserAccount) {
+        let mut agents = Vec::with_capacity(self.agents.len());
         for i in 0..self.agents.len() {
-            let u = self.user_of(i).await;
-            free += u.collateral_balance as i128 + u.reserved_collateral as i128;
+            agents.push(self.user_of(i).await);
         }
-        let keeper_user: UserAccount = load(self.chain.base(), self.keeper.user).await;
-        free + keeper_user.collateral_balance as i128 + keeper_user.reserved_collateral as i128
+        let mut lps = Vec::with_capacity(self.lps.len());
+        for l in 0..self.lps.len() {
+            lps.push(self.lp_user(l).await);
+        }
+        let keeper: UserAccount = load(self.chain.base(), self.keeper.user).await;
+        (agents, lps, keeper)
+    }
+
+    /// Σ (collateral_balance + reserved_collateral) over every UserAccount
+    /// the sim created: what `LpPool.free_collateral` backs (balances and
+    /// order reserves alike, D57).
+    pub async fn free_total(&mut self) -> i128 {
+        let (agents, lps, keeper) = self.users().await;
+        agents.iter().chain(lps.iter()).chain(std::iter::once(&keeper)).map(|u| u.collateral_balance as i128 + u.reserved_collateral as i128).sum()
+    }
+
+    /// The order reservations (D57 (1)) are the exact sums over the live
+    /// orders: the market's pending OI and pending buys and sells, and each
+    /// account's reserve and pending house notional. Invariant 17 besides:
+    /// after the execute phase no live order is past its deadline.
+    async fn check_reservations(&mut self, m: &perps_core::state::Market) {
+        let (tick, now) = (self.tick, self.now);
+        let (agents, lps, keeper) = self.users().await;
+        let (mut long_oi, mut short_oi, mut buy, mut sell) = (0u64, 0u64, 0u64, 0u64);
+        let mut reserved = (vec![0u64; agents.len()], vec![0u64; lps.len()]);
+        let mut house = vec![0u64; agents.len()];
+        let mut late = Vec::new();
+        for pi in self.ledger.live_pending() {
+            let t = &self.ledger.pending[pi];
+            let o = &t.order;
+            match (o.kind, o.side) {
+                (OrderKind::Open, Side::Long) => {
+                    long_oi += o.size;
+                    buy += o.size;
+                }
+                (OrderKind::Open, Side::Short) => {
+                    short_oi += o.size;
+                    sell += o.size;
+                }
+                (OrderKind::Close, Side::Long) => sell += o.size,
+                (OrderKind::Close, Side::Short) => buy += o.size,
+                _ => {}
+            }
+            match t.who {
+                Who::Agent(i) => {
+                    reserved.0[i] += o.reserved;
+                    if o.kind == OrderKind::Open {
+                        house[i] += crate::orders::open_bound(o.side == Side::Long, o.size, o.acceptable_price, o.max_collateral, o.leverage).unwrap_or(0);
+                    }
+                }
+                Who::Lp(l) => reserved.1[l] += o.reserved,
+            }
+            if now >= o.exec_deadline {
+                late.push(t.address);
+            }
+        }
+        let market = (m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size);
+        self.checks.check(tick, now, "2c_pool_aggregates", market == (long_oi, short_oi, buy, sell), || {
+            format!("pending (long OI, short OI, buys, sells) {:?}, live orders sum to {:?}", market, (long_oi, short_oi, buy, sell))
+        });
+        let mut bad = Vec::new();
+        for (i, u) in agents.iter().enumerate() {
+            if u.reserved_collateral != reserved.0[i] || u.pending_house_notional != house[i] {
+                bad.push(format!("{}: reserved {} (orders {}), pending house {} (orders {})", self.agents[i].name, u.reserved_collateral, reserved.0[i], u.pending_house_notional, house[i]));
+            }
+        }
+        for (l, u) in lps.iter().enumerate() {
+            if u.reserved_collateral != reserved.1[l] || u.pending_house_notional != 0 {
+                bad.push(format!("{}: reserved {} (orders {})", self.lps[l].name, u.reserved_collateral, reserved.1[l]));
+            }
+        }
+        if keeper.reserved_collateral != 0 {
+            bad.push(format!("keeper: reserved {}", keeper.reserved_collateral));
+        }
+        self.checks.check(tick, now, "2c_pool_aggregates", bad.is_empty(), || format!("account reservations: {}", bad.join("; ")));
+        self.checks.check(tick, now, crate::executor::FILL_WINDOW, late.is_empty(), || format!("live orders past their deadline at {}: {:?}", now, late));
     }
 
     pub async fn check_invariants(&mut self, liquidation_failures: &LiquidationFailures) {
@@ -96,6 +169,7 @@ impl Sim {
         self.checks.check(tick, now, "1_open_interest", long == m.long_open_interest && short == m.short_open_interest, || {
             format!("market OI long {} short {}, open positions sum to long {} short {}", m.long_open_interest, m.short_open_interest, long, short)
         });
+        self.check_reservations(&m).await;
 
         // 2a. The vault holds exactly the buckets (nobody sends tokens to it
         // directly here, so §11's ≥ is =), free collateral is every user's,
@@ -396,14 +470,25 @@ impl Sim {
             bad_debt_cum: st.pool.bad_debt_cum, settled, on,
             holds: !on || settled || pm::weekend_cap_ok(v.net_notional, g, p.weekend_lp_loss_bps, v.b),
             cash: st.pool.cash, nav_full: vf.nav_redeem, hc: vf.nav_redeem - v.nav_redeem,
+            worst_buy: (v.net + st.m.pending_buy_size as i128).unsigned_abs(),
+            worst_sell: (v.net - st.m.pending_sell_size as i128).unsigned_abs(),
+            net: v.net,
+            pending_buy: st.m.pending_buy_size,
+            pending_sell: st.m.pending_sell_size,
         })
     }
 
     /// Invariant 15 step by step (D43). `pre` (the state the transaction
     /// started from: its price move is a "tick" step) and `post` (after it):
-    /// - a net-raising house open, close or deficit-mode ADL keeps
+    /// - a net-raising close or deficit-mode ADL keeps
     ///   `G·net_notional_after ≤ α·B_before` (the always-on cap; capNAV ≤ B),
-    ///   and an LP withdrawal keeps `G·net_notional ≤ α·B'`, fatal;
+    ///   an open's commit that raises its side's worst case (cap option A,
+    ///   D57 (1)) keeps it under the same line at the pinned price, so does
+    ///   a close's commit that raises the real |net| on the worst case for
+    ///   its direction (`close_commit_bound`), and an LP withdrawal (a
+    ///   claim's fill) keeps `G·net_notional ≤ α·B'`, fatal. An order's fill
+    ///   is judged by its commit (`order_fill` in the tracker), or let
+    ///   through by the exit-cap rule (`exit_rule`, `Sim::exit_rule_fill`);
     /// - a step that breaks the bound, or worsens it while broken, is put
     ///   down to the documented exception(s) it shows (§3.1), or to "other".
     pub fn bound_step(&mut self, label: &str, pre: Option<&model::St>, post: &model::St) {
@@ -411,7 +496,8 @@ impl Sim {
         let Some(cur) = self.bound_obs(post) else { return };
         if let Some(pre) = pre {
             self.bound_observe("tick", pre);
-            let exempt = label.starts_with("liquidate") || label.starts_with("close_settled") || label == "update_market_config" || label == "settle_market";
+            let exempt = label.starts_with("liquidate") || label.starts_with("close_settled") || label == "update_market_config" || label == "settle_market"
+                || label.starts_with("execute_order");
             if cur.on && !cur.settled && !exempt && cur.g == pre.g {
                 let (tick, now) = (self.tick, self.now);
                 if cur.net_abs > pre.net_abs {
@@ -425,14 +511,32 @@ impl Sim {
                         format!("{} raised the net notional to {} past α·B/G (B before {}, after {}, G {}, α {})", label, cur.nn, pre.b, cur.b, cur.g, cur.alpha)
                     });
                 }
-                if label.starts_with("lp_withdraw") && cur.b < pre.b {
+                if label.starts_with("commit_order") {
+                    for (w0, w1) in [(pre.worst_buy, cur.worst_buy), (pre.worst_sell, cur.worst_sell)] {
+                        if w1 > w0 {
+                            let nn = (w1 * cur.px as u128).div_ceil(1_000_000);
+                            self.checks.check(tick, now, crate::checks::WEEKEND, pm::weekend_cap_ok(nn, cur.g, cur.alpha, pre.b), || {
+                                format!("{} raised the worst case to {} contracts, net notional {} past α·B/G (B {}, G {}, α {})", label, w1, nn, pre.b, cur.g, cur.alpha)
+                            });
+                        }
+                    }
+                }
+                if label.starts_with("commit_close") {
+                    if let Some((ok, worst, nn)) = crate::metrics::close_commit_bound(&pre, &cur) {
+                        self.checks.check(tick, now, crate::checks::WEEKEND, ok, || {
+                            format!("{} raises the net: its worst case {} contracts, net notional {} past α·B/G (B {} before, {} after, G {}, α {})", label, worst, nn, pre.b, cur.b, cur.g, cur.alpha)
+                        });
+                    }
+                }
+                if (label.starts_with("lp_withdraw") || label.starts_with("execute_lp_order")) && cur.b < pre.b {
                     self.checks.check(tick, now, crate::checks::WEEKEND, cur.holds, || {
                         format!("{} left the net notional {} over α·B'/G (B' {}, G {}, α {})", label, cur.nn, cur.b, cur.g, cur.alpha)
                     });
                 }
             }
         }
-        self.bound_observe(label, cur);
+        let tracked = if self.exit_rule_fill && label.starts_with("execute_order") { "execute_order:exit_rule" } else { label };
+        self.bound_observe(tracked, cur);
     }
 
     /// One step of invariant 15's tracker (`BoundTracker::observe`).
@@ -520,10 +624,11 @@ impl Sim {
         let (m, pool) = (&st.m, &st.pool);
         let vault = vault_token_balance(self.chain.base()).await;
         let mut wallets = token_balance(self.chain.base(), self.keeper.tokens).await as u128;
-        let mut leftover_free = 0u64;
+        // Every free balance and reserve: the agents', the LP wallets' and the keeper's
+        let (agents, lps, keeper) = self.users().await;
+        let leftover_free: u64 = agents.iter().chain(lps.iter()).chain(std::iter::once(&keeper)).map(|u| u.collateral_balance + u.reserved_collateral).sum();
         for i in 0..self.agents.len() {
             wallets += self.wallet(i).await as u128;
-            leftover_free += self.user_of(i).await.collateral_balance;
             if let Some(book) = self.agents[i].mm.as_ref() {
                 // A bond that was not returned still exists as a token account
                 let bond = book.bond;
@@ -553,6 +658,12 @@ impl Sim {
         let flat = still_open == 0 && m.long_open_interest == 0 && m.short_open_interest == 0 && pool.open_positions == 0 && pool.position_collateral == 0;
         self.checks.check(tick, now, "7_final_conservation", flat, || {
             format!("not fully unwound: {} positions open, OI {}/{}, pool counts {}, position collateral {}", still_open, m.long_open_interest, m.short_open_interest, pool.open_positions, pool.position_collateral)
+        });
+        // Every order resolved, nothing reserved (D57)
+        let live = self.ledger.live_pending().len();
+        let pending = (m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size);
+        self.checks.check(tick, now, "7_final_conservation", live == 0 && pending == (0, 0, 0, 0), || {
+            format!("orders left after the unwind: {} live, pending (long OI, short OI, buys, sells) {:?}", live, pending)
         });
         let adl_required = pool.pending_bad_debt_long > 0 || pool.pending_bad_debt_short > 0;
         self.checks.check(tick, now, "7_final_conservation", !adl_required, || {

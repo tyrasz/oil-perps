@@ -65,8 +65,15 @@ pub const WEEKEND: &str = "15_weekend_criterion";
 /// of at least two days), and no label has its transactions skipped by a
 /// predicted rejection more than `SKIP_LIMIT_PER_DAY` times a day.
 pub const COVERAGE: &str = "16_coverage";
+/// Delayed orders (docs/lp-pool.md D57), apart from the model: every
+/// order's t* and deadline recomputed from what the sim knew at its commit,
+/// a fill inside its window at the sim's own Pythnet update for that second
+/// and strictly before the deadline, a cancellation at or after it (or for
+/// its early cause), the keeper fee only on a fill or a miss the trader
+/// caused, and no live order past its deadline after the execute phase.
+pub const FILL_WINDOW: &str = "17_fill_window";
 
-pub const INVARIANTS: [&str; 21] = [
+pub const INVARIANTS: [&str; 22] = [
     "1_open_interest",
     SOLVENCY,
     "2a_bucket_identity",
@@ -88,6 +95,7 @@ pub const INVARIANTS: [&str; 21] = [
     LP_GATES,
     WEEKEND,
     COVERAGE,
+    FILL_WINDOW,
 ];
 
 #[derive(Default)]

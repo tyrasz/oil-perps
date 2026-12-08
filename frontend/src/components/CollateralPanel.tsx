@@ -56,7 +56,9 @@ export function CollateralPanel() {
     }
   };
 
+  // Free balance; what pending orders reserved is held apart until their outcome (D57)
   const balance = userAccount?.collateralBalance ?? 0;
+  const reserved = userAccount?.reservedCollateral ?? 0;
 
   return (
     <div className="collateral-panel">
@@ -66,6 +68,12 @@ export function CollateralPanel() {
         <span className="label">Available Balance</span>
         <span className="value">${balance.toFixed(2)} USDC</span>
       </div>
+      {reserved > 0 && (
+        <div className="balance-display" title="Held by your pending orders until their outcome; what a fill does not use comes back here">
+          <span className="label">Reserved in pending orders</span>
+          <span className="value">${reserved.toFixed(2)} USDC</span>
+        </div>
+      )}
 
       <div className="mode-tabs">
         <button
@@ -113,7 +121,8 @@ export function CollateralPanel() {
 
       {mode === 'withdraw' && (
         <p className="info-text">
-          Withdraw available USDC from your account. Cannot withdraw collateral locked in open positions.
+          Withdraw available USDC from your account. Collateral locked in open positions or reserved by pending orders cannot be
+          withdrawn. Close payouts, LP claims and returned reserves are credited here.
         </p>
       )}
 

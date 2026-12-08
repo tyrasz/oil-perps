@@ -1,6 +1,7 @@
 //! Counters and time series for the report.
 
 use crate::ledger::Route;
+use crate::pool_math as pm;
 use serde_json::{json, Value};
 use crate::support::Pubkey;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -57,6 +58,18 @@ pub struct Metrics {
     pub stuck_free: u64,
     /// Probes by name (invariant 13): sent and checked, or why not
     pub probes: BTreeMap<String, ProbeStat>,
+    /// Delayed orders (D57): committed, filled, cancelled
+    pub orders_committed: u64,
+    pub orders_filled: u64,
+    pub pending_cancelled: u64,
+    /// Keeper fees paid on fills and on misses the trader caused
+    pub keeper_fees: u64,
+    /// Seconds from t* to each fill
+    pub fill_latency: Vec<i64>,
+    /// Misses by "kind:reason"
+    pub not_filled: BTreeMap<String, u64>,
+    /// Orders the executor withheld, with the price they would have filled at
+    pub withheld_orders: Vec<Value>,
 }
 
 /// One probe's tally: how often its on-chain outcome was checked, how often
@@ -156,6 +169,54 @@ pub struct BoundObs {
     /// The traders' net loss `NAV_redeem` leaves uncounted, `(1 − h)·loss`:
     /// what the redeem haircut takes off `B` (§2.2)
     pub hc: i128,
+    /// Cap option A's worst cases (D57 (1)), contracts: `|net + pending
+    /// buys|` and `|net − pending sells|`
+    pub worst_buy: u128,
+    pub worst_sell: u128,
+    /// The real net (long OI − short OI, contracts) and the pending buys and
+    /// sells (`Market.pending_buy_size`, `pending_sell_size`): a close's
+    /// commit shows its direction and size by the reservation it adds
+    pub net: i128,
+    pub pending_buy: u64,
+    pub pending_sell: u64,
+}
+
+/// `settle_close::close_raises_net`: whether closing `size` of a `side`
+/// position raises `|net|` (closing a long sells, closing a short buys;
+/// equal is not raising).
+pub fn close_raises_net(net: i128, side: perps_core::state::Side, size: u64) -> bool {
+    let after = match side {
+        perps_core::state::Side::Long => net - size as i128,
+        perps_core::state::Side::Short => net + size as i128,
+    };
+    after.unsigned_abs() > net.unsigned_abs()
+}
+
+/// Invariant 15 at a close's commit (cap option A, D57 (1); the program's
+/// `reserved_close_caps`), from the step's observations alone: the close's
+/// direction and size are the reservation it added (a long's close sells,
+/// `pending_sell_size`; a short's buys, `pending_buy_size`). A close that
+/// raises the real |net| must keep the worst case for its direction after
+/// the commit (every pending order trading that way filled, this one
+/// included), valued at `cur.px`, under `G·net_notional ≤ α·B`. `B` is the
+/// larger of before and after the commit, and the program also takes the
+/// close's premium shortfall off it, so this line is never stricter than
+/// the program's. None: the step added no close reservation (or both
+/// sides moved), or the close does not raise |net| (never refused, the
+/// exit-cap rule).
+pub fn close_commit_bound(pre: &BoundObs, cur: &BoundObs) -> Option<(bool, u128, u128)> {
+    let sells = cur.pending_sell.saturating_sub(pre.pending_sell);
+    let buys = cur.pending_buy.saturating_sub(pre.pending_buy);
+    let (side, size, worst) = match (sells, buys) {
+        (s, 0) if s > 0 => (perps_core::state::Side::Long, s, cur.worst_sell),
+        (0, b) if b > 0 => (perps_core::state::Side::Short, b, cur.worst_buy),
+        _ => return None,
+    };
+    if !close_raises_net(cur.net, side, size) {
+        return None;
+    }
+    let nn = (worst * cur.px as u128).div_ceil(1_000_000);
+    Some((pm::weekend_cap_ok(nn, cur.g, cur.alpha, pre.b.max(cur.b)), worst, nn))
 }
 
 impl BoundObs {
@@ -196,6 +257,19 @@ impl BoundTracker {
     /// - `price_rise`: a pure price move (a "tick": net and cash unchanged)
     ///   upward, the whole step;
     /// - `liquidation`: a liquidation that raised |net|, the whole step;
+    /// - `order_fill`: the fill of an order its commit judged (an open, on its
+    ///   side's worst case; a close that raised the real |net|), raising
+    ///   |net|, the whole step: its caps were judged at its commit, at the
+    ///   pinned price on the worst case (cap option A, D57 (1)), and so was
+    ///   invariant 15 (`bound_step`'s commit checks); the fill at t* lands at
+    ///   the price it moved to since;
+    /// - `exit_rule`: the fill of a close its commit did not judge, because
+    ///   it did not raise the real |net| then (never refused: the exit-cap
+    ///   rule, `reserved_close_caps`), raising |net| now, the whole step: the
+    ///   accepted price of that rule (the M6/M8 review's decision), by which
+    ///   orders on a close's side fill past the caps by at most what such
+    ///   closes took from the net while they were pending. The tracker
+    ///   labels it `execute_order:exit_rule` (`Sim::exit_rule_fill`);
     /// - `redeem_haircut_payout`: `α·Δhc`, the part of the `B` drop the
     ///   redeem haircut takes as the traders' net loss grows (a profit paid
     ///   while they are net losing);
@@ -242,6 +316,10 @@ impl BoundTracker {
         }
         if cur.net_abs > prev.net_abs && label.starts_with("liquidate") {
             why.push("liquidation");
+            whole = true;
+        }
+        if cur.net_abs > prev.net_abs && label.starts_with("execute_order") {
+            why.push(if label == "execute_order:exit_rule" { "exit_rule" } else { "order_fill" });
             whole = true;
         }
         let mut covered: i128 = 0;
@@ -312,7 +390,64 @@ mod tests {
         BoundObs {
             px, net_abs: 10_000 * C6, nn, b, g, alpha, bad_debt_cum: 0, settled: false, on: true,
             holds: nn * g as u128 <= b * alpha as u128, cash: 1_000, nav_full: nav_full * C6 as i128, hc: hc * C6 as i128,
+            worst_buy: 10_000 * C6, worst_sell: 10_000 * C6, net: 10_000 * C6 as i128, pending_buy: 0, pending_sell: 0,
         }
+    }
+
+    /// Review finding (invariant 15): a close's commit was not judged at
+    /// all. From the step's observations: the direction and size of the
+    /// reservation it added, whether it raises the real |net|, and the worst
+    /// case for its direction under α·B/G.
+    #[test]
+    fn a_close_commit_is_judged_when_it_raises_the_real_net() {
+        use perps_core::state::Side;
+        // The pool net long 100 (traders short) at $75: G 20%, α 10%, B $1M
+        // allows a net notional of $500,000 (6,666 contracts)
+        let at = |net: i128, buys: u64, sells: u64| {
+            let mut o = obs(75 * C6 as u64, 0, 1_000_000, 1_000_000, 0);
+            o.px = 75 * C6 as u64;
+            o.net = net * C6 as i128;
+            o.pending_buy = buys * C6 as u64;
+            o.pending_sell = sells * C6 as u64;
+            o.worst_buy = (o.net + o.pending_buy as i128).unsigned_abs();
+            o.worst_sell = (o.net - o.pending_sell as i128).unsigned_abs();
+            o
+        };
+        // A short's close of 6,000 buys: from net 100 to 6,100, raising |net|, within the line
+        let (pre, cur) = (at(100, 0, 0), at(100, 6_000, 0));
+        assert_eq!(close_commit_bound(&pre, &cur), Some((true, 6_100 * C6, 457_500 * C6)));
+        // With 1,000 pending buys ahead of it: 7,100 contracts, past $500,000
+        let (pre, cur) = (at(100, 1_000, 0), at(100, 7_000, 0));
+        assert_eq!(close_commit_bound(&pre, &cur).map(|x| x.0), Some(false));
+        // A long's close of 150 sells: from 100 to −50, |net| falls: never judged
+        assert_eq!(close_commit_bound(&at(100, 0, 0), &at(100, 0, 150)), None);
+        // ... of 250: |−150| > 100, judged on the worst sell case
+        assert_eq!(close_commit_bound(&at(100, 0, 0), &at(100, 0, 250)), Some((true, 150 * C6, 11_250 * C6)));
+        // No reservation added (an open's commit moves OI reservations, a
+        // fill releases), or both sides at once: not a close's commit
+        assert_eq!(close_commit_bound(&at(100, 5, 5), &at(100, 5, 5)), None);
+        assert_eq!(close_commit_bound(&at(100, 0, 0), &at(100, 10, 10)), None);
+        assert!(close_raises_net(0, Side::Long, 1) && !close_raises_net(2, Side::Long, 4) && close_raises_net(2, Side::Long, 5));
+    }
+
+    /// Review finding: only the fills of orders their commit judged are
+    /// `order_fill`; a close's fill the exit-cap rule let through unjudged
+    /// is `exit_rule`, so the report tells the two apart.
+    #[test]
+    fn order_fills_and_exit_rule_fills_are_told_apart() {
+        let start = || {
+            let mut t = BoundTracker::default();
+            t.observe("tick", obs(75, 500_000, 1_000_000, 1_000_000, 0));
+            t
+        };
+        let mut raised = obs(75, 600_000, 1_000_000, 1_000_000, 0);
+        raised.net_abs += 1;
+        let mut t = start();
+        t.observe("execute_order", raised);
+        assert_eq!((t.reasons.keys().map(|k| k.as_str()).collect::<Vec<_>>(), t.other.is_empty()), (vec!["order_fill"], true));
+        let mut t = start();
+        t.observe("execute_order:exit_rule", raised);
+        assert_eq!((t.reasons.keys().map(|k| k.as_str()).collect::<Vec<_>>(), t.other.is_empty()), (vec!["exit_rule"], true));
     }
 
     /// Review finding (invariant 15): once one documented reason is seen, a

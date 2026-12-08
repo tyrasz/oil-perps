@@ -35,6 +35,11 @@ pub(crate) fn relay(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
     solana_sdk::program::invoke_signed(&ix, rest, &[&[b"perps_venue", market.as_ref(), &[bump]]])
 }
 
+/// The free balance of `t`'s UserAccount, where order closes pay out (D57).
+async fn balance(base: &mut Base, t: &Trader) -> u64 {
+    user(base, &t.key()).await.collateral_balance
+}
+
 fn perr(e: PerpsError) -> u32 {
     perps_err(e)
 }
@@ -196,7 +201,8 @@ async fn venue_fill_opens_matched_positions() {
     let after: Market = market(&mut env.base).await;
     assert_eq!(after.long_open_interest, market_before.long_open_interest + 100 * CONTRACT);
     assert_eq!(after.short_open_interest, market_before.short_open_interest + 100 * CONTRACT);
-    // open_position's PDA nonce is untouched; the trade counter moves
+    // market.total_positions counts house fills only (a statistic: no
+    // position PDA derives from it, D57 (12)); the trade counter moves
     assert_eq!(after.total_positions, market_before.total_positions);
     assert_eq!(after.total_trades, market_before.total_trades + 1);
     let venue = load_venue(&mut env.base, &RELAY).await;
@@ -214,14 +220,16 @@ async fn round_trip_is_zero_sum() {
     let owners = [env.taker.key(), env.maker.key()];
     assert_conservation(&mut env.base, 78_000_000, &owners, &[tp, mp]).await;
 
+    let free = (balance(&mut env.base, &env.taker).await, balance(&mut env.base, &env.maker).await);
     close(&mut env.base, &env.taker, tp).await.unwrap();
     // One leg closed at the mark: the other is still marked against it
     assert_conservation(&mut env.base, 78_000_000, &owners, &[tp, mp]).await;
     close(&mut env.base, &env.maker, mp).await.unwrap();
 
-    // PnL +-$297, fee 0.05% of $7,503 = $3.7515 each
-    let taker_paid = token_balance(&mut env.base, env.taker.tokens).await;
-    let maker_paid = token_balance(&mut env.base, env.maker.tokens).await;
+    // PnL +-$297, fee 0.05% of $7,503 = $3.7515 each, paid into the free
+    // balances (order closes, D57)
+    let taker_paid = balance(&mut env.base, &env.taker).await - free.0;
+    let maker_paid = balance(&mut env.base, &env.maker).await - free.1;
     assert_eq!((taker_paid, maker_paid), (1_046_548_500, 449_548_500));
     assert_eq!(taker_paid + maker_paid, 753_300_000 + 750_300_000 - 7_503_000);
     assert_eq!(market(&mut env.base).await.insurance_fund, 7_503_000);
@@ -232,7 +240,7 @@ async fn round_trip_is_zero_sum() {
 async fn round_trip_with_funding_is_zero_sum() {
     let mut env = Env::new().await;
     let (tp, mp) = env.std_fill().await;
-    // A one-sided open_position long makes funding non-zero (longs pay)
+    // A one-sided house long makes funding non-zero (longs pay)
     let carol = trader(&mut env.base, 1_000 * USDC).await;
     open(&mut env.base, &carol, 0, 10, 5).await.unwrap();
     set_time(&mut env.base, WEDNESDAY + 3_600).await;
@@ -247,10 +255,11 @@ async fn round_trip_with_funding_is_zero_sum() {
     assert_eq!(funding_t, -funding_m);
 
     set_price(&mut env.base, 78.0).await;
+    let free = (balance(&mut env.base, &env.taker).await, balance(&mut env.base, &env.maker).await);
     close(&mut env.base, &env.taker, tp).await.unwrap();
     close(&mut env.base, &env.maker, mp).await.unwrap();
-    let taker_paid = token_balance(&mut env.base, env.taker.tokens).await;
-    let maker_paid = token_balance(&mut env.base, env.maker.tokens).await;
+    let taker_paid = balance(&mut env.base, &env.taker).await - free.0;
+    let maker_paid = balance(&mut env.base, &env.maker).await - free.1;
     assert_eq!(taker_paid as i64, 1_046_548_500 + funding_t);
     assert_eq!(maker_paid as i64, 449_548_500 + funding_m);
     // Funding moves between the legs only
@@ -273,8 +282,9 @@ async fn venue_positions_liquidate() {
     assert!(m.status == PositionStatus::Liquidated);
 
     // The taker is paid in full: $753.30 + $397 - $3.7515 fee
+    let free = balance(&mut env.base, &env.taker).await;
     close(&mut env.base, &env.taker, tp).await.unwrap();
-    assert_eq!(token_balance(&mut env.base, env.taker.tokens).await, 1_146_548_500);
+    assert_eq!(balance(&mut env.base, &env.taker).await - free, 1_146_548_500);
 }
 
 #[tokio::test]
@@ -302,21 +312,35 @@ async fn concurrent_fills_do_not_race() {
     let mut env = Env::new().await;
     let carol = trader(&mut env.base, 1_000 * USDC).await;
 
-    // An open_position landing between deriving a fill and sending it
+    // An open (commit and execution) landing between deriving a fill and
+    // sending it
     let (fa, n) = env.std_accounts();
     open(&mut env.base, &carol, 0, 1, 5).await.unwrap();
     env.fill(&fa, fill_params(n)).await.unwrap();
 
-    // A fill landing between deriving an open_position and sending it
-    let (open_carol, carol_pos) = open_ix(&mut env.base, &carol.key(), 1, CONTRACT, 5_000).await;
-    env.std_fill().await;
-    send(&mut env.base.ctx, &[open_carol], &[&carol.kp]).await.unwrap();
-    assert!(exists(&mut env.base, carol_pos).await);
+    // A fill in which carol is the maker landing between building her
+    // commit_order and sending it: the order and its Position are seeded
+    // by her own order nonce (D57 (12)), which no fill moves, so the
+    // pre-built commit lands and the order fills. market.total_positions
+    // counts house fills only
+    let t = env.now().await;
+    approve(&mut env.base, &carol.kp, &env.venue, ROLE_MAKER, approval_params(10_000 * USDC, t)).await.unwrap();
+    let (a, maxc) = open_bounds(&mut env.base, 1, CONTRACT, 5_000, 0).await;
+    let (commit_carol, order) = commit_ix(&mut env.base, &carol.key(), 1, CONTRACT, 5_000, a, maxc).await;
+    let positions_before = market(&mut env.base).await.total_positions;
+    let n = env.nonce();
+    let carol_fill = env.accounts(&env.taker.key(), &carol.key(), n);
+    env.fill(&carol_fill, VenueFillParams { size: CONTRACT, ..fill_params(n) }).await.unwrap();
+    assert_eq!(market(&mut env.base).await.total_positions, positions_before);
+    send(&mut env.base.ctx, &[commit_carol], &[&carol.kp]).await.unwrap();
+    let carol_pos = load_order(&mut env.base, order).await.position;
+    execute_at(&mut env.base, &carol, order).await.filled();
+    assert!(load::<Position>(&mut env.base, carol_pos).await.status == PositionStatus::Open);
+    assert_eq!(market(&mut env.base).await.total_positions, positions_before + 1);
 
     // W = the maker builds a taker fill, then is filled as maker first
     let t = env.now().await;
     approve(&mut env.base, &env.maker.kp, &env.venue, ROLE_TAKER, approval_params(10_000 * USDC, t)).await.unwrap();
-    approve(&mut env.base, &carol.kp, &env.venue, ROLE_MAKER, approval_params(10_000 * USDC, t)).await.unwrap();
     let w_nonce = env.nonce();
     let w_as_taker = env.accounts(&env.maker.key(), &carol.key(), w_nonce);
     let small = |n| VenueFillParams { size: CONTRACT, ..fill_params(n) };
@@ -453,11 +477,14 @@ async fn fill_price_must_be_inside_the_band() {
 async fn venue_oracle_age_is_tighter_than_the_default() {
     let mut env = Env::new().await;
     let t = env.now().await;
-    // 20 s old: too old for the venue's 15 s, fine for open_position's 60 s
+    // 20 s old: too old for the venue's 15 s; an open's commit takes the
+    // pinned price at any age (D57 (11)) and fills at its own update
     set_price_raw(&mut env.base, pyth_dollars(75.0), 0, t - 20).await;
     let (fa, n) = env.std_accounts();
     env.rejects(&fa, fill_params(n), &[], perr(PerpsError::StaleOraclePrice)).await;
     open(&mut env.base, &env.taker, 0, 1, 5).await.unwrap();
+    // 15 s old at the clock the open left (its t*)
+    let t = env.now().await;
     set_price_raw(&mut env.base, pyth_dollars(75.0), 0, t - 15).await;
     env.fill(&fa, fill_params(n)).await.unwrap();
 }
@@ -951,7 +978,7 @@ async fn venue_fills_need_a_seeded_pool_and_feed_it() {
 
 /// §17.2 #1, the instructions `trading_needs_the_market_pool` in
 /// integration.rs does not reach: with the market's pool account gone,
-/// venue_fill, close_position, add_margin, liquidate, settle_position_pnl
+/// venue_fill, commit_close, add_margin, liquidate, settle_position_pnl
 /// and adl all fail `AccountNotInitialized` (as do deposit and withdraw).
 #[tokio::test]
 async fn every_trading_instruction_needs_the_market_pool() {
@@ -1000,8 +1027,7 @@ async fn matched_pairs_leave_nav_unchanged() {
     set_price(&mut env.base, 76.0).await;
     for (who, p) in [(0, tp), (1, mp), (0, fa.taker_position), (1, fa.maker_position)] {
         let t = if who == 0 { &env.taker } else { &env.maker };
-        let ix = close_ix(&env.base, t, p);
-        send(&mut env.base.ctx, &[ix], &[&t.kp]).await.unwrap();
+        close(&mut env.base, t, p).await.unwrap();
     }
     // Cash is back where it started; the close fees went to insurance (neutral target)
     let fees = 4 * 3_751_500 - 2 * 3_751_500 + 2 * 3_735_000;
@@ -1018,9 +1044,7 @@ async fn an_orphan_leg_is_valued_like_any_position() {
         set_price(&mut env.base, 78.0).await;
         let before = nav_mark(&mut env.base, 78_000_000).await;
         let (first, p) = if winner_first { (&env.taker, tp) } else { (&env.maker, mp) };
-        let ix = close_ix(&env.base, first, p);
-        let kp = first.kp.insecure_clone();
-        send(&mut env.base.ctx, &[ix], &[&kp]).await.unwrap();
+        close(&mut env.base, first, p).await.unwrap();
         // The survivor is ordinary net exposure: NAV moves only by the fee
         // (insurance) and the 1-unit truncation slack
         let after = nav_mark(&mut env.base, 78_000_000).await;
@@ -1045,9 +1069,9 @@ async fn a_settled_loser_does_not_haircut_the_winner() {
     assert_eq!(m.opened_price, 75_030_000);
     assert_eq!(nav_mark(&mut env.base, 78_000_000).await, before);
     // The winner closes with no haircut: $753.30 + $297 − $3.7515
-    let paid = token_balance(&mut env.base, env.taker.tokens).await;
+    let paid = balance(&mut env.base, &env.taker).await;
     close(&mut env.base, &env.taker, tp).await.unwrap();
-    assert_eq!(token_balance(&mut env.base, env.taker.tokens).await - paid, 1_046_548_500);
+    assert_eq!(balance(&mut env.base, &env.taker).await - paid, 1_046_548_500);
     // LP exits stay open
     let seed = Lp { kp: env.base.seed_lp.kp.insecure_clone(), tokens: env.base.seed_lp.tokens, position: env.base.seed_lp.position };
     lp_request(&mut env.base, &seed, 1_000 * USDC).await.unwrap();
@@ -1074,7 +1098,10 @@ async fn winners_wait_for_cash_and_settle_pnl_brings_it() {
     // haircut, and the $297 payout does not fit
     let lp = env.base.lp_pool;
     patch::<perps_core::state::LpPool>(&mut env.base, lp, |p| p.cash = 100 * USDC).await;
-    assert_eq!(custom_error(close(&mut env.base, &env.taker, tp).await), perr(PerpsError::PoolCashInsufficient));
+    // Decided at the close's t*: a miss, the position as it was (the owner
+    // executes, so the 0 is no keeper fee by construction; that a keeper is
+    // paid nothing for a miss the trader did not cause is orders/close.rs')
+    assert_eq!(not_filled(close(&mut env.base, &env.taker, tp).await), (perr(PerpsError::PoolCashInsufficient), 0));
     // Settling a winner, or a loss the collateral cannot cover, is refused
     assert_eq!(custom_error(settle_pnl(&mut env.base, tp).await), perr(PerpsError::NothingToSettle));
     set_price(&mut env.base, 85.0).await;
@@ -1082,8 +1109,9 @@ async fn winners_wait_for_cash_and_settle_pnl_brings_it() {
     set_price(&mut env.base, 78.0).await;
     settle_pnl(&mut env.base, mp).await.unwrap();
     assert_eq!(pool(&mut env.base).await.cash, 397 * USDC);
+    let free = balance(&mut env.base, &env.taker).await;
     close(&mut env.base, &env.taker, tp).await.unwrap();
-    assert_eq!(token_balance(&mut env.base, env.taker.tokens).await, 1_046_548_500);
+    assert_eq!(balance(&mut env.base, &env.taker).await - free, 1_046_548_500);
     assert_eq!(pool(&mut env.base).await.cash, 100 * USDC);
 }
 
@@ -1098,8 +1126,8 @@ async fn closing_one_leg_of_a_self_cross_is_capped() {
     let carol = trader(&mut env.base, 10_000 * USDC).await;
     open(&mut env.base, &carol, 0, 60, 5).await.unwrap();
     let (tp, mp) = env.std_fill().await;
-    // Closing the short leg takes net to +160 ($12,000): refused
-    assert_eq!(custom_error(close(&mut env.base, &env.maker, mp).await), perr(PerpsError::PoolExposureLimit));
+    // Closing the short leg takes net to +160 ($12,000): refused at commit
+    assert_eq!(commit_refused(close(&mut env.base, &env.maker, mp).await), perr(PerpsError::PoolExposureLimit));
     // Hedging on the venue leaves net unchanged, so it is never capped
     let (fa, n) = env.std_accounts();
     env.fill(&fa, VenueFillParams { taker_side: 1, ..fill_params(n) }).await.unwrap();
@@ -1133,8 +1161,8 @@ async fn deficit_adl_of_one_leg_of_a_self_cross_is_capped() {
     set_time(&mut env.base, t + perps_core::state::ADL_FLOOR_DECAY_SECS).await;
     set_price(&mut env.base, 75.0).await;
     let maker = env.maker.key();
-    // House opens are frozen while debt is pending
-    assert_eq!(custom_error(open(&mut env.base, &carol, 0, 1, 5).await.map(|_| ())), perr(PerpsError::PoolAdlPending));
+    // House opens are frozen while debt is pending (at commit)
+    assert_eq!(commit_refused(open(&mut env.base, &carol, 0, 1, 5).await), perr(PerpsError::PoolAdlPending));
     // ADL of the whole short leg would take net to +160 ($12,000): refused
     assert_eq!(custom_error(adl(&mut env.base, None, &maker, mp, 0, 0).await), perr(PerpsError::PoolExposureLimit));
     // 6 contracts (net 66, $4,950) fit
@@ -1162,7 +1190,8 @@ async fn max_pool_cash_ignores_a_matched_loser_settling_in() {
     // The $100 of headroom is still there (less the slack)
     let l2 = lp(&mut env.base, 200 * USDC).await;
     lp_deposit(&mut env.base, &l2, 100 * USDC - 10, 0).await.unwrap();
-    assert_eq!(custom_error(lp_deposit(&mut env.base, &l2, 20 * USDC, 0).await), perr(PerpsError::PoolCashCapExceeded));
+    // Judged at the deposit's t*: a miss, the reserve back in full
+    assert_eq!(not_filled(lp_deposit(&mut env.base, &l2, 20 * USDC, 0).await), (perr(PerpsError::PoolCashCapExceeded), 0));
 }
 
 /// §17.2 #8, red-team F7: a pending withdrawal shrinks capNAV for new opens
@@ -1180,7 +1209,7 @@ async fn pending_withdrawals_shrink_capnav_but_not_b_for_closes() {
     let v = pool_view_at(&mut env.base, 75_000_000).await;
     assert!(v.cap_nav * 2 <= v.b + 2 && v.b > 999_990 * USDC as u128);
     // Opens: capNAV ≈ $500k, cap ≈ $50k, already exceeded
-    assert_eq!(custom_error(open(&mut env.base, &carol, 0, 1, 5).await.map(|_| ())), perr(PerpsError::PoolExposureLimit));
+    assert_eq!(commit_refused(open(&mut env.base, &carol, 0, 1, 5).await), perr(PerpsError::PoolExposureLimit));
     // Closing the short leg raises net to 1,300 contracts ($97.5k): within 10% of B
     close(&mut env.base, &env.maker, mp).await.unwrap();
     assert_eq!(pool_view_at(&mut env.base, 75_000_000).await.net, 1_300 * CONTRACT as i128);
@@ -1203,12 +1232,12 @@ async fn closing_one_leg_of_a_self_cross_is_weekend_capped_outside_the_window_to
     // A venue pair is never capped
     let (tp, mp) = env.std_fill().await;
     // Closing the short leg takes net to +160 ($12,000): over the weekend
-    // cap (the net cap would allow it), on Wednesday, outside W
-    assert_eq!(custom_error(close(&mut env.base, &env.maker, mp).await), perr(PerpsError::PoolWeekendExposureLimit));
+    // cap (the net cap would allow it), on Wednesday, outside W, at commit
+    assert_eq!(commit_refused(close(&mut env.base, &env.maker, mp).await), perr(PerpsError::PoolWeekendExposureLimit));
     // Friday 10:00 ET: inside the 24 h window, outside the 2 h margin window
     let friday_morning = FRIDAY_CLOSE - 7 * 3_600;
     set_time(&mut env.base, friday_morning).await;
-    assert_eq!(custom_error(close(&mut env.base, &env.maker, mp).await), perr(PerpsError::PoolWeekendExposureLimit));
+    assert_eq!(commit_refused(close(&mut env.base, &env.maker, mp).await), perr(PerpsError::PoolWeekendExposureLimit));
     // Closing the long leg lowers |net| (60 → 40): allowed
     close(&mut env.base, &env.taker, tp).await.unwrap();
     assert_buckets(&mut env.base).await;

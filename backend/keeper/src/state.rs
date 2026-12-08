@@ -384,8 +384,9 @@ impl LpPoolData {
 
 /// Mirrors `LpPosition` (LpPosition::LEN = 166; 142 bytes with the
 /// discriminator, then 24 bytes of padding). PDA
-/// `[b"lp_position", lp_pool, owner, &[class]]`. The keeper does not act on
-/// LP positions; the mirror pins the layout (§16.4).
+/// `[b"lp_position", lp_pool, owner, &[class]]`. The cancel sweep reads
+/// `pending_shares` and `claim_nonce` (orders.rs `cancel_cause`); the mirror
+/// also pins the layout (§16.4).
 #[allow(dead_code)]
 #[derive(BorshDeserialize, BorshSerialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LpPositionData {
@@ -466,6 +467,12 @@ impl PendingOrderData {
     pub const KIND_CLOSE: u8 = 1;
     pub const KIND_LP_DEPOSIT: u8 = 2;
     pub const KIND_LP_WITHDRAW: u8 = 3;
+
+    /// An LP order (deposit or claim): executed and cancelled through
+    /// execute_lp_order and cancel_expired_lp, with an LpPosition.
+    pub fn is_lp(&self) -> bool {
+        self.kind == Self::KIND_LP_DEPOSIT || self.kind == Self::KIND_LP_WITHDRAW
+    }
 }
 
 /// Anchor's 8-byte discriminator: the first 8 bytes of sha256("<namespace>:<name>").

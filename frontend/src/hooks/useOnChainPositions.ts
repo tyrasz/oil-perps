@@ -28,11 +28,13 @@ interface OnChainPosition {
     lastFundingPayment: { toNumber: () => number };
     openedAt: { toNumber: () => number };
     lastUpdatedAt: { toNumber: () => number };
-    status: { open?: object; closed?: object; liquidated?: object };
+    status: { open?: object; closed?: object; liquidated?: object; opening?: object };
     executionSource: { orderBook?: object; amm?: object; venue?: object };
     bump: number;
     /** Price the position opened at; never changes (docs/lp-pool.md §1.1). */
     openedPrice?: { toNumber: () => number };
+    /** The pending close order's nonce; 0 = none (docs/lp-pool.md D57). */
+    closeOrderNonce?: { toString: () => string };
   };
 }
 
@@ -57,6 +59,9 @@ interface OnChainUserAccount {
   realizedPnl: { toNumber: () => number };
   bump: number;
   houseEntryNotional?: { toNumber: () => number };
+  orderNonce?: { toString: () => string };
+  reservedCollateral?: { toNumber: () => number };
+  pendingHouseNotional?: { toNumber: () => number };
 }
 
 /** An open position as read from chain, before pricing. */
@@ -75,6 +80,8 @@ export interface RawOpenPosition {
   /** Funding owed to (+) or by (-) the position as of the fetch, USDC. */
   funding: number;
   market: PositionMarketParams | null;
+  /** A close order is pending on it (D57): it cannot be closed again until that resolves. */
+  closePending?: boolean;
 }
 
 const UNKNOWN_COMMODITY = 'UNKNOWN';
@@ -110,12 +117,16 @@ export function pricePosition(raw: RawOpenPosition, markets: Record<string, Mark
     liquidationPrice: state.settlementPrice !== null ? undefined : liquidationPrice(amounts, state.liquidationThreshold * 100, raw.funding),
     warningThreshold: state.warningThreshold,
     settled: state.settlementPrice !== null,
-    closeBlockedReason: state.closeBlockedReason,
+    // A pending close on a settled market is void: close_settled_position closes it
+    closeBlockedReason: state.closeBlockedReason ?? (raw.closePending && state.settlementPrice === null ? 'Close pending' : null),
+    closePending: !!raw.closePending,
   };
 }
 
 interface Snapshot {
   open: RawOpenPosition[];
+  /** Positions of open orders not filled yet (status Opening): not positions until they fill. */
+  opening: string[];
   closed: ClosedPosition[];
   userAccount: UserAccount | null;
 }
@@ -127,6 +138,7 @@ export function useOnChainPositions() {
   const selectedCommodity = useMarketStore((s) => s.selectedCommodity);
 
   const [rawOpen, setRawOpen] = useState<RawOpenPosition[]>([]);
+  const [opening, setOpening] = useState<string[]>([]);
   const [closedPositions, setClosedPositions] = useState<ClosedPosition[]>([]);
   const [userAccount, setUserAccount] = useState<UserAccount | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -199,8 +211,11 @@ export function useOnChainPositions() {
         openedAt: acc.account.openedAt.toNumber(),
         funding: accruedFunding(isLong, size, info?.cumulativeFunding ?? 0, toUnits(acc.account.lastFundingPayment.toNumber())),
         market: info?.params ?? null,
+        closePending: (acc.account.closeOrderNonce?.toString() ?? '0') !== '0',
       };
     });
+    // An Opening position belongs to an open order: neither open nor history
+    const openingPositions = accounts.filter((acc) => acc.account.status.opening !== undefined).map((acc) => acc.publicKey.toString());
 
     const closed: ClosedPosition[] = accounts
       .filter((acc) => acc.account.status.closed !== undefined || acc.account.status.liquidated !== undefined)
@@ -240,10 +255,13 @@ export function useOnChainPositions() {
         totalPositions: data.totalPositions,
         realizedPnl: toUnits(data.realizedPnl.toNumber()),
         houseEntryNotional: toUnits(data.houseEntryNotional?.toNumber() ?? 0),
+        reservedCollateral: toUnits(data.reservedCollateral?.toNumber() ?? 0),
+        pendingHouseNotional: toUnits(data.pendingHouseNotional?.toNumber() ?? 0),
+        orderNonce: data.orderNonce?.toString() ?? '0',
       };
     }
 
-    return { open: rawOpenPositions, closed, userAccount: account };
+    return { open: rawOpenPositions, opening: openingPositions, closed, userAccount: account };
   }, [program, publicKey, selectedCommodity.id]);
 
   // Only the newest refresh may update state. A slow response started for a
@@ -257,6 +275,7 @@ export function useOnChainPositions() {
       const snapshot = await load();
       if (request !== latestRefresh.current || !snapshot) return;
       setRawOpen(snapshot.open);
+      setOpening(snapshot.opening);
       setClosedPositions(snapshot.closed);
       setUserAccount(snapshot.userAccount);
       setError(null);
@@ -278,6 +297,7 @@ export function useOnChainPositions() {
     setUserAccount(null);
     if (!publicKey || !program) {
       setRawOpen([]);
+      setOpening([]);
       setClosedPositions([]);
       return;
     }
@@ -290,6 +310,7 @@ export function useOnChainPositions() {
 
   return {
     positions,
+    openingPositions: opening,
     closedPositions,
     userAccount,
     isLoading,

@@ -3,7 +3,7 @@
 
 use crate::support::*;
 use perps_core::errors::PerpsError;
-use perps_core::state::{LpPool, Market, PoolParams, Position, PositionStatus};
+use perps_core::state::{LpPool, Market, OrderKind, PendingOrder, PoolParams, Position, PositionStatus};
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
@@ -13,6 +13,9 @@ const FRIDAY_NOON: i64 = FRIDAY_CLOSE - 5 * HOUR;
 const FRIDAY_MORNING: i64 = FRIDAY_CLOSE - 7 * HOUR;
 /// Sun 2026-11-15 18:00 ET: the weekly reopen
 const SUNDAY_OPEN: i64 = FRIDAY_CLOSE + 2 * DAY + HOUR;
+/// The markets' default min_delay_secs (D57 (3)): an order's t* is this
+/// long after its commit when the pinned feed is not ahead of the clock.
+const DELAY: i64 = 3;
 
 fn perr(e: PerpsError) -> u32 {
     perps_err(e)
@@ -52,10 +55,26 @@ fn fee_at_75(x: u64) -> u64 {
     ((x as u128 * 75 * 5 + 9_999) / 10_000) as u64
 }
 
-async fn open_with(base: &mut Base, t: &Trader, side: u8, size: u64, leverage_x: u32, acceptable: u64) -> Result<Pubkey, BanksClientError> {
-    let (ix, position) = open_ix_with(base, &t.key(), side, size, leverage_x * 1_000, acceptable).await;
-    send(&mut base.ctx, &[ix], &[&t.kp]).await?;
-    Ok(position)
+/// An open of `size` (6 dp) at `leverage_x` through an order with the
+/// default bounds and the price bound `acceptable` (0: the default),
+/// executed at t* (support's `open_with`).
+async fn open_with(base: &mut Base, t: &Trader, side: u8, size: u64, leverage_x: u32, acceptable: u64) -> Result<Pubkey, Refusal> {
+    crate::support::open_with(base, t, side, size, leverage_x * 1_000, acceptable).await
+}
+
+/// The free balance of `t`'s UserAccount, where order closes and claims pay
+/// out (D57).
+async fn balance(base: &mut Base, t: &Trader) -> u64 {
+    user(base, &t.key()).await.collateral_balance
+}
+
+/// Close `position` through an order (commit_close, executed at t* by the
+/// owner) and return the transaction's PositionClosed events.
+async fn close_events(base: &mut Base, t: &Trader, position: Pubkey) -> Vec<perps_core::events::PositionClosed> {
+    let order = commit_close(base, t, position, 0).await.unwrap();
+    let logs = execute_at_logs(base, t, order).await;
+    outcome_in(&logs).filled();
+    events_in(&logs)
 }
 
 async fn position(base: &mut Base, p: Pubkey) -> Position {
@@ -87,11 +106,9 @@ async fn house_opens_pay_skew_impact_and_an_open_fee() {
     let mut base = base_with(params).await;
     let alice = trader(&mut base, 20_000 * USDC).await;
     let bob = trader(&mut base, 20_000 * USDC).await;
-    // 1,000 contracts from zero skew: premium 75·1000/(2·2.5M) = $0.015
-    assert_eq!(
-        custom_error(open_with(&mut base, &alice, 0, 1_000 * CONTRACT, 5, 75_014_999).await.map(|_| ())),
-        perr(PerpsError::SlippageExceeded)
-    );
+    // 1,000 contracts from zero skew: premium 75·1000/(2·2.5M) = $0.015;
+    // a bound a unit under it misses at execution, the trader's miss
+    assert_eq!(not_filled(open_with(&mut base, &alice, 0, 1_000 * CONTRACT, 5, 75_014_999).await), (perr(PerpsError::SlippageExceeded), 0));
     let pa = open_with(&mut base, &alice, 0, 1_000 * CONTRACT, 5, 75_015_000).await.unwrap();
     let p = position(&mut base, pa).await;
     assert_eq!((p.entry_price, p.opened_price), (75_015_000, 75_015_000));
@@ -103,26 +120,22 @@ async fn house_opens_pay_skew_impact_and_an_open_fee() {
     assert_eq!(user(&mut base, &alice.key()).await.house_entry_notional, 75_015 * USDC);
 
     // A sell that reduces the skew gets a better price than the oracle
-    assert_eq!(
-        custom_error(open_with(&mut base, &bob, 1, 1_000 * CONTRACT, 5, 75_015_001).await.map(|_| ())),
-        perr(PerpsError::SlippageExceeded)
-    );
+    assert_eq!(not_filled(open_with(&mut base, &bob, 1, 1_000 * CONTRACT, 5, 75_015_001).await), (perr(PerpsError::SlippageExceeded), 0));
     let pb = open_with(&mut base, &bob, 1, 1_000 * CONTRACT, 5, 75_015_000).await.unwrap();
     assert_eq!(position(&mut base, pb).await.entry_price, 75_015_000);
     assert_conservation(&mut base, 75_000_000, &[alice.key(), bob.key()], &[pa, pb]).await;
 
     // An open followed by a close in the same skew state nets to zero:
     // closing the long sells from skew 0 (after bob's short closes first)
-    let ix = close_ix_with(&base, &bob, pb, 74_000_000);
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&bob.kp]).await), perr(PerpsError::SlippageExceeded));
+    assert_eq!(not_filled(close_with(&mut base, &bob, pb, 74_000_000).await), (perr(PerpsError::SlippageExceeded), 0));
     close(&mut base, &bob, pb).await.unwrap();
     // Skew +1000 again; selling 1000 brings it to 0 at the same $75.015
-    let before = token_balance(&mut base, alice.tokens).await;
-    let ix = close_ix_with(&base, &alice, pa, 75_015_001);
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::SlippageExceeded));
+    let before = balance(&mut base, &alice).await;
+    assert_eq!(not_filled(close_with(&mut base, &alice, pa, 75_015_001).await), (perr(PerpsError::SlippageExceeded), 0));
     close(&mut base, &alice, pa).await.unwrap();
-    // No PnL; the close fee is ceil(5 bps of the opened $75,015)
-    assert_eq!(token_balance(&mut base, alice.tokens).await - before, 15_018 * USDC - 37_507_500);
+    // No PnL; the close fee is ceil(5 bps of the opened $75,015), the
+    // payout credited to the free balance
+    assert_eq!(balance(&mut base, &alice).await - before, 15_018 * USDC - 37_507_500);
     assert_buckets(&mut base).await;
 }
 
@@ -138,14 +151,15 @@ async fn the_net_cap_binds_net_raising_opens_only() {
     let alice = trader(&mut base, 50_000 * USDC).await;
     let bob = trader(&mut base, 50_000 * USDC).await;
     // capNAV = $1M − 1 unit of slack: net·$75 rounded up must stay ≤ $99,999.9999999
-    assert_eq!(custom_error(open_with(&mut base, &alice, 0, 1_333_333_334, 5, 0).await.map(|_| ())), perr(PerpsError::PoolExposureLimit));
+    // The caps bind at commit (cap option A, D57 (1))
+    assert_eq!(commit_refused(open_with(&mut base, &alice, 0, 1_333_333_334, 5, 0).await), perr(PerpsError::PoolExposureLimit));
     open_with(&mut base, &alice, 0, 1_333_333_333, 5, 0).await.unwrap();
-    assert_eq!(custom_error(open_with(&mut base, &alice, 0, CONTRACT, 5, 0).await.map(|_| ())), perr(PerpsError::PoolExposureLimit));
+    assert_eq!(commit_refused(open_with(&mut base, &alice, 0, CONTRACT, 5, 0).await), perr(PerpsError::PoolExposureLimit));
     // LPs lose half the pool: net is now far beyond the cap, but an open
     // that lowers |net| is never capped
     patch_pool(&mut base, |p| p.cash /= 2).await;
     open_with(&mut base, &bob, 1, 500 * CONTRACT, 5, 0).await.unwrap();
-    assert_eq!(custom_error(open_with(&mut base, &bob, 1, 2_000 * CONTRACT, 5, 0).await.map(|_| ())), perr(PerpsError::PoolExposureLimit));
+    assert_eq!(commit_refused(open_with(&mut base, &bob, 1, 2_000 * CONTRACT, 5, 0).await), perr(PerpsError::PoolExposureLimit));
 }
 
 #[tokio::test]
@@ -158,7 +172,7 @@ async fn pending_withdrawals_shrink_capnav_for_opens() {
     lp_request(&mut base, &seed, LP_SEED / 2).await.unwrap();
     let v = pool_view_at(&mut base, 75_000_000).await;
     assert!(v.cap_nav < v.b / 2 + 1 && v.cap_nav * 2 + 2 >= v.b);
-    assert_eq!(custom_error(open(&mut base, &alice, 0, 700, 5).await.map(|_| ())), perr(PerpsError::PoolExposureLimit));
+    assert_eq!(commit_refused(open(&mut base, &alice, 0, 700, 5).await), perr(PerpsError::PoolExposureLimit));
     open(&mut base, &alice, 0, 600, 5).await.unwrap();
     // Cancelling restores it
     lp_cancel(&mut base, &seed).await.unwrap();
@@ -186,14 +200,14 @@ async fn the_weekend_cap_is_always_on_and_follows_g() {
             continue;
         }
         // Wednesday, outside W: G = 20% now, cap $500k < $600k
-        assert_eq!(custom_error(r), perr(PerpsError::PoolWeekendExposureLimit));
+        assert_eq!(commit_refused(r), perr(PerpsError::PoolWeekendExposureLimit));
         // Lowering |net| is never capped: 6,000 contracts = $450k
         open(&mut base, &alice, 1, 2_000, 5).await.unwrap();
         // 6,600 ($495k) fits, 6,700 ($502.5k) does not, outside W and inside it
         open(&mut base, &alice, 0, 600, 5).await.unwrap();
         for t in [WEDNESDAY + HOUR, FRIDAY_MORNING] {
             set_time(&mut base, t).await;
-            assert_eq!(custom_error(open(&mut base, &alice, 0, 100, 5).await.map(|_| ())), perr(PerpsError::PoolWeekendExposureLimit));
+            assert_eq!(commit_refused(open(&mut base, &alice, 0, 100, 5).await), perr(PerpsError::PoolWeekendExposureLimit));
         }
         // And new params must respect the raised G: k_net 1× no longer validates
         let admin = base.admin.insecure_clone();
@@ -209,15 +223,17 @@ async fn the_per_account_cap_counts_opened_notional() {
     let params = PoolParams { k_net_bps: 10_000, adl_net_target_bps: 0, per_account_cap_bps: 100, ..neutral() };
     let mut base = base_with(params).await;
     let alice = trader(&mut base, 10_000 * USDC).await;
-    let p = open(&mut base, &alice, 0, 133, 5).await.unwrap(); // $9,975
-    assert_eq!(custom_error(open(&mut base, &alice, 0, 1, 5).await.map(|_| ())), perr(PerpsError::AccountExposureLimit));
+    // $9,975, with a price bound of $75 so the order's notional bound (what
+    // the commit counts against the cap) is $9,975 too
+    let p = open_with(&mut base, &alice, 0, 133 * CONTRACT, 5, usd(75.0)).await.unwrap();
+    assert_eq!(commit_refused(open(&mut base, &alice, 0, 1, 5).await), perr(PerpsError::AccountExposureLimit));
     // Settling its loss rewrites entry_price, not the house notional (F10, F30)
     set_price(&mut base, 74.0).await;
     let before = user(&mut base, &alice.key()).await.house_entry_notional;
     settle_pnl(&mut base, p).await.unwrap();
     assert_eq!(user(&mut base, &alice.key()).await.house_entry_notional, before);
     assert_eq!(before, 9_975 * USDC);
-    assert_eq!(custom_error(open(&mut base, &alice, 0, 1, 5).await.map(|_| ())), perr(PerpsError::AccountExposureLimit));
+    assert_eq!(commit_refused(open(&mut base, &alice, 0, 1, 5).await), perr(PerpsError::AccountExposureLimit));
     // Closing frees the headroom
     close(&mut base, &alice, p).await.unwrap();
     assert_eq!(user(&mut base, &alice.key()).await.house_entry_notional, 0);
@@ -232,7 +248,7 @@ async fn pending_debt_and_drawdown_freeze_net_raising_opens() {
     let bob = trader(&mut base, 10_000 * USDC).await;
     let pa = open(&mut base, &alice, 0, 10, 5).await.unwrap();
     patch_pool(&mut base, |p| { p.pending_bad_debt_long = USDC; p.pending_since_long = WEDNESDAY; }).await;
-    assert_eq!(custom_error(open(&mut base, &alice, 0, 1, 5).await.map(|_| ())), perr(PerpsError::PoolAdlPending));
+    assert_eq!(commit_refused(open(&mut base, &alice, 0, 1, 5).await), perr(PerpsError::PoolAdlPending));
     // An open that lowers |net| is not frozen, nor is any close
     open(&mut base, &bob, 1, 5, 5).await.unwrap();
     close(&mut base, &alice, pa).await.unwrap();
@@ -241,7 +257,7 @@ async fn pending_debt_and_drawdown_freeze_net_raising_opens() {
     let nps = pool_view_at(&mut base, 75_000_000).await.nps;
     let t = now(&mut base).await;
     patch_pool(&mut base, |p| { p.nps_peak = nps * 2; p.nps_peak_at = t; }).await;
-    assert_eq!(custom_error(open(&mut base, &alice, 0, 20, 5).await.map(|_| ())), perr(PerpsError::PoolDrawdownFreeze));
+    assert_eq!(commit_refused(open(&mut base, &alice, 0, 20, 5).await), perr(PerpsError::PoolDrawdownFreeze));
     // The peak resets after DD_WINDOW_SECS
     set_time(&mut base, t + 7 * DAY).await;
     open(&mut base, &alice, 0, 20, 5).await.unwrap();
@@ -265,11 +281,12 @@ async fn realized_pnl_accumulates_settled_losses() {
     assert_eq!((s.collateral, s.entry_price, s.realized_pnl), (100 * USDC, 85 * USDC, -300 * USDC as i64));
     assert_eq!(custom_error(settle_pnl(&mut base, p).await), perr(PerpsError::NothingToSettle));
     set_price(&mut base, 85.5).await;
+    let free = balance(&mut base, &alice).await;
     close(&mut base, &alice, p).await.unwrap();
     // −$300 + $10 − the $1 fee on the opened $2,000
     assert_eq!(position(&mut base, p).await.realized_pnl, -291 * USDC as i64);
     assert_eq!(user(&mut base, &alice.key()).await.realized_pnl, -291 * USDC as i64);
-    assert_eq!(token_balance(&mut base, alice.tokens).await, 109 * USDC);
+    assert_eq!(balance(&mut base, &alice).await - free, 109 * USDC);
     assert_buckets(&mut base).await;
 }
 
@@ -284,9 +301,10 @@ async fn an_opposite_winner_closing_pays_pending_first() {
     // $30 of bankrupt-long debt is pending
     patch_pool(&mut base, |p| { p.pending_bad_debt_long = 30 * USDC; p.pending_since_long = WEDNESDAY; }).await;
     let cash = pool(&mut base).await.cash;
+    let free = balance(&mut base, &bob).await;
     close(&mut base, &bob, p).await.unwrap();
     // $150 + ($50 − $30) − $0.375
-    assert_eq!(token_balance(&mut base, bob.tokens).await, 169_625_000);
+    assert_eq!(balance(&mut base, &bob).await - free, 169_625_000);
     let pl = pool(&mut base).await;
     assert_eq!((pl.pending_bad_debt_long, pl.pending_since_long, pl.bad_debt_recovered_cum), (0, 0, 30 * USDC));
     assert_eq!(pl.cash, cash - 20 * USDC);
@@ -375,10 +393,12 @@ async fn a_gap_deficit_goes_pending_and_deficit_adl_clears_it() {
     assert!(pl.adl_required());
     assert_eq!(token_balance(&mut base, keeper.tokens).await, 0); // insurance was empty
 
-    // Frozen: LP deposits, LP withdrawals and net-raising opens
+    // Frozen: LP deposits, LP withdrawals and net-raising opens, all at
+    // commit
     let seed = seed_lp(&base);
-    assert_eq!(custom_error(lp_deposit(&mut base, &seed, USDC, 0).await), perr(PerpsError::PoolAdlPending));
-    assert_eq!(custom_error(open(&mut base, &carol, 1, 1, 5).await.map(|_| ())), perr(PerpsError::PoolAdlPending));
+    mint_to(&mut base, seed.tokens, USDC).await;
+    assert_eq!(commit_refused(lp_deposit(&mut base, &seed, USDC, 0).await), perr(PerpsError::PoolAdlPending));
+    assert_eq!(commit_refused(open(&mut base, &carol, 1, 1, 5).await), perr(PerpsError::PoolAdlPending));
     // Not frozen: free-collateral withdrawals
     withdraw(&mut base, &carol, 1_000 * USDC).await.unwrap();
 
@@ -492,33 +512,37 @@ async fn winners_wait_out_the_profit_close_quiet_time() {
     // The weekend gaps oil to $60
     set_time(&mut base, SUNDAY_OPEN + 10).await;
     set_price(&mut base, 60.0).await;
-    // Bob would be paid in full and the whole deficit left to the LPs
-    assert_eq!(custom_error(close(&mut base, &bob, pb).await), perr(PerpsError::ProfitCloseQuiet));
+    // Bob would be paid in full and the whole deficit left to the LPs. The
+    // quiet time is judged at the order's t*, DELAY after the commit
+    let quiet = (perr(PerpsError::ProfitCloseQuiet), 0);
+    assert_eq!(not_filled(close(&mut base, &bob, pb).await), quiet);
     // Carol's losing close and the keeper's liquidation are not held
     close(&mut base, &carol, pc).await.unwrap();
     liquidate(&mut base, &keeper, &alice.key(), pa).await.unwrap();
     let pending = pool(&mut base).await.pending_bad_debt_long;
     assert!(pending > 600 * USDC);
-    set_time(&mut base, SUNDAY_OPEN + 299).await;
-    assert_eq!(custom_error(close(&mut base, &bob, pb).await), perr(PerpsError::ProfitCloseQuiet));
+    set_time(&mut base, SUNDAY_OPEN + 299 - DELAY).await;
+    assert_eq!(not_filled(close(&mut base, &bob, pb).await), quiet);
     // Once it is over, Bob's profit repays the pending deficit first
-    set_time(&mut base, SUNDAY_OPEN + 300).await;
-    let tokens = token_balance(&mut base, bob.tokens).await;
+    set_time(&mut base, SUNDAY_OPEN + 300 - DELAY).await;
+    let free = balance(&mut base, &bob).await;
     close(&mut base, &bob, pb).await.unwrap();
     // $1,500 + ($1,500 − pending) − 5 bps of $7,500
-    assert_eq!(token_balance(&mut base, bob.tokens).await - tokens, 3_000 * USDC - pending - 3_750_000);
+    assert_eq!(balance(&mut base, &bob).await - free, 3_000 * USDC - pending - 3_750_000);
     let pl = pool(&mut base).await;
     assert_eq!((pl.pending_bad_debt_long, pl.bad_debt_recovered_cum), (0, pending));
 
     // The daily 18:00 reopen starts a quiet time too
     set_time(&mut base, SUNDAY_OPEN + DAY + 10).await;
-    assert_eq!(custom_error(close(&mut base, &dave, pd).await), perr(PerpsError::ProfitCloseQuiet));
+    assert_eq!(not_filled(close(&mut base, &dave, pd).await), quiet);
     // Settlement starts a quiet time of its own (D35): the losers it makes
     // bankrupt are closed and booked before any winner is paid
     let t = SUNDAY_OPEN + DAY + 400;
     set_time(&mut base, t).await;
     settle(&mut base, 60 * USDC).await.unwrap();
     assert_eq!(market(&mut base).await.settled_at, t);
+    // On a settled market a position closes at the settlement price through
+    // close_settled_position (the `close` wrapper's settled branch)
     set_time(&mut base, t + 299).await;
     assert_eq!(custom_error(close(&mut base, &dave, pd).await), perr(PerpsError::ProfitCloseQuiet));
     set_time(&mut base, t + 300).await;
@@ -660,9 +684,10 @@ async fn the_weekend_accrues_no_funding() {
 }
 
 // ---------------------------------------------------------------------------
-// §17.2 #19: the bucket identity after every action (200 random actions
-// across trading, liquidation, settle, ADL, write-off, LP flows, sweeps and
-// donations; the harness also checks it after every transaction)
+// §17.2 #19: the bucket identity after every action (240 random actions
+// across trading, orders pending, executed and cancelled, liquidation,
+// settle, ADL, write-off, LP flows, sweeps and donations; the harness also
+// checks it after every transaction)
 // ---------------------------------------------------------------------------
 
 struct Rng(u64);
@@ -697,16 +722,56 @@ async fn the_bucket_watcher_catches_an_unbacked_bucket() {
     open(&mut base, &alice, 0, 1, 5).await.unwrap();
 }
 
+/// What one pending-order step did in `bucket_identity_property`.
+#[derive(Default)]
+struct OrderSteps {
+    commits: u32,
+    fills: u32,
+    misses: u32,
+    cancels: u32,
+    /// Venue fills that landed while some order was pending
+    venue_while_pending: u32,
+    /// Clock jumps of 30 to 90 minutes (funding cranked), and those taken
+    /// while some order was pending
+    jumps: u32,
+    jumps_while_pending: u32,
+}
+
+/// Resolve a pending order of any kind as the walk does: at or past its
+/// deadline cancel it (cancel_expired, or cancel_expired_lp for LP kinds);
+/// otherwise execute it at the later of the clock and its t* with the
+/// qualifying update, by `executor` (the keeper, credited the fee, or the
+/// owner). Returns the outcome, or None when the order is gone or the
+/// transaction failed (a settled market's LP order, say).
+async fn resolve_pending(base: &mut Base, executor: &Trader, order: Pubkey) -> Option<Outcome> {
+    let o: PendingOrder = try_load(base, order).await?;
+    let lp = matches!(o.kind, OrderKind::LpDeposit | OrderKind::LpWithdraw);
+    let t = now(base).await;
+    let ix = if t >= o.exec_deadline || market(base).await.is_settled() {
+        if lp { cancel_lp_ix(base, &executor.key(), order, &o) } else { cancel_expired_ix(base, &executor.key(), order, &o) }
+    } else {
+        set_clock(base, t.max(o.target_time)).await;
+        let update = qualifying_update(base, &o).await;
+        let fee = executor.key() != o.owner;
+        if lp { execute_lp_ix(base, &executor.key(), order, &o, update, fee) } else { execute_order_ix(base, &executor.key(), order, &o, update, fee) }
+    };
+    send_logs(&mut base.ctx, &[ix], &[&executor.kp]).await.ok().map(|logs| outcome_in(&logs))
+}
+
 #[tokio::test]
 async fn bucket_identity_property() {
     // §17.2 #19 across all instructions: the relay venue (venue/mod.rs) is
-    // loaded so venue_fill runs too
+    // loaded so venue_fill runs too. Orders (D57) are committed, executed
+    // (filled or not), cancelled at their deadline and crossed by venue
+    // fills and by hour-long clock jumps (funding cranked) while pending;
+    // the keeper charges the default keeper fee
     let mut pt = ProgramTest::default();
     pt.prefer_bpf(false);
     pt.add_program("relay", crate::venue::RELAY, solana_program_test::processor!(crate::venue::relay));
     pt.prefer_bpf(is_sbf());
     let params = PoolParams { skew_scale: 2_500_000_000_000, max_impact_bps: 100, open_fee_bps: 5, treasury_fee_bps: 1_000, insurance_target: 50 * USDC, ..staged() };
     let mut base = start_with(pt, params).await;
+    set_keeper_fee(&mut base, perps_core::state::DEFAULT_KEEPER_FEE).await;
     let venue = register_venue(&mut base, &crate::venue::RELAY, default_venue_params()).await;
     let admin = base.admin.insecure_clone();
     let treasury_dest = token_account(&mut base, &admin.pubkey(), 0).await;
@@ -722,17 +787,23 @@ async fn bucket_identity_property() {
     }
     let (mut fills, mut nonce) = (0u32, 0u64);
     let mut positions: Vec<(usize, Pubkey)> = Vec::new();
+    let mut pending: Vec<Pubkey> = Vec::new();
+    let mut steps = OrderSteps::default();
     let mut rng = Rng(0x1234_5678_9abc_def1);
     let mut price = 75.0f64;
     let mut t = WEDNESDAY;
     let owners: Vec<Pubkey> = traders.iter().map(|x| x.key()).collect();
-    let lp_wallet = lp(&mut base, 50_000 * USDC).await;
+    // The LP trades through its UserAccount (D57 (8))
+    let lp_user_ = lp_user(&mut base, 0, 0).await;
+    mint_to(&mut base, lp_user_.tokens, 50_000 * USDC).await;
+    let lp_wallet = lp_user_.lp();
+    let lp_trader = lp_user_.trader();
     let donor = funded_keypair(&mut base).await;
     let donor_tokens = token_account(&mut base, &donor.pubkey(), 10_000 * USDC).await;
-    for _ in 0..200 {
+    for _ in 0..240 {
         let who = rng.below(traders.len() as u64) as usize;
         let tr = &traders[who];
-        match rng.below(13) {
+        match rng.below(18) {
             0 => {
                 let _ = deposit(&mut base, tr, rng.below(500) * USDC).await;
             }
@@ -784,27 +855,41 @@ async fn bucket_identity_property() {
                 };
                 if crate::venue::relay_fill(&mut base, &crate::venue::RELAY, &fa, params, &[]).await.is_ok() {
                     fills += 1;
+                    let live = {
+                        let mut n = 0;
+                        for &o in &pending {
+                            n += exists(&mut base, o).await as u32;
+                        }
+                        n
+                    };
+                    steps.venue_while_pending += (live > 0) as u32;
                     positions.push((who, fa.taker_position));
                     positions.push((maker_i, fa.maker_position));
                 }
             }
             9 => {
-                // LP flows need funding current: crank in the same transaction
-                let i = lp_deposit_ix(&base, &lp_wallet, 1 + rng.below(1_000) * USDC, 0);
-                let f = funding_ix(&base);
-                let _ = send(&mut base.ctx, &[f, i.clone()], &[&lp_wallet.kp]).await;
-                let _ = send(&mut base.ctx, &[i], &[&lp_wallet.kp]).await;
+                // A whole deposit (the wrapper), or a deposit order left pending
+                let amount = 1 + rng.below(1_000) * USDC;
+                if rng.below(2) == 0 {
+                    let _ = lp_deposit(&mut base, &lp_wallet, amount, 0).await;
+                } else if deposit(&mut base, &lp_trader, amount + perps_core::state::DEFAULT_KEEPER_FEE).await.is_ok() {
+                    if let Ok(o) = commit_deposit(&mut base, &lp_user_, amount, 0).await {
+                        pending.push(o);
+                        steps.commits += 1;
+                    }
+                }
             }
             10 => {
                 let pos = lp_position(&mut base, &lp_wallet).await;
-                if pos.pending_shares > 0 {
-                    let i = lp_withdraw_ix(&base, &lp_wallet);
-                    let f = funding_ix(&base);
-                    if send(&mut base.ctx, &[f, i.clone()], &[&lp_wallet.kp]).await.is_err() {
-                        let _ = send(&mut base.ctx, &[i], &[&lp_wallet.kp]).await;
+                if pos.pending_shares > 0 && pos.claim_nonce == 0 {
+                    if rng.below(2) == 0 {
+                        let _ = lp_withdraw(&mut base, &lp_wallet).await;
+                    } else if let Ok(o) = commit_claim(&mut base, &lp_user_).await {
+                        pending.push(o);
+                        steps.commits += 1;
                     }
                     let _ = lp_cancel(&mut base, &lp_wallet).await;
-                } else if pos.shares > 0 {
+                } else if pos.shares > 0 && pos.pending_shares == 0 {
                     let _ = lp_request(&mut base, &lp_wallet, 1 + rng.below(pos.shares)).await;
                 }
             }
@@ -822,16 +907,108 @@ async fn bucket_identity_property() {
                 }
                 let _ = write_off(&mut base).await;
             }
-            _ => {
-                t += 1_800 + rng.below(3_600) as i64;
+            13 => {
+                // An open order left pending: bounds around the house price,
+                // a third of them too tight to fill at it (a miss)
+                let (side, size, lev) = (rng.below(2) as u8, (1 + rng.below(50)) * CONTRACT, (1 + rng.below(10)) as u32 * 1_000);
+                let (a, maxc) = open_bounds(&mut base, side, size, lev, 0).await;
+                let a = if rng.below(3) == 0 { if side == 0 { a * 98 / 101 } else { a * 101 / 98 } } else { a };
+                if let Ok(o) = commit_open(&mut base, tr, side, size, lev, a, maxc).await {
+                    pending.push(o);
+                    steps.commits += 1;
+                    let p = load_order(&mut base, o).await.position;
+                    positions.push((who, p));
+                }
+            }
+            14 => {
+                // A close order left pending, a third of them bounded past
+                // the price
+                if let Some(&(o, p)) = positions.get(rng.below(positions.len().max(1) as u64) as usize) {
+                    let q: Option<Position> = try_load(&mut base, p).await;
+                    if let Some(q) = q.filter(|q| q.status == PositionStatus::Open && q.close_order_nonce == 0) {
+                        let a = match (rng.below(3), q.side) {
+                            (0, perps_core::state::Side::Long) => usd(price * 1.05),
+                            (0, perps_core::state::Side::Short) => usd(price * 0.95),
+                            _ => 0,
+                        };
+                        if let Ok(order) = commit_close(&mut base, &traders[o], p, a).await {
+                            pending.push(order);
+                            steps.commits += 1;
+                        }
+                    }
+                }
+            }
+            15 => {
+                // Execute a pending order, by the keeper or by its owner
+                if !pending.is_empty() {
+                    let order = pending.swap_remove(rng.below(pending.len() as u64) as usize);
+                    let owner = try_load::<PendingOrder>(&mut base, order).await.map(|o| o.owner);
+                    let executor = match owner {
+                        Some(k) if rng.below(2) == 0 => traders.iter().chain([&lp_trader]).find(|x| x.key() == k).unwrap_or(&keeper),
+                        _ => &keeper,
+                    };
+                    match resolve_pending(&mut base, executor, order).await {
+                        Some(Outcome::Filled(_)) => steps.fills += 1,
+                        Some(Outcome::NotFilled(_)) => steps.misses += 1,
+                        Some(Outcome::Cancelled(_)) => steps.cancels += 1,
+                        None => {}
+                    }
+                }
+            }
+            16 => {
+                // A pending order left past its deadline is cancelled
+                if !pending.is_empty() {
+                    let order = pending.swap_remove(rng.below(pending.len() as u64) as usize);
+                    if let Some(o) = try_load::<PendingOrder>(&mut base, order).await {
+                        let at = now(&mut base).await.max(o.exec_deadline);
+                        set_time(&mut base, at).await;
+                        set_price(&mut base, price).await;
+                        if let Some(Outcome::Cancelled(_)) = resolve_pending(&mut base, &keeper, order).await {
+                            steps.cancels += 1;
+                        }
+                    }
+                }
+            }
+            17 => {
+                // Half an hour to an hour and a half passes, funding is
+                // cranked; an order pending across it expires
+                t = t.max(now(&mut base).await) + 1_800 + rng.below(3_600) as i64;
                 set_time(&mut base, t).await;
                 set_price(&mut base, price).await;
                 let _ = update_funding(&mut base).await;
+                steps.jumps += 1;
+                let mut live = false;
+                for &o in &pending {
+                    live |= exists(&mut base, o).await;
+                }
+                steps.jumps_while_pending += live as u32;
             }
+            _ => unreachable!("rng.below(18)"),
         }
         assert_buckets(&mut base).await;
     }
+    println!(
+        "order steps: commits {} fills {} misses {} cancels {}, venue fills while pending {}, clock jumps {} ({} while pending)",
+        steps.commits, steps.fills, steps.misses, steps.cancels, steps.venue_while_pending, steps.jumps, steps.jumps_while_pending
+    );
+    assert!(steps.commits > 0 && steps.fills > 0 && steps.misses > 0 && steps.cancels > 0 && steps.venue_while_pending > 0,
+        "order steps ran: commits {} fills {} misses {} cancels {} venue fills while pending {}",
+        steps.commits, steps.fills, steps.misses, steps.cancels, steps.venue_while_pending);
+    assert!(steps.jumps > 0 && steps.jumps_while_pending > 0, "clock jumps {} ({} while pending)", steps.jumps, steps.jumps_while_pending);
+    // Resolve what is still pending, before the conservation check
+    for order in std::mem::take(&mut pending) {
+        resolve_pending(&mut base, &keeper, order).await;
+    }
     let all: Vec<Pubkey> = positions.iter().map(|x| x.1).collect();
+    let all: Vec<Pubkey> = {
+        let mut v = Vec::new();
+        for p in all {
+            if exists(&mut base, p).await {
+                v.push(p);
+            }
+        }
+        v
+    };
     assert_conservation(&mut base, usd(price), &owners, &all).await;
     // The harness checked §11 and the §1.2 sums after every transaction too
     let lpp = lp_position(&mut base, &lp_wallet).await;
@@ -841,12 +1018,13 @@ async fn bucket_identity_property() {
     // Settle, close every position with close_settled_position (losers
     // first: winners wait for cash), sweep the whole fund, and let every LP out
     settle(&mut base, usd(price)).await.unwrap();
-    t += DAY;
+    t = t.max(now(&mut base).await) + DAY;
     set_time(&mut base, t).await;
     let mut settled_closes = 0;
     for _ in 0..3 {
         for &(o, p) in &positions {
-            if position(&mut base, p).await.status == PositionStatus::Open && close_settled(&mut base, &traders[o].key(), p).await.is_ok() {
+            let open = try_load::<Position>(&mut base, p).await.map(|q| q.status == PositionStatus::Open).unwrap_or(false);
+            if open && close_settled(&mut base, &traders[o].key(), p).await.is_ok() {
                 settled_closes += 1;
             }
         }
@@ -868,6 +1046,7 @@ async fn bucket_identity_property() {
         }
         let shares = lp_position(&mut base, l).await.shares;
         if shares > 0 {
+            // Settled: the immediate lp_withdraw
             lp_request(&mut base, l, shares).await.unwrap();
             lp_withdraw(&mut base, l).await.unwrap();
         }
@@ -879,10 +1058,12 @@ async fn bucket_identity_property() {
     assert!(checks >= 50 && sums, "{} checks, sums on: {}", checks, sums);
     assert_eq!(pool(&mut base).await.free_collateral, {
         let mut s = 0;
-        for o in &owners {
-            s += user(&mut base, o).await.collateral_balance;
+        for o in owners.iter().chain([&keeper.key(), &lp_wallet.key()]) {
+            let u = user(&mut base, o).await;
+            assert_eq!(u.reserved_collateral, 0, "no order is left pending");
+            s += u.collateral_balance;
         }
-        s + user(&mut base, &keeper.key()).await.collateral_balance
+        s
     });
 }
 
@@ -892,16 +1073,49 @@ async fn bucket_identity_property() {
 
 #[tokio::test]
 async fn trading_fits_the_compute_budget() {
+    // Opens and closes are orders (D57): commit, execute (a fill and a
+    // miss) and cancel_expired are measured, with the default keeper fee
+    // paid to a keeper on CME hours and skew pricing
     let mut base = base_with(PoolParams { skew_scale: 2_500_000_000_000, max_impact_bps: 100, ..staged() }).await;
     configure(&mut base, cme_config()).await.unwrap();
+    set_keeper_fee(&mut base, perps_core::state::DEFAULT_KEEPER_FEE).await;
     let alice = trader(&mut base, 10_000 * USDC).await;
     let bob = trader(&mut base, 10_000 * USDC).await;
     let keeper = trader(&mut base, 0).await;
-    let (open_i, pa) = open_ix(&mut base, &alice.key(), 0, 100 * CONTRACT, 10_000).await;
-    let (r, open_units) = simulate(&mut base.ctx, &[open_i.clone()], &[&alice.kp]).await;
+    // commit_order, then execute_order filling it
+    let (a, maxc) = open_bounds(&mut base, 0, 100 * CONTRACT, 10_000, 0).await;
+    let (commit_i, order) = commit_ix(&mut base, &alice.key(), 0, 100 * CONTRACT, 10_000, a, maxc).await;
+    let (r, commit_units) = simulate(&mut base.ctx, &[commit_i.clone()], &[&alice.kp]).await;
     r.unwrap();
-    send(&mut base.ctx, &[open_i], &[&alice.kp]).await.unwrap();
+    send(&mut base.ctx, &[commit_i], &[&alice.kp]).await.unwrap();
+    let o = load_order(&mut base, order).await;
+    let pa = o.position;
+    set_clock(&mut base, o.target_time).await;
+    let update = qualifying_update(&mut base, &o).await;
+    let exec_i = execute_order_ix(&base, &keeper.key(), order, &o, update, true);
+    let (r, fill_units) = simulate(&mut base.ctx, &[exec_i.clone()], &[&keeper.kp]).await;
+    r.unwrap();
+    outcome_in(&send_logs(&mut base.ctx, &[exec_i], &[&keeper.kp]).await.unwrap()).filled();
     let pb = open(&mut base, &bob, 1, 100, 5).await.unwrap();
+
+    // An open that misses at execution (its price bound $1 under the fill)
+    // and one cancelled at its deadline
+    let (a, maxc) = open_bounds(&mut base, 0, 10 * CONTRACT, 10_000, 0).await;
+    let miss = commit_open(&mut base, &alice, 0, 10 * CONTRACT, 10_000, a - USDC - a / 100, maxc).await.unwrap();
+    let o = load_order(&mut base, miss).await;
+    set_clock(&mut base, o.target_time).await;
+    let update = qualifying_update(&mut base, &o).await;
+    let miss_i = execute_order_ix(&base, &keeper.key(), miss, &o, update, true);
+    let (r, miss_units) = simulate(&mut base.ctx, &[miss_i.clone()], &[&keeper.kp]).await;
+    r.unwrap();
+    outcome_in(&send_logs(&mut base.ctx, &[miss_i], &[&keeper.kp]).await.unwrap()).not_filled();
+    let late = commit_open(&mut base, &alice, 0, 10 * CONTRACT, 10_000, a, maxc).await.unwrap();
+    let o = load_order(&mut base, late).await;
+    set_time(&mut base, o.exec_deadline).await;
+    let cancel_i = cancel_expired_ix(&base, &keeper.key(), late, &o);
+    let (r, cancel_units) = simulate(&mut base.ctx, &[cancel_i.clone()], &[&keeper.kp]).await;
+    r.unwrap();
+    outcome_in(&send_logs(&mut base.ctx, &[cancel_i], &[&keeper.kp]).await.unwrap()).cancelled();
 
     set_time(&mut base, WEDNESDAY + 4 * HOUR).await;
     let accounts = perps_core::accounts::UpdateFunding { keeper: base.ctx.payer.pubkey(), market: base.market, pyth_price_feed: base.oracle };
@@ -910,9 +1124,20 @@ async fn trading_fits_the_compute_budget() {
     r.unwrap();
     update_funding(&mut base).await.unwrap();
 
-    let close = close_ix(&base, &bob, pb);
-    let (r, close_units) = simulate(&mut base.ctx, &[close], &[&bob.kp]).await;
+    // commit_close of bob's short, and execute_order filling it (simulated)
+    let (close_i, close_order) = commit_close_ix_for(&mut base, &bob.key(), pb, 0).await;
+    let (r, commit_close_units) = simulate(&mut base.ctx, &[close_i.clone()], &[&bob.kp]).await;
     r.unwrap();
+    send(&mut base.ctx, &[close_i], &[&bob.kp]).await.unwrap();
+    let o = load_order(&mut base, close_order).await;
+    set_clock(&mut base, o.target_time).await;
+    let update = qualifying_update(&mut base, &o).await;
+    let exec_close_i = execute_order_ix(&base, &keeper.key(), close_order, &o, update, true);
+    let (r, close_units) = simulate(&mut base.ctx, &[exec_close_i], &[&keeper.kp]).await;
+    r.unwrap();
+    let cancel_close_i = cancel_expired_ix(&base, &keeper.key(), close_order, &o);
+    set_time(&mut base, o.exec_deadline).await;
+    send(&mut base.ctx, &[cancel_close_i], &[&keeper.kp]).await.unwrap();
 
     // Stage 1 at $71: a partial slice
     set_price(&mut base, 71.0).await;
@@ -927,10 +1152,17 @@ async fn trading_fits_the_compute_budget() {
     let (r, adl_units) = simulate(&mut base.ctx, &[a], &[]).await;
     r.unwrap();
 
-    println!("open {} close {} liquidate {} update_funding {} adl {} CU", open_units, close_units, liq_units, funding_units, adl_units);
+    println!(
+        "commit_order {} execute_order open fill {} miss {} cancel_expired {} commit_close {} execute_order close fill {} liquidate {} update_funding {} adl {} CU",
+        commit_units, fill_units, miss_units, cancel_units, commit_close_units, close_units, liq_units, funding_units, adl_units
+    );
     if is_sbf() {
-        assert!(open_units < 120_000, "open_position used {} CU", open_units);
-        assert!(close_units < 150_000, "close_position used {} CU", close_units);
+        assert!(commit_units < 100_000, "commit_order used {} CU", commit_units);
+        assert!(fill_units < 150_000, "execute_order (open, filled) used {} CU", fill_units);
+        assert!(miss_units < 150_000, "execute_order (open, not filled) used {} CU", miss_units);
+        assert!(cancel_units < 60_000, "cancel_expired used {} CU", cancel_units);
+        assert!(commit_close_units < 100_000, "commit_close used {} CU", commit_close_units);
+        assert!(close_units < 150_000, "execute_order (close, filled) used {} CU", close_units);
         assert!(liq_units < 150_000, "liquidate used {} CU", liq_units);
         assert!(funding_units < 60_000, "update_funding used {} CU", funding_units);
         assert!(adl_units < 100_000, "adl used {} CU", adl_units);
@@ -968,8 +1200,9 @@ async fn lp_flows_price_at_nav_mint_and_nav_redeem() {
     let value = (shares as u128 * redeem as u128 / pl.lp_shares as u128) as u64;
     assert_eq!(lp_position(&mut base, &l2).await.requested_value, value);
     assert!(value < 1_000 * USDC);
+    // The claim pays into l2's free balance (D57 (8))
     lp_withdraw(&mut base, &l2).await.unwrap();
-    assert_eq!(token_balance(&mut base, l2.tokens).await, value);
+    assert_eq!(user(&mut base, &l2.key()).await.collateral_balance, value);
 }
 
 /// §2.5, §17.2 #16: real fees split into treasury, insurance up to its
@@ -985,11 +1218,12 @@ async fn fees_split_into_treasury_insurance_and_cash() {
     assert_eq!((pl.treasury, pl.cash), (3_750_000, LP_SEED + 23_750_000));
     assert_eq!(market(&mut base).await.insurance_fund, 10 * USDC);
     // Close fee: the 5 bps taker fee on the opened $75,000; insurance is full
+    let free = balance(&mut base, &alice).await;
     close(&mut base, &alice, p).await.unwrap();
     let pl = pool(&mut base).await;
     assert_eq!((pl.treasury, pl.cash), (7_500_000, LP_SEED + 57_500_000));
     assert_eq!(market(&mut base).await.insurance_fund, 10 * USDC);
-    assert_eq!(token_balance(&mut base, alice.tokens).await, 15_000 * USDC - 37_500_000);
+    assert_eq!(balance(&mut base, &alice).await - free, 15_000 * USDC - 37_500_000);
     // At its target there is nothing to sweep
     assert_eq!(custom_error(sweep(&mut base).await), perr(PerpsError::NothingToSweep));
     let admin = base.admin.insecure_clone();
@@ -1009,11 +1243,11 @@ async fn closes_take_a_solvency_haircut_when_gains_exceed_cash() {
     patch_pool(&mut base, |p| p.cash = 20 * USDC).await;
     set_price(&mut base, 80.0).await;
     // U = $50 > cash: the profit is paid at 20/50
-    let ix = close_ix(&base, &alice, p);
-    let ev: Vec<perps_core::events::PositionClosed> = send_events(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap();
+    let free = balance(&mut base, &alice).await;
+    let ev = close_events(&mut base, &alice, p).await;
     assert_eq!(ev.len(), 1);
     assert_eq!((ev[0].solvency_hc, ev[0].bad_debt_hc, ev[0].fee), (30 * USDC, 0, 375_000));
-    assert_eq!(token_balance(&mut base, alice.tokens).await, 150 * USDC + 20 * USDC - 375_000);
+    assert_eq!(balance(&mut base, &alice).await - free, 150 * USDC + 20 * USDC - 375_000);
     assert_eq!(pool(&mut base).await.cash, 0);
     assert_eq!(position(&mut base, p).await.realized_pnl, 20 * USDC as i64 - 375_000);
 }
@@ -1069,10 +1303,10 @@ async fn bankrupt_positions_share_one_window_cap_and_a_winner_repays_pending() {
     assert!(pl.adl_required());
 
     // Bob's $4,500 profit repays the long side's pending first
-    let ix = close_ix(&base, &bob, pb);
-    let ev: Vec<perps_core::events::PositionClosed> = send_events(&mut base.ctx, &[ix], &[&bob.kp]).await.unwrap();
+    let free = balance(&mut base, &bob).await;
+    let ev = close_events(&mut base, &bob, pb).await;
     assert_eq!((ev[0].bad_debt_hc, ev[0].solvency_hc), (pending, 0));
-    assert_eq!(token_balance(&mut base, bob.tokens).await, 2_250 * USDC + 4_500 * USDC - pending - 11_250_000);
+    assert_eq!(balance(&mut base, &bob).await - free, 2_250 * USDC + 4_500 * USDC - pending - 11_250_000);
     let pl = pool(&mut base).await;
     assert_eq!((pl.pending_bad_debt_long, pl.pending_since_long, pl.bad_debt_recovered_cum), (0, 0, pending));
     assert!(!pl.adl_required());
@@ -1114,7 +1348,9 @@ async fn drawdown_exposure_adl_stops_at_its_target() {
     let mut base = base_with(params).await;
     let admin = base.admin.insecure_clone();
     let alice = trader(&mut base, 80_000 * USDC).await;
-    let pa = open(&mut base, &alice, 0, 10_000, 10).await.unwrap(); // $750k, peak nps = 1.0
+    // $750k, peak nps = 1.0; bounds at the price (the default 1% margin
+    // bound would need more than her $80,000)
+    let pa = open_order(&mut base, &alice, 0, 10_000 * CONTRACT, 10_000, usd(75.0), 75_000 * USDC).await.unwrap();
     set_price(&mut base, 76.0).await;
     assert_eq!(custom_error(adl(&mut base, Some(&admin), &alice.key(), pa, 1, 0).await), perr(PerpsError::AdlNotRequired));
     // LPs lose $150k elsewhere: mark NAV $840k, a 16% drawdown
@@ -1347,8 +1583,7 @@ async fn a_winner_cannot_self_adl_in_the_quiet_time() {
     // is back at the top; bob's close after the quiet time repays it all
     set_time(&mut base, SUNDAY_OPEN + 300).await;
     assert_eq!(custom_error(adl(&mut base, Some(&bob.kp), &bob.key(), pb, 0, 0).await), perr(PerpsError::AdlScoreBelowFloor));
-    let ix = close_ix(&base, &bob, pb);
-    let ev: Vec<perps_core::events::PositionClosed> = send_events(&mut base.ctx, &[ix], &[&bob.kp]).await.unwrap();
+    let ev = close_events(&mut base, &bob, pb).await;
     assert_eq!(ev[0].bad_debt_hc, pending);
     assert!(!pool(&mut base).await.adl_required());
     assert_buckets(&mut base).await;
@@ -1447,18 +1682,21 @@ async fn opens_and_closes_crank_due_funding_first() {
     let mut base = base_with(neutral()).await;
     let alice = trader(&mut base, 10_000 * USDC).await;
     let bob = trader(&mut base, 10_000 * USDC).await;
+    // The open fills at its t*, DELAY after the market's last funding time
+    // (its creation): no period was due
     let pa = open(&mut base, &alice, 0, 100, 5).await.unwrap();
     let m0 = market(&mut base).await;
-    let t0 = now(&mut base).await;
-    assert_eq!(m0.last_funding_time, t0);
+    let t0 = m0.last_funding_time;
+    assert_eq!(now(&mut base).await, t0 + DELAY);
     set_time(&mut base, t0 + 5 * HOUR).await;
     set_price(&mut base, 75.0).await;
-    // Bob's open charges the 5 periods first, at the long-only rate
+    // Bob's open charges the 5 periods first, at the long-only rate, at its
+    // t* (D40)
     let pb = open(&mut base, &bob, 1, 50, 5).await.unwrap();
     let m1 = market(&mut base).await;
     let step = m1.cumulative_funding - m0.cumulative_funding;
     assert!(step > 0 && step % 5 == 0);
-    assert_eq!(m1.last_funding_time, t0 + 5 * HOUR);
+    assert_eq!(m1.last_funding_time, t0 + 5 * HOUR + DELAY);
     let b = position(&mut base, pb).await;
     assert_eq!(b.last_funding_payment, m1.cumulative_funding);
     assert_eq!(b.accrued_funding(m1.cumulative_funding), 0);
@@ -1468,13 +1706,12 @@ async fn opens_and_closes_crank_due_funding_first() {
     // them first, so it settles all 8 periods she held through
     set_time(&mut base, t0 + 8 * HOUR).await;
     set_price(&mut base, 75.0).await;
-    let tokens = token_balance(&mut base, alice.tokens).await;
-    let ix = close_ix(&base, &alice, pa);
-    let ev: Vec<perps_core::events::PositionClosed> = send_events(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap();
+    let free = balance(&mut base, &alice).await;
+    let ev = close_events(&mut base, &alice, pa).await;
     let m2 = market(&mut base).await;
     assert!(m2.cumulative_funding > m1.cumulative_funding);
-    assert_eq!(m2.last_funding_time, t0 + 8 * HOUR);
+    assert_eq!(m2.last_funding_time, t0 + 8 * HOUR + DELAY);
     assert_eq!(ev[0].funding, -(100 * (m2.cumulative_funding - m0.cumulative_funding)));
-    assert!(token_balance(&mut base, alice.tokens).await > tokens);
+    assert!(balance(&mut base, &alice).await > free);
     assert_buckets(&mut base).await;
 }

@@ -150,6 +150,17 @@ export function openSecondsBetween(schedule: number, a: number, b: number): numb
 }
 
 /**
+ * `session::open_throughout`: every second of `[a, b]`, both ends included,
+ * is in session (false when `b < a`). A delayed order fills only from an
+ * update published in the same continuous session as its target time
+ * (docs/lp-pool.md D57), so a price from after a close or across a daily
+ * break never fills it.
+ */
+export function openThroughout(schedule: number, a: number, b: number): boolean {
+  return b >= a && openSecondsBetween(schedule, a, b + 1) === b + 1 - a;
+}
+
+/**
  * Seconds since the current session opened (Sunday 18:00 or the daily 18:00
  * reopen; on the test schedule the week start or a break's end), or null if
  * the market is closed or never closes.

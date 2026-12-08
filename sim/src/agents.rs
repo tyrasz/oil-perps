@@ -318,18 +318,30 @@ impl Sim {
         (want.min(cap), want > cap)
     }
 
-    /// A house trader's `acceptable_price` (§4.4, §4.5) for opening (or
-    /// closing) a `side` position: a tolerance of 10-80 bps around the
-    /// oracle, so the skew impact of a large trade is now and then refused
-    /// (SlippageExceeded); a fifth of the time no bound (0).
-    pub fn acceptable(&mut self, side: Side, opening: bool) -> u64 {
+    /// A house trader's price tolerance on an open, in bps past the
+    /// execution price at the pinned price (D57: an open needs a bound): 10-80
+    /// bps, so the skew impact of a large trade now and then misses, and a
+    /// fifth of the time a tight 0-2 bps, so the price's few seconds to t*
+    /// decide (a price-bound miss, the keeper fee charged).
+    pub fn open_tolerance(&mut self) -> f64 {
         if self.rng.gen_bool(0.2) {
+            self.rng.gen_range(0.0..2.0)
+        } else {
+            self.rng.gen_range(10.0..80.0)
+        }
+    }
+
+    /// A house trader's `acceptable_price` for closing a `side` position: a
+    /// tolerance of 10-80 bps around the pinned price, a tight 0-2 bps now
+    /// and then, and a tenth of the time no bound (0, which a close allows).
+    pub fn close_acceptable(&mut self, side: Side) -> u64 {
+        if self.rng.gen_bool(0.1) {
             return 0;
         }
-        let tol = self.rng.gen_range(10.0..80.0) / 10_000.0;
-        let buy = (side == Side::Long) == opening;
+        let tol = if self.rng.gen_bool(0.15) { self.rng.gen_range(0.0..2.0) } else { self.rng.gen_range(10.0..80.0) } / 10_000.0;
+        // Closing a long sells
         let px = self.px as f64;
-        (if buy { px * (1.0 + tol) } else { px * (1.0 - tol) }).round() as u64
+        (if side == Side::Short { px * (1.0 + tol) } else { px * (1.0 - tol) }).round() as u64
     }
 
     fn contracts_for(&self, free: u64, fraction: f64, leverage: u32) -> u64 {
@@ -361,29 +373,30 @@ impl Sim {
     }
 
     fn largest_open(&self, i: usize, side: Side) -> Option<usize> {
-        self.ledger.open_of(i).into_iter().filter(|&p| self.ledger.positions[p].side() == side).max_by_key(|&p| self.ledger.positions[p].state.size)
+        self.ledger.closable_of(i).into_iter().filter(|&p| self.ledger.positions[p].side() == side).max_by_key(|&p| self.ledger.positions[p].state.size)
     }
 
     /// No netting in perps-core: a flat MM still holds a margined long and short.
-    /// When free collateral runs low, close offsetting long/short pairs; when
-    /// inventory is past the limit, close the heavy side, oldest first.
+    /// When free collateral runs low, commit closes of offsetting long/short
+    /// pairs; when inventory is past the limit, of the heavy side, oldest
+    /// first. The closes execute at their t* (D57), so the collateral they
+    /// free is counted as on its way, and a close-pending position is not
+    /// picked again.
     async fn mm_manage_risk(&mut self, i: usize) {
         let free = self.user_of(i).await.collateral_balance;
         let deposit = self.agents[i].deposit;
         let max_inv = (self.agents[i].s.max_inventory_contracts * CONTRACT) as i128;
-        let mut closed_any = false;
         if free < deposit / 4 {
             let mut recovered = 0u64;
             while free + recovered < deposit / 2 {
                 let (Some(l), Some(s)) = (self.largest_open(i, Side::Long), self.largest_open(i, Side::Short)) else { break };
                 let freed = self.ledger.positions[l].state.collateral + self.ledger.positions[s].state.collateral;
-                let ok_l = self.close_tracked(l, "close_position").await;
-                let ok_s = self.close_tracked(s, "close_position").await;
+                let ok_l = self.close_tracked(l, "commit_close").await;
+                let ok_s = self.close_tracked(s, "commit_close").await;
                 if !(ok_l && ok_s) {
                     break;
                 }
                 recovered += freed;
-                closed_any = true;
                 if let Some(b) = self.agents[i].mm.as_mut() {
                     b.econ.pair_closes += 1;
                 }
@@ -393,7 +406,7 @@ impl Sim {
         if net.abs() > max_inv {
             let heavy = if net > 0 { Side::Long } else { Side::Short };
             let mut excess = net.abs() - max_inv / 2;
-            for idx in self.ledger.open_of(i) {
+            for idx in self.ledger.closable_of(i) {
                 if excess <= 0 {
                     break;
                 }
@@ -401,17 +414,13 @@ impl Sim {
                     continue;
                 }
                 let size = self.ledger.positions[idx].state.size as i128;
-                if self.close_tracked(idx, "close_position").await {
+                if self.close_tracked(idx, "commit_close").await {
                     excess -= size;
-                    closed_any = true;
                     if let Some(b) = self.agents[i].mm.as_mut() {
                         b.econ.inventory_closes += 1;
                     }
                 }
             }
-        }
-        if closed_any {
-            self.redeposit(i).await;
         }
     }
 
@@ -498,7 +507,7 @@ impl Sim {
         let persona = self.agents[i].persona;
         let m = self.market().await;
         let (im, maintenance) = model::margin_ratios(&m, self.now);
-        for idx in self.ledger.open_of(i) {
+        for idx in self.ledger.closable_of(i) {
             let p = &self.ledger.positions[idx];
             let entry = p.state.entry_price as f64;
             let moved = model::sign(p.side()) as f64 * (self.px as f64 - entry) / entry;
@@ -509,10 +518,11 @@ impl Sim {
                 _ => moved >= s.take_profit || moved <= -s.stop_loss || held >= s.max_hold_ticks,
             };
             if exit {
-                // House traders bound their closes too (§4.5); a refused close waits a tick
+                // House traders bound their closes too (§4.5); a refused or
+                // missed close waits a tick
                 let (route, side) = (p.route, p.side());
-                let bound = if route == Route::House { self.acceptable(side, false) } else { 0 };
-                self.close_bounded(idx, bound, "close_position").await;
+                let bound = if route == Route::House { self.close_acceptable(side) } else { 0 };
+                self.close_bounded(idx, bound, "commit_close").await;
                 continue;
             }
             let ratio = model::margin_ratio_bps(&p.state, self.px, m.cumulative_funding);
@@ -576,7 +586,9 @@ impl Sim {
         self.manage_exits(i).await;
         let s = self.agents[i].s.clone();
         let persona = self.agents[i].persona;
-        if self.paused || self.ledger.open_of(i).len() >= s.max_positions || self.tick < self.agents[i].last_entry_tick + 3 {
+        if self.paused || self.ledger.open_of(i).len() >= s.max_positions || self.tick < self.agents[i].last_entry_tick + 3
+            || self.ledger.has_pending(crate::ledger::Who::Agent(i), perps_core::state::OrderKind::Open)
+        {
             return;
         }
         if !self.rng.gen_bool(s.activity) {
@@ -599,7 +611,7 @@ impl Sim {
                 None => return,
             },
         };
-        // A degen's first trade asks for its 15-20x; after the rejection it uses the cap
+        // A degen's first trade asks for its 15-20x; after the commit's refusal it uses the cap
         let probe = persona == Persona::Degen && !self.agents[i].probed;
         let (leverage, clamped) = if probe {
             self.agents[i].probed = true;
@@ -618,9 +630,9 @@ impl Sim {
         // degen-1 and the takers fill MM quotes; degen-2 and house traders open at the oracle
         let house = persona == Persona::House || (persona == Persona::Degen && self.agents[i].name.ends_with('2'));
         let opened = if house {
-            let label = if probe { "open_position_probe" } else { "open_position" };
-            let bound = self.acceptable(side, true);
-            self.open_house_bounded(i, side, size, leverage, bound, label).await
+            let label = if probe { "commit_order_probe" } else { "commit_order" };
+            let tol = self.open_tolerance();
+            self.open_house(i, side, size, leverage, tol, label).await.is_some()
         } else if persona == Persona::Whale {
             self.whale_entry(i, side, size, leverage).await
         } else {
@@ -754,12 +766,21 @@ impl Sim {
 
     // --- public LPs (§9, §16.7) -----------------------------------------------------------
 
-    /// The LPs' turn, in session (on a settled or paused market they wait for the unwind).
+    /// The LPs' turn, in session (on a settled or paused market they wait for
+    /// the unwind). An LP with no order pending first takes what its free
+    /// balance holds (a claim's payout, a missed deposit's refund) back to
+    /// its wallet.
     pub async fn act_lps(&mut self) {
         if !self.in_session() || self.paused || self.settled {
             return;
         }
         for l in 0..self.lps.len() {
+            if self.lps[l].persona != LpPersona::Seed && !self.ledger.any_pending(crate::ledger::Who::Lp(l)) {
+                self.lp_sweep_free(l).await;
+            }
+            if self.ledger.any_pending(crate::ledger::Who::Lp(l)) {
+                continue;
+            }
             match self.lps[l].persona {
                 LpPersona::Steady => self.lp_steady(l).await,
                 LpPersona::Gap => self.lp_gap(l).await,
@@ -785,17 +806,25 @@ impl Sim {
         *self.lps[l].tries.entry(format!("{}:{}", what, outcome)).or_default() += 1;
     }
 
+    /// What the LP can put in: its wallet and its free balance, less the keeper fee.
     async fn lp_wallet(&mut self, l: usize) -> u64 {
         let tokens = self.lps[l].lp.tokens;
-        token_balance(self.chain.base(), tokens).await
+        let wallet = token_balance(self.chain.base(), tokens).await;
+        let free = self.lp_user(l).await.collateral_balance;
+        let fee = self.market().await.keeper_fee;
+        (wallet + free).saturating_sub(fee)
     }
 
-    /// Deposit `amount` with a 0.5% slippage bound on the shares the model expects.
+    /// Commit a deposit of `amount`, `min_shares_out` 0.5% under the shares
+    /// it would mint at the pinned price now (it mints at t*'s, D57 (8)).
     pub async fn lp_deposit_bounded(&mut self, l: usize, amount: u64, label: &str) -> bool {
-        let (mut st, mut pos) = (self.st().await, self.lp_position(l).await);
-        let expect = model::lp_deposit(&mut st, &mut pos, amount, 0, &self.ov(), self.now).unwrap_or(0);
+        let st = self.st().await;
+        let expect = model::view(&st.pool, &st.m, self.px, self.now)
+            .ok()
+            .and_then(|v| if v.nav_mint > 0 { crate::pool_math::shares_for_deposit(amount, st.pool.lp_shares, v.nav_mint) } else { None })
+            .unwrap_or(0);
         let n0 = self.chain.transactions;
-        let ok = self.lp_deposit(l, amount, expect - expect / 200, label).await;
+        let ok = self.commit_lp_deposit(l, amount, expect - expect / 200, label).await.is_some();
         self.lp_tried(l, "deposit", ok, n0);
         ok
     }
@@ -808,7 +837,7 @@ impl Sim {
         let wallet = self.lp_wallet(l).await;
         if pos.shares == 0 {
             if wallet > 0 {
-                self.lp_deposit_bounded(l, wallet / 2, "lp_deposit").await;
+                self.lp_deposit_bounded(l, wallet / 2, "commit_lp_deposit").await;
             }
             return;
         }
@@ -818,7 +847,7 @@ impl Sim {
                 return;
             }
             if wallet > 20_000 * USDC && self.rng.gen_bool(0.5) {
-                self.lp_deposit_bounded(l, wallet / 4, "lp_deposit").await;
+                self.lp_deposit_bounded(l, wallet / 4, "commit_lp_deposit").await;
             } else {
                 let n0 = self.chain.transactions;
                 let landed = self.lp_request(l, pos.shares / 5, "lp_request").await;
@@ -835,12 +864,13 @@ impl Sim {
             self.lp_tried(l, "cancel", landed, n0);
         } else {
             let n0 = self.chain.transactions;
-            let landed = self.lp_withdraw(l, "lp_withdraw").await.is_some();
+            let landed = self.commit_lp_claim(l, "commit_lp_withdraw").await.is_some();
             self.lp_tried(l, "withdraw", landed, n0);
         }
     }
 
-    /// Exits timed around the weekend gap, which `W` and `Q` must refuse.
+    /// Exits timed around the weekend gap, which `W` and `Q` must refuse
+    /// (at the claim's t*, D57 (8)).
     async fn lp_gap(&mut self, l: usize) {
         let pos = self.lp_position(l).await;
         let wallet = self.lp_wallet(l).await;
@@ -852,7 +882,7 @@ impl Sim {
             // At the reopen (inside Q) and hourly otherwise, once the delay is over
             if self.now >= pos.unlock_at && (in_quiet || self.lp_paced(l)) {
                 let n0 = self.chain.transactions;
-                let landed = self.lp_withdraw(l, "lp_withdraw").await.is_some();
+                let landed = self.commit_lp_claim(l, "commit_lp_withdraw").await.is_some();
                 self.lp_tried(l, "withdraw", landed, n0);
             }
             return;
@@ -870,7 +900,7 @@ impl Sim {
         // Out: in again at the start, and in the last six hours before each weekly close
         let first = self.lps[l].last_try == 0;
         if wallet > 0 && (first || to_weekly_close <= 6 * 3_600) && self.lp_paced(l) {
-            self.lp_deposit_bounded(l, wallet * 4 / 5, "lp_deposit").await;
+            self.lp_deposit_bounded(l, wallet * 4 / 5, "commit_lp_deposit").await;
         }
     }
 
@@ -882,7 +912,7 @@ impl Sim {
         let pos = self.lp_position(l).await;
         let wallet = self.lp_wallet(l).await;
         if pos.shares == 0 && pos.deposited_cum == 0 && wallet > 0 {
-            self.lp_deposit_bounded(l, wallet, "lp_deposit").await;
+            self.lp_deposit_bounded(l, wallet, "commit_lp_deposit").await;
         } else if pos.shares > 0 && pos.pending_shares == 0 && pos.requested_at == 0 && !self.lps[l].tries.keys().any(|k| k == "request:ok") {
             let n0 = self.chain.transactions;
             let landed = self.lp_request(l, pos.shares / 2, "lp_request").await;
@@ -894,17 +924,19 @@ impl Sim {
     /// half hour before a daily break or the weekly close, and closes after
     /// the reopen, unless the keeper liquidates it first.
     async fn act_gapper(&mut self, i: usize) {
-        for idx in self.ledger.open_of(i) {
+        for idx in self.ledger.closable_of(i) {
             let opened = self.ledger.positions[idx].opened_tick;
             let carried = opened < self.last_reopen_tick;
             let close = if carried { self.rng.gen_bool(0.5) || self.tick >= self.last_reopen_tick + 6 } else { self.tick >= opened + 36 };
             if close {
-                self.close_tracked(idx, "close_position").await;
+                self.close_tracked(idx, "commit_close").await;
             }
         }
         let (weekday, secs) = schedule::eastern(self.now);
         let before_close = (1..=5).contains(&weekday) && (16 * 3_600 + 1_800..17 * 3_600).contains(&secs);
-        if self.paused || !before_close || !self.ledger.open_of(i).is_empty() || self.tick < self.agents[i].last_entry_tick + 6 {
+        if self.paused || !before_close || !self.ledger.open_of(i).is_empty() || self.tick < self.agents[i].last_entry_tick + 6
+            || self.ledger.any_pending(crate::ledger::Who::Agent(i))
+        {
             return;
         }
         let s = self.agents[i].s.clone();
@@ -915,13 +947,14 @@ impl Sim {
         if house {
             // Against the pool it sizes to its per-account headroom, as the
             // order entry shows it (D45 lowered the cap to 0.1 × capNAV, under
-            // the margin a 20x gapper can post)
+            // the margin a 20x gapper can post), its pending bounds counted
+            // (D57 (1))
             let st = self.st().await;
             let u = self.user_of(i).await;
             let p = st.pool.params;
             if let (Ok(v), true) = (model::view(&st.pool, &st.m, self.px, self.now), p.per_account_cap_bps > 0) {
                 let cap = v.cap_nav * p.per_account_cap_bps as u128 * p.k_net_bps as u128 / 100_000_000;
-                let room = cap.saturating_sub(u.house_entry_notional as u128) * 97 / 100;
+                let room = cap.saturating_sub(u.house_entry_notional as u128 + u.pending_house_notional as u128) * 97 / 100;
                 let max = (room * 1_000_000 / (self.px as u128 * 101 / 100)) as u64 / 1_000 * 1_000;
                 size = size.min(max);
             }
@@ -931,7 +964,7 @@ impl Sim {
         }
         let side = if self.rng.gen_bool(0.5) { Side::Long } else { Side::Short };
         let opened = if house {
-            self.open_house(i, side, size, leverage, "open_position").await
+            self.open_house(i, side, size, leverage, 100.0, "commit_order").await.is_some()
         } else {
             self.take_quote(i, side, size, leverage, "fill_quote").await
         };

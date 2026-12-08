@@ -13,6 +13,7 @@ mod ix;
 mod liquidator;
 mod mirror;
 mod oracle;
+mod orders;
 mod settle;
 mod state;
 #[cfg(test)]
@@ -43,9 +44,55 @@ pub struct KeeperConfig {
     /// Commodities to keep, one market each (MARKETS env, comma-separated).
     pub commodities: Vec<String>,
     pub keypair: Keypair,
+    /// Websocket endpoint (SOLANA_WS_URL): the cancel sweep subscribes to
+    /// pending orders there, to cancel at each deadline instead of at its
+    /// next period. None: polling only.
+    pub ws_url: Option<String>,
+    /// Compute-unit price bid by every transaction, micro-lamports
+    /// (KEEPER_PRIORITY_FEE; 0 = none).
+    pub priority_fee: u64,
+    /// An error is logged while the fee payer holds less (KEEPER_MIN_BALANCE_SOL).
+    pub min_balance_lamports: u64,
+}
+
+/// KEEPER_MIN_BALANCE_SOL's default: about a day of liquidation, ADL,
+/// settle and cancel fees at a moderate priority fee, as the pusher's
+/// MIN_BALANCE_SOL (docs/pusher.md#configuration). It was 0.01 SOL, which is
+/// a few hundred transactions.
+pub const DEFAULT_MIN_BALANCE_SOL: f64 = 0.5;
+
+/// `SOL` as lamports, for KEEPER_MIN_BALANCE_SOL; None if not a non-negative number.
+pub fn sol_to_lamports(sol: &str) -> Option<u64> {
+    let v: f64 = sol.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then(|| (v * 1e9).round() as u64)
 }
 
 pub const DEFAULT_MARKETS: &str = "OIL,GOLD,SILVER,NATGAS,COPPER";
+
+/// SOLANA_RPC_URL, which has no default: the keeper sends transactions (its
+/// cancel sweep is on by default), so it sends only to the cluster it is
+/// told, never to a public one by default.
+pub fn rpc_url_from(value: Option<&str>) -> Result<String, String> {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => Ok(v.to_string()),
+        _ => Err("Set SOLANA_RPC_URL to the cluster the keeper sends to (http://127.0.0.1:8899 for a local validator)".to_string()),
+    }
+}
+
+/// An RPC or websocket URL as it may be logged: scheme, host and port only.
+/// Providers commonly put the API key in the path or the query string (or
+/// credentials before the host), so none of those is ever printed.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return "(unparsable URL)".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if scheme.is_empty() || host.is_empty() {
+        return "(unparsable URL)".to_string();
+    }
+    format!("{}://{}", scheme, host)
+}
 
 /// Seconds before a session close in which the keeper sends no settle or
 /// funding crank: decided at the chain's clock, the transaction lands a slot
@@ -88,8 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     // Load configuration
-    let rpc_url = std::env::var("SOLANA_RPC_URL")
-        .unwrap_or_else(|_| "https://api.devnet.solana.com".to_string());
+    let rpc_url = rpc_url_from(std::env::var("SOLANA_RPC_URL").ok().as_deref())?;
 
     let keypair_path = std::env::var("KEEPER_KEYPAIR")
         .unwrap_or_else(|_| shellexpand::tilde("~/.config/solana/id.json").to_string());
@@ -102,12 +148,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let commodities = parse_markets(&std::env::var("MARKETS").unwrap_or_else(|_| DEFAULT_MARKETS.to_string()));
 
+    let ws_url = std::env::var("SOLANA_WS_URL").ok().filter(|s| !s.trim().is_empty());
+    let priority_fee = match std::env::var("KEEPER_PRIORITY_FEE") {
+        Ok(v) if !v.trim().is_empty() => v.trim().parse::<u64>().map_err(|_| format!("KEEPER_PRIORITY_FEE is not a whole number of micro-lamports: {}", v))?,
+        _ => 0,
+    };
+    let min_balance_lamports = match std::env::var("KEEPER_MIN_BALANCE_SOL") {
+        Ok(v) if !v.trim().is_empty() => sol_to_lamports(&v).ok_or_else(|| format!("KEEPER_MIN_BALANCE_SOL is not a number of SOL: {}", v))?,
+        _ => sol_to_lamports(&DEFAULT_MIN_BALANCE_SOL.to_string()).unwrap(),
+    };
+    let cancel_sweep = std::env::var("KEEPER_CANCEL_SWEEP").map(|v| v.trim() != "0").unwrap_or(true);
+    ix::set_priority_fee(priority_fee);
+
     info!("========================================");
     info!("   Oil Perps Keeper Bot Starting");
     info!("========================================");
-    info!("RPC URL: {}", rpc_url);
+    info!("RPC URL: {}", redact_url(&rpc_url));
     info!("Program ID: {}", perps_program_id);
     info!("Markets: {}", commodities.join(", "));
+    info!("Websocket: {}", ws_url.as_deref().map(redact_url).unwrap_or_else(|| "none (the cancel sweep polls)".to_string()));
+    info!("Priority fee: {} micro-lamports/CU; low-balance line {} SOL", priority_fee, min_balance_lamports as f64 / 1e9);
 
     let client = Arc::new(RpcClient::new_with_commitment(
         rpc_url.clone(),
@@ -121,8 +181,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let balance = client.get_balance(&keypair.pubkey())?;
     info!("Wallet balance: {} SOL", balance as f64 / 1_000_000_000.0);
 
-    if balance < 10_000_000 {
-        error!("Warning: Low SOL balance. Consider funding the keeper wallet.");
+    if balance < min_balance_lamports {
+        error!("Low SOL balance: below KEEPER_MIN_BALANCE_SOL ({} SOL). Fund the keeper wallet.", min_balance_lamports as f64 / 1e9);
     }
 
     let config = KeeperConfig {
@@ -131,6 +191,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         usdc_mint: Pubkey::from_str(&usdc_mint)?,
         commodities,
         keypair,
+        ws_url,
+        priority_fee,
+        min_balance_lamports,
     };
 
     let config = Arc::new(config);
@@ -144,6 +207,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let adl_config = config.clone();
     let pool_client = client.clone();
     let pool_config = config.clone();
+    let cancel_client = client.clone();
+    let cancel_config = config.clone();
 
     info!("Starting keeper services...");
 
@@ -165,6 +230,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         settle::run_pool_keeper(pool_client, pool_config).await;
     });
 
+    // Backstop for delayed orders: cancel what nobody can execute any more
+    // (orders.rs; the executor is backend/pusher's, D57 (7)). Off with
+    // KEEPER_CANCEL_SWEEP=0, e.g. where another process owns the cancels.
+    let cancel_handle = tokio::spawn(async move {
+        if cancel_sweep {
+            orders::run_cancel_sweep(cancel_client, cancel_config).await;
+        } else {
+            info!("Cancel sweep off (KEEPER_CANCEL_SWEEP=0)");
+            std::future::pending::<()>().await;
+        }
+    });
+
     // Run until any task exits
     tokio::select! {
         result = funding_handle => {
@@ -178,6 +255,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         result = pool_handle => {
             error!("Pool keeper exited: {:?}", result);
+        }
+        result = cancel_handle => {
+            error!("Cancel sweep exited: {:?}", result);
         }
     }
 
@@ -300,6 +380,38 @@ mod tests {
         assert_eq!(parse_secs(Some(" 5 "), 60), 5);
         assert_eq!(parse_secs(Some("0"), 60), 60);
         assert_eq!(parse_secs(Some("soon"), 60), 60);
+    }
+
+    #[test]
+    fn parses_balance_lines() {
+        assert_eq!(sol_to_lamports("0.5"), Some(500_000_000));
+        assert_eq!(sol_to_lamports(" 2 "), Some(2_000_000_000));
+        assert_eq!(sol_to_lamports(&DEFAULT_MIN_BALANCE_SOL.to_string()), Some(500_000_000));
+        assert_eq!(sol_to_lamports("-1"), None);
+        assert_eq!(sol_to_lamports("lots"), None);
+        // Raised from the 0.01 SOL the keeper warned at before
+        assert!(sol_to_lamports(&DEFAULT_MIN_BALANCE_SOL.to_string()).unwrap() > 10_000_000);
+    }
+
+    /// No default cluster: a keeper started without SOLANA_RPC_URL refuses
+    /// to start rather than send to devnet (or anywhere else) by default.
+    #[test]
+    fn the_rpc_url_is_required() {
+        assert!(rpc_url_from(None).unwrap_err().contains("SOLANA_RPC_URL"));
+        assert!(rpc_url_from(Some("  ")).is_err());
+        assert_eq!(rpc_url_from(Some(" http://127.0.0.1:8899 ")).unwrap(), "http://127.0.0.1:8899");
+    }
+
+    /// Logged URLs keep the scheme, host and port: an API key in the path,
+    /// the query or the credentials never reaches the logs.
+    #[test]
+    fn urls_are_logged_without_their_keys() {
+        assert_eq!(redact_url("https://mainnet.example-rpc.com/?api-key=SECRET"), "https://mainnet.example-rpc.com");
+        assert_eq!(redact_url("wss://x.example.pro/SECRET/"), "wss://x.example.pro");
+        assert_eq!(redact_url("https://user:SECRET@rpc.example:8443/v1#x"), "https://rpc.example:8443");
+        assert_eq!(redact_url("http://127.0.0.1:8899"), "http://127.0.0.1:8899");
+        assert_eq!(redact_url("SECRET"), "(unparsable URL)");
+        assert_eq!(redact_url("https:///SECRET"), "(unparsable URL)");
     }
 
     #[test]

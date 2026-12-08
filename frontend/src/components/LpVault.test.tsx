@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent } from '@testing-library/react';
 import { decodeLpPool, decodeMarket, lpGates, poolView, productionPoolParams, withdrawalRequest, withdrawRoom } from '../utils/pool';
 import { EMPTY_POOL_STATE, navPerShare, redeemValue } from '../utils/poolMath';
+import type { TrackedOrder } from '../stores/orderStore';
 
 const C6 = 1_000_000n;
 const WEDNESDAY = 1_794_416_400;
@@ -24,12 +25,14 @@ const lpPosition = {
   depositedCum: 10_000n * C6,
   withdrawnCum: 0n,
   claimWindowSecs: 259_200n,
+  claimNonce: 0n,
 };
 
 const deposit = vi.fn(async () => 'sig');
 const requestWithdrawal = vi.fn(async () => 'sig');
 const cancelWithdrawal = vi.fn(async () => 'sig');
 const withdraw = vi.fn(async () => 'sig');
+const cancelOrder = vi.fn(async () => 'sig');
 let state: Record<string, unknown> = {};
 
 function vaultAt(now: number, m = { ...market, lastFundingTime: BigInt(now - 60) }) {
@@ -55,6 +58,9 @@ function vaultAt(now: number, m = { ...market, lastFundingTime: BigInt(now - 60)
     requestWithdrawal,
     cancelWithdrawal,
     withdraw,
+    lpOrders: [] as TrackedOrder[],
+    claimPending: false,
+    cancelOrder,
   };
 }
 
@@ -177,4 +183,82 @@ describe('LpVault', () => {
     expect(screen.getByText(/net cap reaches this line, so with traders at the cap there is no exit room/)).toBeTruthy();
     expect(screen.queryByText(/about 20%/)).toBeNull();
   });
+
+  const lpOrder = (over: Partial<TrackedOrder> = {}): TrackedOrder => ({
+    address: 'dep1',
+    owner: 'owner',
+    market: 'market',
+    commodity: 'OIL',
+    kind: 'lpDeposit',
+    position: 'lppos',
+    nonce: '3',
+    size: 1_000n * C6,
+    acceptablePrice: 0n,
+    maxCollateral: 0n,
+    reserved: 1_000_100_000n,
+    keeperFee: 100_000n,
+    committedAt: WEDNESDAY,
+    targetTime: WEDNESDAY + 3,
+    execDeadline: WEDNESDAY + 48,
+    submittedAtMs: WEDNESDAY * 1000,
+    phase: 'committed',
+    ...over,
+  });
+
+  it('says a deposit is an order and where a refund goes', () => {
+    state = vaultAt(WEDNESDAY);
+    render(<LpVault />);
+    expect(screen.getByText(/A deposit is an order: the USDC moves into your collateral balance and is reserved with the keeper fee/)).toBeTruthy();
+    expect(screen.getByText(/If it does not fill, the reserve returns to your collateral balance/)).toBeTruthy();
+  });
+
+  it('lists the pending orders, their reserve and their outcomes, with cancel once expired', () => {
+    const s = vaultAt(WEDNESDAY);
+    state = {
+      ...s,
+      lpOrders: [
+        lpOrder({ phase: 'expired' }),
+        lpOrder({
+          address: 'dep0',
+          phase: 'resolved',
+          outcome: { outcome: 'filled', kind: 'lpDeposit', fillPrice: 0n, execPrice: 0n, publishTime: 0, keeperFee: 100_000n, refund: 0n, shares: 999_000_000n },
+        }),
+      ],
+    };
+    render(<LpVault />);
+    expect(screen.getByText('Your LP orders')).toBeTruthy();
+    expect(screen.getByText('Reserved in pending orders')).toBeTruthy();
+    expect(screen.getByText('$1,000.10')).toBeTruthy();
+    expect(screen.getByText(/Deposit: expired unexecuted/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Cancel order'));
+    expect(cancelOrder).toHaveBeenCalledWith(expect.objectContaining({ address: 'dep1' }));
+    expect(screen.getByText('Deposit: Deposit filled: 999 shares minted. Keeper fee $0.10.')).toBeTruthy();
+  });
+
+  it('disables the claim while a claim order is pending', () => {
+    const fresh = { ...lpPosition, unlockAt: BigInt(WEDNESDAY - 60), claimNonce: 4n };
+    const s = vaultAt(WEDNESDAY);
+    state = {
+      ...s,
+      lpPosition: fresh,
+      request: withdrawalRequest(s.market, pool, fresh, s.view, WEDNESDAY),
+      claimPending: true,
+      lpOrders: [lpOrder({ address: 'claim1', kind: 'lpWithdraw', size: 4_000n * C6, reserved: 100_000n })],
+    };
+    render(<LpVault />);
+    expect((screen.getByText('Claim $3,900.00') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText('Cancel request') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/A claim order is pending on this request/)).toBeTruthy();
+    expect(screen.getByText(/Claim: waiting for fill/)).toBeTruthy();
+  });
+
+  it('explains that a claim pays into the collateral balance at its fill time', () => {
+    const fresh = { ...lpPosition, unlockAt: BigInt(WEDNESDAY - 60) };
+    const s = vaultAt(WEDNESDAY);
+    state = { ...s, lpPosition: fresh, request: withdrawalRequest(s.market, pool, fresh, s.view, WEDNESDAY) };
+    render(<LpVault />);
+    expect(screen.getByText(/A claim is an order: it pays the lower of the requested value and the value at its fill time/)).toBeTruthy();
+    expect((screen.getByText('Claim $3,900.00') as HTMLButtonElement).disabled).toBe(false);
+  });
 });
+

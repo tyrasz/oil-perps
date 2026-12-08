@@ -34,6 +34,11 @@ import {
   withdrawRefusal,
   withdrawRoom,
   exitBufferBps,
+  houseWithPending,
+  oiFits,
+  poolAfterWriteOff,
+  reservedNet,
+  decodeLpPosition,
   type LpPoolAccount,
   type MarketState,
 } from './pool';
@@ -369,6 +374,7 @@ describe('LP flows', () => {
       depositedCum: 0n,
       withdrawnCum: 0n,
       claimWindowSecs: 259_200n,
+      claimNonce: 0n,
     };
     const r = withdrawalRequest(current, p, pos, v, now);
     expect(r.state).toBe('claimable');
@@ -553,5 +559,68 @@ describe('admin helpers', () => {
     // Production 4 d delay + 1 d window + 5 d margin
     expect(proposalTimelock(p, productionPoolParams())).toBe(10n * 86_400n);
     expect(proposalTimelock({ ...p, lpShares: 0n }, productionPoolParams())).toBe(0n);
+  });
+});
+
+describe('cap option A: pending orders count (docs/lp-pool.md D57 (1))', () => {
+  const p = pool(1_000_000n * C6);
+  const oracle = 75n * C6;
+  const v = poolView(p, oil, oracle, WEDNESDAY)!;
+
+  it('judges an open on the net with every pending order on its side filled', () => {
+    const h0 = openHeadroom(oil, p, v, 0n, oracle, WEDNESDAY);
+    const pending = { ...oil, pendingBuySize: 1_000n * C6, pendingLongOi: 1_000n * C6 };
+    expect(reservedNet(pending, true, v.net)).toBe(1_000n * C6);
+    expect(reservedNet(pending, false, v.net)).toBe(0n);
+    const h = openHeadroom(pending, p, v, 0n, oracle, WEDNESDAY);
+    // Longs lose the pending buys' headroom; shorts keep theirs
+    expect(h.long).toBe(h0.long - 1_000n * C6);
+    expect(h.short).toBe(h0.short);
+    expect(checkOpenCaps(pending, p, v, true, h.long, oracle, 0n, 0n, WEDNESDAY)).toBeNull();
+    expect(checkOpenCaps(pending, p, v, true, h.long + 1n, oracle, 0n, 0n, WEDNESDAY)).toBe('PoolExposureLimit');
+    expect(checkOpenCaps(pending, p, v, false, h0.short, oracle, 0n, 0n, WEDNESDAY)).toBeNull();
+    // The gross OI cap counts pending OI
+    expect(h.oiLong).toBe(h0.oiLong - 1_000n * C6);
+    const capped = { ...pending, maxOpenInterest: 1_500n * C6 };
+    expect(oiFits(capped, true, 500n * C6)).toBe(true);
+    expect(oiFits(capped, true, 500n * C6 + 1n)).toBe(false);
+    expect(oiFits(capped, false, 1_500n * C6)).toBe(true);
+  });
+
+  it("counts the account's pending bounds against the per-account cap", () => {
+    const h = openHeadroom(oil, p, v, houseWithPending(0n, 40_000n * C6), oracle, WEDNESDAY);
+    expect(h.account).toBe(v.capNav / 10n - 40_000n * C6);
+    const house = houseWithPending(50_000n * C6, 40_000n * C6);
+    expect(checkOpenCaps(oil, p, v, true, C6, oracle, house, v.capNav / 10n - house, WEDNESDAY)).toBeNull();
+    expect(checkOpenCaps(oil, p, v, true, C6, oracle, house, v.capNav / 10n - house + 1n, WEDNESDAY)).toBe('AccountExposureLimit');
+  });
+
+  it('never refuses a close that cuts the real net, and judges one that raises it on the pending closes', () => {
+    // Traders net long 100 (their counterparty the pool): closing the long cuts the net
+    const tiny = { ...pool(1_000n * C6), longEntrySum: 100n * C6 * oracle, openPositions: 1n };
+    const long100 = { ...oil, longOpenInterest: 100n * C6 };
+    const vl = poolView(tiny, long100, oracle, WEDNESDAY)!;
+    const sells = { ...long100, pendingSellSize: 1_000_000n * C6 };
+    expect(checkCloseCaps(sells, tiny, vl, true, 100n * C6, oracle, WEDNESDAY, oracle)).toBeNull();
+    // A venue leg (net 0): closing the long raises |net|; pending sells take the headroom, pending buys do not
+    const venue = { ...oil, longOpenInterest: 100n * C6, shortOpenInterest: 100n * C6 };
+    const both = { ...pool(1_000n * C6), longEntrySum: 100n * C6 * oracle, shortEntrySum: 100n * C6 * oracle, openPositions: 2n };
+    const vv = poolView(both, venue, oracle, WEDNESDAY)!;
+    expect(checkCloseCaps(venue, both, vv, true, 5n * C6, oracle, WEDNESDAY, oracle)).toBeNull();
+    expect(checkCloseCaps({ ...venue, pendingSellSize: 3n * C6 }, both, vv, true, 5n * C6, oracle, WEDNESDAY, oracle)).toBe('PoolExposureLimit');
+    expect(checkCloseCaps({ ...venue, pendingBuySize: 3n * C6 }, both, vv, true, 5n * C6, oracle, WEDNESDAY, oracle)).toBeNull();
+  });
+
+  it('writes off the bad debt due before the freeze reads it, as every commit does', () => {
+    const debt = { ...p, pendingBadDebtLong: 5n, pendingSinceLong: BigInt(WEDNESDAY - 3_600), pendingBadDebtShort: 7n, pendingSinceShort: BigInt(WEDNESDAY - 3 * 86_400) };
+    const after = poolAfterWriteOff(oil, debt, WEDNESDAY);
+    expect([after.pendingBadDebtLong, after.pendingBadDebtShort, after.pendingSinceShort]).toEqual([5n, 0n, 0n]);
+    expect(poolAfterWriteOff(oil, p, WEDNESDAY)).toBe(p);
+  });
+
+  it('decodes the order fields of Market and LpPosition', () => {
+    expect(decodeMarket({ pendingOracleAt: 123 }).pendingOracleAt).toBe(123n);
+    expect(decodeMarket({}).pendingOracleAt).toBe(0n);
+    expect(decodeLpPosition({ claimNonce: { toString: () => '9' } }).claimNonce).toBe(9n);
   });
 });

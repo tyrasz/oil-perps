@@ -1,7 +1,8 @@
 import { useState, useCallback, useEffect, useMemo } from 'react';
 import { useWallet } from '@solana/wallet-adapter-react';
 import { useMarketStore } from '../stores/marketStore';
-import { useTrading } from '../hooks/useTrading';
+import { useOrderStore } from '../stores/orderStore';
+import { COMMIT_SLACK_SECS, useTrading } from '../hooks/useTrading';
 import { usePositions } from '../hooks/usePositions';
 import { useOnChainMarket } from '../hooks/useOnChainMarket';
 import type { OrderSide } from '../types';
@@ -14,39 +15,54 @@ import {
   closeFee,
   fromUnits,
   houseQuote,
+  houseWithPending,
   marginRatios,
+  oiFits,
   openHeadroom,
   poolView,
   toUnits,
 } from '../utils/pool';
+import {
+  clockTime,
+  defaultMaxCollateral,
+  execDeadline,
+  marginTime,
+  minDelay,
+  openReserve,
+  publishWindow,
+  withinBand,
+  worstFillPrice,
+} from '../utils/orders';
+import { isOpen } from '../utils/session';
 import { explainProgramError } from '../utils/errors';
 import { DEFAULT_SLIPPAGE_BPS } from '../config/program';
 import { useMarketSession } from '../hooks/useMarketSession';
 import { SessionNotice } from './SessionNotice';
+import { OrderStatus } from './OrderStatus';
 
 // Maximum position size in USD value (per position)
 const MAX_POSITION_VALUE = 100_000; // $100k max per position
 const SLIPPAGE_OPTIONS_BPS = [10, DEFAULT_SLIPPAGE_BPS, 100];
 const fmtUsd = (x: number) => x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/**
+ * Opens against the house are delayed orders (docs/lp-pool.md D57): the
+ * trade is committed now and fills a few seconds later, when a keeper
+ * executes it at the first price published at or after its fill time t*.
+ * The summary shows what the commit reserves (the max collateral, the open
+ * fee at the worst price and the keeper fee) and the order's progress to
+ * Filled or Not filled. Limit orders are not offered.
+ */
 export function OrderEntry() {
   const { connected, publicKey } = useWallet();
+  const { selectedCommodity, markets, selectedLeverage, setSelectedLeverage } = useMarketStore();
   const {
-    selectedCommodity,
-    markets,
-    selectedLeverage,
-    orderType,
-    setSelectedLeverage,
-    setOrderType
-  } = useMarketStore();
-  const {
-    openPosition,
+    commitOpen,
+    cancelOrder,
     checkMarketExists,
     isLoading: isTradingLoading,
     error: tradingError,
     clearError,
-    getExplorerUrl,
-    lastTxSignature
   } = useTrading();
   const { userAccount } = usePositions();
   const { marketData: onChainMarket } = useOnChainMarket();
@@ -61,8 +77,10 @@ export function OrderEntry() {
 
   const [side, setSide] = useState<OrderSide>('long');
   const [size, setSize] = useState('');
-  const [price, setPrice] = useState('');
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  // The order this form committed last, followed until its outcome
+  const [orderAddress, setOrderAddress] = useState<string | null>(null);
+  const order = useOrderStore((s) => (orderAddress ? s.orders[orderAddress] : undefined));
+  const dismiss = useOrderStore((s) => s.dismiss);
   // Answer is tagged with its commodity; an answer for another commodity reads as unknown
   const [marketCheck, setMarketCheck] = useState<{ id: string; exists: boolean } | null>(null);
   const marketExists = marketCheck?.id === selectedCommodity.id ? marketCheck.exists : null;
@@ -85,15 +103,14 @@ export function OrderEntry() {
 
   const calculateMargin = useCallback(() => {
     if (!size || !market) return 0;
-    const sizeNum = parseFloat(size);
-    const priceNum = orderType === 'market' ? market.price : parseFloat(price) || market.price;
-    const notional = sizeNum * priceNum;
-    return notional / leverage;
-  }, [size, price, market, leverage, orderType]);
+    return (parseFloat(size) * market.price) / leverage;
+  }, [size, market, leverage]);
 
-  // The house quote (docs/lp-pool.md §4.4): skew-impact execution price,
-  // margin and open fee, from the market and pool accounts and the latest
-  // price; plus how much the pool's caps still allow (§3).
+  // The commit's numbers (docs/lp-pool.md §4.4, D57): the house quote at the
+  // latest price with the margin in force at the estimated fill time, the
+  // worst price and the max collateral that bound the fill, what the commit
+  // reserves, and how much the pool's caps still allow, on the worst case of
+  // the pending orders (cap option A, D57 (1)).
   const nowSecs = Math.floor(Date.now() / 1000);
   const house = useMemo(() => {
     const sizeNum = parseFloat(size) || 0;
@@ -102,62 +119,79 @@ export function OrderEntry() {
     const oracle = toUnits(market.price);
     const v = poolView(pool, m, oracle, nowSecs);
     if (!v) return null;
-    const houseNotional = toUnits(userAccount?.houseEntryNotional ?? 0);
-    const headroom = openHeadroom(m, pool, v, houseNotional, oracle, nowSecs);
-    if (sizeNum <= 0) return { headroom, quote: null, capError: null };
+    const houseNotional = houseWithPending(toUnits(userAccount?.houseEntryNotional ?? 0), toUnits(userAccount?.pendingHouseNotional ?? 0));
+    const headroom = openHeadroom(m, pool, v, houseNotional, oracle, nowSecs, { execAtMark: true });
+    // The fill time if committed now: the pinned feed is not read here, so
+    // the clock term only (the program takes the later of the two)
+    const tStar = nowSecs + minDelay(m);
+    const deadline = execDeadline(tStar, publishWindow(m));
+    const tStarOpen = isOpen(m.sessionSchedule, tStar + COMMIT_SLACK_SECS);
+    if (sizeNum <= 0) return { headroom, quote: null, capError: null, tStar, tStarOpen, paused: m.isPaused };
+    const isLong = side === 'long';
     const sizeUnits = toUnits(sizeNum);
-    const q = houseQuote(m, pool, side === 'long', sizeUnits, BigInt(Math.round(leverage * 1_000)), oracle, nowSecs);
-    if (!q.ok) return { headroom, quote: null, capError: q.error };
-    const capError = checkOpenCaps(m, pool, v, side === 'long', sizeUnits, oracle, houseNotional, q.value.notional, nowSecs);
-    const [, mmr] = marginRatios(m, nowSecs);
+    const lev = BigInt(Math.round(leverage * 1_000));
+    const q = houseQuote(m, pool, isLong, sizeUnits, lev, oracle, marginTime(m, tStar, deadline));
+    if (!q.ok) return { headroom, quote: null, capError: q.error, tStar, tStarOpen, paused: m.isPaused };
+    const acceptable = acceptablePrice(isLong, q.value.exec, slippageBps);
+    const maxCollateral = defaultMaxCollateral(m, pool, sizeUnits, lev, worstFillPrice(isLong, q.value.exec, acceptable, slippageBps), tStar, deadline);
+    const reserve = maxCollateral === null ? null : openReserve(m, pool.params.openFeeBps, isLong, sizeUnits, lev, acceptable, maxCollateral);
+    let capError: string | null = null;
+    if (!oiFits(m, isLong, sizeUnits)) capError = 'OpenInterestCapExceeded';
+    else if (!withinBand(isLong, acceptable, oracle)) capError = 'SlippageExceeded';
+    else if (reserve === null) capError = 'ExcessiveLeverage';
+    // Commit's rule: at the pinned price, the opened notional bounded by the order's bound
+    else capError = checkOpenCaps(m, pool, v, isLong, sizeUnits, oracle, houseNotional, reserve.bound, nowSecs, oracle);
+    const [, mmr] = marginRatios(m, tStar);
     return {
       headroom,
       capError,
+      tStar,
+      tStarOpen,
+      paused: m.isPaused,
       quote: {
         ...q.value,
         execUsd: fromUnits(q.value.exec),
         marginUsd: fromUnits(q.value.margin),
-        feeUsd: fromUnits(q.value.fee),
         closeFeeUsd: fromUnits(closeFee(sizeUnits, q.value.exec, m.takerFee)),
         liqPrice: liquidationPrice(
-          { isLong: side === 'long', size: sizeNum, collateral: fromUnits(q.value.margin), entryPrice: fromUnits(q.value.exec) },
+          { isLong, size: sizeNum, collateral: fromUnits(q.value.margin), entryPrice: fromUnits(q.value.exec) },
           Number(mmr)
         ),
-        acceptable: acceptablePrice(side === 'long', q.value.exec, slippageBps),
+        acceptable,
+        maxCollateral,
+        reserve,
       },
     };
     // nowSecs changes every render; the quote only needs refreshing with its inputs
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [poolData, market?.price, size, side, leverage, slippageBps, userAccount?.houseEntryNotional]);
+  }, [poolData, market?.price, size, side, leverage, slippageBps, userAccount?.houseEntryNotional, userAccount?.pendingHouseNotional]);
   const quote = house?.quote ?? null;
+  const paused = !!house?.paused || !!onChainMarket?.isPaused;
+  const fillTimeClosed = house ? !house.tStarOpen : false;
 
   const handleSubmit = async () => {
     if (!connected || !publicKey || !size) return;
-
-    // Clear previous messages
     clearError();
-    setSuccessMessage(null);
-
+    if (order?.phase === 'resolved') dismiss(order.address);
+    setOrderAddress(null);
     try {
-      // Bounded at the quoted execution price, `slippageBps` worse
-      await openPosition(side, parseFloat(size), leverage, { acceptablePrice: quote?.acceptable, slippageBps });
-
-      // Reset form on success
+      // Bounded at the quoted execution price, `slippageBps` worse, with the max collateral shown
+      const { order: committed } = await commitOpen(side, parseFloat(size), leverage, {
+        acceptablePrice: quote?.acceptable,
+        maxCollateral: quote?.maxCollateral ?? undefined,
+        slippageBps,
+      });
+      setOrderAddress(committed.address);
       setSize('');
-      setPrice('');
-      setSuccessMessage(`Position opened! View on explorer`);
-
-      // Auto-clear success message after 10 seconds
-      setTimeout(() => setSuccessMessage(null), 10000);
     } catch (error) {
       console.error('Failed to submit order:', error);
       // Error is already set in useTrading hook
     }
   };
 
-  // Collateral the open moves out of the free balance: margin plus the open fee
-  const margin = quote ? quote.marginUsd + quote.feeUsd : calculateMargin();
-  const insufficientMargin = margin > 0 && margin > availableCollateral;
+  // What the commit moves out of the free balance: max collateral, open fee at the bound, keeper fee
+  const reservedUsd = quote?.reserve ? fromUnits(quote.reserve.reserved) : calculateMargin();
+  const insufficientMargin = reservedUsd > 0 && reservedUsd > availableCollateral;
   const liqPrice = quote
     ? quote.liqPrice
     : market
@@ -195,21 +229,13 @@ export function OrderEntry() {
       };
     }
 
-    // Check if would exceed max open interest (from on-chain); the cap is in
-    // contracts per side (docs/lp-pool.md D6)
-    if (onChainMarket && sizeNum > 0) {
-      const currentOI = side === 'long'
-        ? onChainMarket.longOpenInterest
-        : onChainMarket.shortOpenInterest;
-      const maxOI = onChainMarket.maxOpenInterest;
-
-      if (currentOI + sizeNum > maxOI && maxOI > 0) {
-        const available = Math.max(0, maxOI - currentOI);
-        return {
-          valid: false,
-          error: `Exceeds max open interest. Available: ${available.toLocaleString()} ${selectedCommodity.contractUnit}s`,
-        };
-      }
+    // The gross OI cap counts what pending orders reserved (contracts per side, D6, D57 (1))
+    if (sizeNum > 0 && house?.capError === 'OpenInterestCapExceeded') {
+      const available = fromUnits(side === 'long' ? house.headroom.oiLong : house.headroom.oiShort);
+      return {
+        valid: false,
+        error: `Exceeds max open interest. Available: ${available.toLocaleString()} ${selectedCommodity.contractUnit}s`,
+      };
     }
 
     // The pool's caps on house opens (net, weekend, per account) and freezes
@@ -226,7 +252,7 @@ export function OrderEntry() {
     }
 
     return { valid: true, error: null };
-  }, [size, market, selectedCommodity, leverage, side, onChainMarket, maxLev, house?.capError]);
+  }, [size, market, selectedCommodity, leverage, side, maxLev, house?.capError, house?.headroom]);
 
   const formatPrice = (value: number) => value.toFixed(selectedCommodity.decimals);
 
@@ -247,21 +273,6 @@ export function OrderEntry() {
         </button>
       </div>
 
-      <div className="order-type-tabs">
-        <button
-          className={`type-tab ${orderType === 'market' ? 'active' : ''}`}
-          onClick={() => setOrderType('market')}
-        >
-          Market
-        </button>
-        <button
-          className={`type-tab ${orderType === 'limit' ? 'active' : ''}`}
-          onClick={() => setOrderType('limit')}
-        >
-          Limit
-        </button>
-      </div>
-
       <div className="form-group">
         <label>Size ({selectedCommodity.contractUnit}s)</label>
         <input
@@ -273,20 +284,6 @@ export function OrderEntry() {
           step={selectedCommodity.minTradeSize}
         />
       </div>
-
-      {orderType === 'limit' && (
-        <div className="form-group">
-          <label>Price (USD)</label>
-          <input
-            type="number"
-            value={price}
-            onChange={(e) => setPrice(e.target.value)}
-            placeholder={market?.price.toFixed(selectedCommodity.decimals) || '0.00'}
-            min="0"
-            step={selectedCommodity.tickSize}
-          />
-        </div>
-      )}
 
       <div className="form-group">
         <label>Leverage</label>
@@ -305,9 +302,9 @@ export function OrderEntry() {
 
       <div className="order-summary">
         <div className="summary-row">
-          <span title="Execution price against the LP pool, including skew impact">Exec Price</span>
+          <span title="Execution price against the LP pool at the latest price, including skew impact; the order fills at the first price published at or after its fill time">Est. Exec Price</span>
           <span>
-            ${quote ? formatPrice(quote.execUsd) : orderType === 'market' ? formatPrice(market?.price || 0) : price || formatPrice(market?.price || 0)}
+            ${quote ? formatPrice(quote.execUsd) : formatPrice(market?.price || 0)}
             {quote && quote.impactBps !== 0 && (
               <span className={quote.impactBps > 0 === (side === 'long') ? 'text-red' : 'text-green'}>
                 {' '}({quote.impactBps > 0 ? '+' : ''}{quote.impactBps.toFixed(2)} bps impact)
@@ -330,16 +327,34 @@ export function OrderEntry() {
             ))}
           </span>
         </div>
+        {quote && (
+          <>
+            <div className="summary-row">
+              <span title="The order is not filled if the execution price at its fill time is worse than this; the keeper fee is then charged">Worst Price</span>
+              <span>${formatPrice(fromUnits(quote.acceptable))}</span>
+            </div>
+            <div className="summary-row">
+              <span title="The most margin the order posts at its fill price; covers every fill up to the worst price, whatever the skew">Max Collateral</span>
+              <span>{quote.maxCollateral !== null ? `$${fmtUsd(fromUnits(quote.maxCollateral))}` : '-'}</span>
+            </div>
+          </>
+        )}
         <div className="summary-row">
           <span>Available Collateral</span>
           <span>${availableCollateral.toFixed(2)}</span>
         </div>
         <div className="summary-row">
-          <span title="Margin posted to the position plus the open fee">Margin Required</span>
+          <span title="Moved from your free balance into the order's reserve now: max collateral, the open fee at the worst price and the keeper fee. What the fill does not use comes back.">Reserved Now</span>
           <span className={insufficientMargin ? 'text-red' : ''}>
-            ${margin.toFixed(2)}
+            ${reservedUsd.toFixed(2)}
           </span>
         </div>
+        {quote && (
+          <div className="summary-row">
+            <span title="Margin posted at the estimated execution price">Est. Margin</span>
+            <span>${quote.marginUsd.toFixed(2)}</span>
+          </div>
+        )}
         <div className="summary-row">
           <span title="Liquidation compares equity with the maintenance margin on mark notional">Est. Liq. Price</span>
           <span className={side === 'long' ? 'text-red' : 'text-green'}>
@@ -349,8 +364,12 @@ export function OrderEntry() {
         {quote ? (
           <>
             <div className="summary-row">
-              <span>Open Fee</span>
-              <span>${quote.feeUsd.toFixed(4)}</span>
+              <span title="Open fee reserved at the worst price; charged on the filled notional">Open Fee (max)</span>
+              <span>${quote.reserve ? fromUnits(quote.reserve.openFee).toFixed(4) : '-'}</span>
+            </div>
+            <div className="summary-row">
+              <span title="Paid to the keeper that executes the order: on a fill, or when it misses its own worst price or max collateral; never when others or the market caused the miss">Keeper Fee</span>
+              <span>${quote.reserve ? fromUnits(quote.reserve.keeperFee).toFixed(2) : '-'}</span>
             </div>
             <div className="summary-row">
               <span title="Charged on close, on the opened notional">Close Fee</span>
@@ -360,11 +379,17 @@ export function OrderEntry() {
         ) : (
           <div className="summary-row">
             <span>Trading Fee</span>
-            <span>${(margin * leverage * 0.0005).toFixed(4)}</span>
+            <span>${(calculateMargin() * leverage * 0.0005).toFixed(4)}</span>
           </div>
         )}
         {house && (
-          <div className="summary-row" title="How much more the LP pool can take on this side before its caps bind">
+          <div className="summary-row" title="The order fills at the first price published at or after this time; a keeper executes it">
+            <span>Expected Fill</span>
+            <span>~{clockTime(house.tStar)}</span>
+          </div>
+        )}
+        {house && (
+          <div className="summary-row" title="How much more the LP pool can take on this side before its caps bind, counting pending orders">
             <span>Pool Headroom ({side === 'long' ? 'long' : 'short'})</span>
             <span>
               {house.headroom.frozen && house.headroom.frozen !== 'PoolHasNoLps' && (side === 'long' ? house.headroom.long : house.headroom.short) === 0n
@@ -375,7 +400,7 @@ export function OrderEntry() {
           </div>
         )}
         {house?.headroom.account != null && (
-          <div className="summary-row" title="Per-account cap on notional traded against the pool">
+          <div className="summary-row" title="Per-account cap on notional traded against the pool, counting pending orders">
             <span>Your Headroom</span>
             <span>${fmtUsd(fromUnits(house.headroom.account))}</span>
           </div>
@@ -397,6 +422,11 @@ export function OrderEntry() {
         </div>
       )}
 
+      {paused && <div className="warning-message">{explainProgramError('MarketPaused')}</div>}
+      {!paused && canOpen && fillTimeClosed && (
+        <div className="warning-message">The market closes before this order's fill time: it could not fill. Try after the market reopens.</div>
+      )}
+
       {/* Position size validation error */}
       {!sizeValidation.valid && sizeValidation.error && (
         <div className="warning-message">
@@ -407,7 +437,7 @@ export function OrderEntry() {
       {/* Insufficient margin warning */}
       {insufficientMargin && sizeValidation.valid && (
         <div className="warning-message">
-          Insufficient collateral. Deposit ${(margin - availableCollateral).toFixed(2)} more or reduce position size.
+          Insufficient collateral: this order reserves ${reservedUsd.toFixed(2)}. Deposit ${(reservedUsd - availableCollateral).toFixed(2)} more or reduce position size.
         </div>
       )}
 
@@ -418,24 +448,26 @@ export function OrderEntry() {
         </div>
       )}
 
-      {/* Success message */}
-      {successMessage && lastTxSignature && (
-        <div className="success-message">
-          {successMessage}{' '}
-          <a
-            href={getExplorerUrl(lastTxSignature)}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            View tx
-          </a>
-        </div>
+      {/* The committed order, until its outcome */}
+      {order && (
+        <OrderStatus
+          order={order}
+          onCancel={(o) => cancelOrder(o).catch(() => {})}
+          onDismiss={(o) => {
+            dismiss(o.address);
+            setOrderAddress(null);
+          }}
+          cancelling={isTradingLoading}
+        />
       )}
 
       <button
         className={`submit-btn ${side}`}
         onClick={handleSubmit}
-        disabled={!connected || !size || isTradingLoading || insufficientMargin || marketExists === false || !sizeValidation.valid || !canOpen || (marketExists === true && !onChainMarket)}
+        disabled={
+          !connected || !size || isTradingLoading || insufficientMargin || marketExists === false || !sizeValidation.valid ||
+          !canOpen || paused || fillTimeClosed || (marketExists === true && !onChainMarket)
+        }
       >
         {!connected
           ? 'Connect Wallet'
@@ -443,6 +475,8 @@ export function OrderEntry() {
           ? 'Market Closed'
           : session.state === 'settled'
           ? 'Market Settled'
+          : paused
+          ? 'Market Paused'
           : marketExists === false
           ? 'Market Not Initialized'
           : isTradingLoading

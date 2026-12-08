@@ -5,6 +5,8 @@ import { adlRequired, drawdownNow, fromUnits, isSettled, toUnits, depositShares,
 import { redeemValue, unvested } from '../utils/poolMath';
 import { explainProgramError, type ErrorContext } from '../utils/errors';
 import { formatDuration } from '../utils/session';
+import { OrderStatus } from './OrderStatus';
+import { useOrderStore } from '../stores/orderStore';
 
 const usd = (x: bigint) =>
   `$${fromUnits(x).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -30,7 +32,11 @@ export function LpVault() {
     requestWithdrawal,
     cancelWithdrawal,
     withdraw,
+    lpOrders = [],
+    claimPending = false,
+    cancelOrder,
   } = useVault();
+  const dismiss = useOrderStore((st) => st.dismiss);
   const selectedCommodity = useMarketStore((s) => s.selectedCommodity);
   const [amount, setAmount] = useState('');
   const [action, setAction] = useState<'deposit' | 'withdraw'>('deposit');
@@ -124,6 +130,10 @@ export function LpVault() {
       ? explainProgramError(refusal.error, { action: 'lpWithdraw' })
       : null;
   const flowGates = action === 'deposit' ? gates?.deposit ?? [] : gates?.request ?? [];
+  // Deposits and claims are orders (D57 (8)); the seed deposit stays immediate
+  const seed = pool.lpShares === 0n;
+  const liveLp = lpOrders.filter((o) => o.phase !== 'resolved' && o.phase !== 'failed');
+  const reservedLp = liveLp.reduce((sum, o) => sum + o.reserved, 0n);
 
   return (
     <div className="lp-vault">
@@ -160,6 +170,12 @@ export function LpVault() {
           <span className="stat-label" title="Per-share NAV against its 7-day peak">Drawdown</span>
           <span className="stat-value">{bps(dd)}</span>
         </div>
+        {reservedLp > 0n && (
+          <div className="vault-stat">
+            <span className="stat-label" title="Your collateral held by pending deposit and claim orders until their outcome">Reserved in pending orders</span>
+            <span className="stat-value">{usd(reservedLp)}</span>
+          </div>
+        )}
         {adlRequired(pool) && (
           <div className="vault-stat">
             <span className="stat-label">Pending Bad Debt</span>
@@ -233,19 +249,43 @@ export function LpVault() {
                 </div>
               ))}
             {refusalText && <div className="cooldown-notice">{refusalText}</div>}
+            {claimPending && (
+              <div className="info-notice">A claim order is pending on this request: it pays when a keeper executes it, or the request stays if it does not fill.</div>
+            )}
+            {request.state === 'claimable' && !claimPending && !settled && (
+              <div className="info-notice">
+                A claim is an order: it pays the lower of the requested value and the value at its fill time, a few seconds after you submit,
+                into your collateral balance (withdraw it from the Collateral panel). The payout shown is an estimate.
+              </div>
+            )}
             <div className="request-actions">
               {request.state === 'claimable' && (
-                <button className="submit-btn withdraw" onClick={() => withdraw().catch(() => {})} disabled={isLoading}>
+                <button className="submit-btn withdraw" onClick={() => withdraw().catch(() => {})} disabled={isLoading || claimPending}>
                   Claim {usd(request.payout)}
                 </button>
               )}
-              <button className="request-btn" onClick={() => cancelWithdrawal().catch(() => {})} disabled={isLoading}>
+              <button className="request-btn" onClick={() => cancelWithdrawal().catch(() => {})} disabled={isLoading || claimPending}>
                 Cancel request
               </button>
             </div>
           </div>
         )}
       </div>
+
+      {lpOrders.length > 0 && (
+        <div className="lp-orders">
+          <h4>Your LP orders</h4>
+          {lpOrders.map((o) => (
+            <OrderStatus
+              key={o.address}
+              order={o}
+              onCancel={cancelOrder ? (x) => cancelOrder(x).catch(() => {}) : undefined}
+              onDismiss={(x) => dismiss(x.address)}
+              cancelling={isLoading}
+            />
+          ))}
+        </div>
+      )}
 
       <div className="vault-divider" />
 
@@ -296,7 +336,14 @@ export function LpVault() {
                 {m}
               </div>
             ))}
-          {gates?.needsFundingCrank && (
+          {action === 'deposit' && !seed && (
+            <div className="info-notice">
+              A deposit is an order: the USDC moves into your collateral balance and is reserved with the keeper fee
+              {market.keeperFee > 0n ? ` (${usd(market.keeperFee)})` : ''}, and shares are minted at the pool's value at its fill time,
+              a few seconds after you submit. If it does not fill, the reserve returns to your collateral balance.
+            </div>
+          )}
+          {gates?.needsFundingCrank && (action === 'withdraw' || seed) && (
             <div className="info-notice">Funding is due: it will be cranked first, in its own transaction (one extra signature).</div>
           )}
           {action === 'withdraw' && hasRequest && (

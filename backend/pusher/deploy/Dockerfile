@@ -4,6 +4,8 @@
 #   docker run --env-file pusher.env -v /etc/oil-perps/pusher-key.json:/run/secrets/pusher-key.json:ro \
 #     -p 127.0.0.1:9464:9464 oil-perps-pusher                  # the pusher
 #   docker run --env-file monitor.env oil-perps-pusher src/monitor.ts   # the monitor
+#   docker run --env-file executor.env -v /etc/oil-perps/executor-key.json:/run/secrets/executor-key.json:ro \
+#     -e EXECUTOR_KEYPAIR=/run/secrets/executor-key.json oil-perps-pusher src/executor.ts   # the executor
 FROM node:22-bookworm-slim
 ENV NODE_ENV=production NODE_OPTIONS=--no-warnings
 WORKDIR /app
@@ -18,6 +20,6 @@ COPY backend/pusher/src backend/pusher/src
 WORKDIR /app/backend/pusher
 USER node
 ENV PUSHER_KEYPAIR=/run/secrets/pusher-key.json METRICS_HOST=0.0.0.0
-EXPOSE 9464 9465
+EXPOSE 9464 9465 9466
 ENTRYPOINT ["node", "--import", "tsx"]
 CMD ["src/main.ts"]

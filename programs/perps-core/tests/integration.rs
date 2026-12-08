@@ -4,21 +4,21 @@
 
 use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
 use perps_core::errors::PerpsError;
-use perps_core::instructions::{InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams};
+use perps_core::instructions::{CommitCloseParams, CommitOrderParams, InitializeMarketParams, MarketConfigParams, ProtocolRolesParams};
 use perps_core::session::SCHEDULE_CME_GLOBEX;
-use perps_core::state::{LpPool, Market, PoolParams, Position, PositionStatus, UserAccount};
-use perps_core::pyth_receiver::{set_publish_times, PriceUpdateV2View};
+use perps_core::state::{LpPool, Market, PendingOrder, PoolParams, Position, PositionStatus, UserAccount};
+use perps_core::pyth_receiver::{parse_price_update_v2, set_publish_times, set_publish_window, PriceUpdateV2View};
 use solana_program_test::{processor, BanksClientError, ProgramTest, ProgramTestContext};
 use solana_sdk::{
     account::{Account, AccountSharedData},
     bpf_loader_upgradeable::{self, UpgradeableLoaderState},
     clock::Clock,
-    instruction::{Instruction, InstructionError},
+    instruction::Instruction,
     program_pack::Pack,
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     system_instruction, system_program, sysvar,
-    transaction::{Transaction, TransactionError},
+    transaction::Transaction,
 };
 
 #[allow(dead_code)]
@@ -173,12 +173,15 @@ fn code(e: PerpsError) -> u32 {
     e.into()
 }
 
-fn custom_error(result: Result<(), BanksClientError>) -> u32 {
-    match result.expect_err("transaction should fail").unwrap() {
-        TransactionError::InstructionError(_, InstructionError::Custom(c)) => c,
-        other => panic!("unexpected error: {:?}", other),
-    }
+/// A refused transaction's, or a refused order's, reason code
+/// (`support::custom_error`).
+fn custom_error<E: support::ReasonCode>(result: Result<(), E>) -> u32 {
+    support::custom_error(result)
 }
+
+/// The markets' default min_delay_secs (D57 (3)): an order's t* is this
+/// long after its commit when the pinned feed is not ahead of the clock.
+const DELAY: i64 = 3;
 
 fn config_pda() -> Pubkey {
     Pubkey::find_program_address(&[b"config"], &perps_core::ID).0
@@ -481,52 +484,156 @@ impl Env {
         self.exec(accounts, perps_core::instruction::WithdrawCollateral { amount }, &[&owner]).await
     }
 
-    async fn open(&mut self, commodity: &str, side: u8, contracts: u64, leverage_x: u32) -> Result<Pubkey, BanksClientError> {
+    async fn try_load<T: AccountDeserialize>(&mut self, address: Pubkey) -> Option<T> {
+        let acct = self.ctx.banks_client.get_account(address).await.unwrap()?;
+        T::try_deserialize(&mut acct.data.as_slice()).ok()
+    }
+
+    /// alice's next order nonce in `commodity`'s market.
+    async fn next_nonce(&mut self, commodity: &str) -> u64 {
+        let user = user_account(&self.alice.keypair.pubkey(), &self.keys(commodity).market);
+        self.try_load::<UserAccount>(user).await.map(|u| u.order_nonce).unwrap_or(0) + 1
+    }
+
+    /// Put `o`'s qualifying update in place: the market's pinned feed
+    /// restamped to `(t* − 1, t*)` at its price (these markets' oracle
+    /// program is not a Pyth Receiver, so only the pinned account counts),
+    /// with the clock at t*.
+    async fn qualify(&mut self, commodity: &str, o: &PendingOrder) {
+        let mut clock: Clock = self.ctx.banks_client.get_sysvar().await.unwrap();
+        clock.unix_timestamp = o.target_time;
+        self.ctx.set_sysvar(&clock);
+        let oracle = self.keys(commodity).oracle;
+        let mut acct = self.ctx.banks_client.get_account(oracle).await.unwrap().unwrap();
+        set_publish_window(&mut acct.data, o.target_time - 1, o.target_time);
+        self.ctx.set_account(&oracle, &AccountSharedData::from(acct));
+    }
+
+    /// execute_order of alice's `order` by alice (so no keeper fee), with
+    /// `referrer_user` in its last slot (None: the program id).
+    async fn execute(&mut self, commodity: &str, order: Pubkey, referrer_user: Option<Pubkey>) -> Result<support::Outcome, BanksClientError> {
         let owner = self.alice.keypair.insecure_clone();
         let k = *self.keys(commodity);
-        let index = self.market(commodity).await.total_positions;
-        let (position, _) = Pubkey::find_program_address(
-            &[b"position", owner.pubkey().as_ref(), k.market.as_ref(), &index.to_le_bytes()],
-            &perps_core::ID,
-        );
-        let accounts = perps_core::accounts::OpenPosition {
+        let o: PendingOrder = self.load(order).await;
+        let accounts = perps_core::accounts::ExecuteOrder {
+            executor: owner.pubkey(),
             owner: owner.pubkey(),
             user_account: user_account(&owner.pubkey(), &k.market),
             market: k.market,
-            position,
+            lp_pool: support::lp_pool_pda(&k.market),
+            position: o.position,
+            order,
+            price_update: k.oracle,
+            keeper_fee_account: None,
+            referrer_user,
+        };
+        let ix = Instruction { program_id: perps_core::ID, accounts: accounts.to_account_metas(None), data: perps_core::instruction::ExecuteOrder {}.data() };
+        Ok(support::outcome_in(&support::send_logs(&mut self.ctx, &[ix], &[&owner]).await?))
+    }
+
+    /// Open through an order (D57): commit_order at alice's next nonce, with
+    /// the harness's default bounds (`support::order_bounds`: the price 1%
+    /// past the pinned price, the margin there), then alice executes it at
+    /// t* with the qualifying update. Returns the order's Position.
+    async fn open(&mut self, commodity: &str, side: u8, contracts: u64, leverage_x: u32) -> Result<Pubkey, support::Refusal> {
+        let owner = self.alice.keypair.insecure_clone();
+        let k = *self.keys(commodity);
+        let (size, leverage) = (contracts * CONTRACT, leverage_x * 1_000);
+        let m: Market = self.load(k.market).await;
+        let pool: Option<LpPool> = self.try_load(support::lp_pool_pda(&k.market)).await;
+        let pinned = self.ctx.banks_client.get_account(k.oracle).await.unwrap().and_then(|a| parse_price_update_v2(&a.data).ok());
+        let now = self.now().await;
+        let (acceptable_price, max_collateral) = support::order_bounds(&m, &pool.unwrap_or_default(), pinned.as_ref(), now, side, size, leverage, 0);
+        let nonce = self.next_nonce(commodity).await;
+        let order = support::order_pda(&owner.pubkey(), &k.market, nonce);
+        let position = support::order_position_pda(&owner.pubkey(), &k.market, nonce);
+        let accounts = perps_core::accounts::CommitOrder {
+            owner: owner.pubkey(),
+            user_account: user_account(&owner.pubkey(), &k.market),
+            market: k.market,
+            lp_pool: support::lp_pool_pda(&k.market),
             pyth_price_feed: k.oracle,
+            order,
+            position,
             system_program: system_program::ID,
-            lp_pool: support::lp_pool_pda(&k.market),
         };
-        let params = OpenPositionParams { side, size: contracts * CONTRACT, leverage: leverage_x * 1_000, acceptable_price: 0 };
-        self.exec(accounts, perps_core::instruction::OpenPosition { params }, &[&owner]).await?;
-        Ok(position)
+        let params = CommitOrderParams { nonce, side, size, leverage, acceptable_price, max_collateral };
+        self.exec(accounts, perps_core::instruction::CommitOrder { params }, &[&owner]).await.map_err(support::Refusal::Commit)?;
+        let o: PendingOrder = self.load(order).await;
+        self.qualify(commodity, &o).await;
+        match self.execute(commodity, order, None).await.unwrap() {
+            support::Outcome::Filled(_) => Ok(position),
+            support::Outcome::NotFilled(e) => Err(support::Refusal::NotFilled { reason: e.reason, fee: e.keeper_fee }),
+            support::Outcome::Cancelled(e) => panic!("the open was cancelled (cause {})", e.cause),
+        }
     }
 
-    async fn close(&mut self, commodity: &str, position: Pubkey) -> Result<(), BanksClientError> {
-        self.close_with_referral(commodity, position, None).await
-    }
-
-    /// Close passing (referral_code, referrer_token_account) when given.
-    async fn close_with_referral(&mut self, commodity: &str, position: Pubkey, referral: Option<(Pubkey, Pubkey)>) -> Result<(), BanksClientError> {
+    /// commit_close of alice's `position` at her next nonce, passing the
+    /// referral code her UserReferral names, if any (D57 (9)).
+    async fn commit_close(&mut self, commodity: &str, position: Pubkey) -> Result<Pubkey, BanksClientError> {
         let owner = self.alice.keypair.insecure_clone();
         let k = *self.keys(commodity);
-        let accounts = perps_core::accounts::ClosePosition {
+        let nonce = self.next_nonce(commodity).await;
+        let order = support::order_pda(&owner.pubkey(), &k.market, nonce);
+        let referral_code = self.try_load::<perps_core::state::UserReferral>(user_referral_pda(&owner.pubkey())).await.map(|r| r.referral_code);
+        let accounts = perps_core::accounts::CommitClose {
             owner: owner.pubkey(),
             user_account: user_account(&owner.pubkey(), &k.market),
             market: k.market,
-            position,
-            vault: k.vault,
-            vault_token_account: k.vault_token,
-            user_token_account: self.alice.token_account,
-            pyth_price_feed: k.oracle,
-            token_program: spl_token::ID,
-            user_referral: referral.map(|_| user_referral_pda(&owner.pubkey())),
-            referral_code: referral.map(|(code, _)| code),
-            referrer_token_account: referral.map(|(_, account)| account),
             lp_pool: support::lp_pool_pda(&k.market),
+            position,
+            pyth_price_feed: k.oracle,
+            order,
+            user_referral: user_referral_pda(&owner.pubkey()),
+            referral_code,
+            system_program: system_program::ID,
         };
-        self.exec(accounts, perps_core::instruction::ClosePosition { acceptable_price: 0 }, &[&owner]).await
+        let params = CommitCloseParams { nonce, acceptable_price: 0 };
+        self.exec(accounts, perps_core::instruction::CommitClose { params }, &[&owner]).await?;
+        Ok(order)
+    }
+
+    /// Close alice's `position` through an order (D57): commit_close, then
+    /// alice executes it at t* with the qualifying update, passing the
+    /// referrer's UserAccount when the order has a referrer. The payout is
+    /// credited to her free balance, not her wallet. On a settled market a
+    /// position closes at the settlement price through
+    /// close_settled_position instead, paid the same way.
+    async fn close(&mut self, commodity: &str, position: Pubkey) -> Result<(), support::Refusal> {
+        let k = *self.keys(commodity);
+        if self.market(commodity).await.is_settled() {
+            let owner = self.alice.keypair.insecure_clone();
+            let accounts = perps_core::accounts::CloseSettledPosition {
+                signer: owner.pubkey(),
+                market: k.market,
+                lp_pool: support::lp_pool_pda(&k.market),
+                position,
+                position_owner: owner.pubkey(),
+                user_account: user_account(&owner.pubkey(), &k.market),
+            };
+            return self.exec(accounts, perps_core::instruction::CloseSettledPosition {}, &[&owner]).await.map_err(support::Refusal::Commit);
+        }
+        let order = self.commit_close(commodity, position).await.map_err(support::Refusal::Commit)?;
+        let o: PendingOrder = self.load(order).await;
+        self.qualify(commodity, &o).await;
+        let referrer_user = (o.referrer != Pubkey::default()).then(|| user_account(&o.referrer, &k.market));
+        match self.execute(commodity, order, referrer_user).await.unwrap() {
+            support::Outcome::Filled(_) => Ok(()),
+            support::Outcome::NotFilled(e) => Err(support::Refusal::NotFilled { reason: e.reason, fee: e.keeper_fee }),
+            support::Outcome::Cancelled(e) => panic!("the close was cancelled (cause {})", e.cause),
+        }
+    }
+
+    /// A UserAccount for `who` in `commodity`'s market.
+    async fn init_user_for(&mut self, commodity: &str, who: &Keypair) -> Result<(), BanksClientError> {
+        let market = self.keys(commodity).market;
+        let accounts = perps_core::accounts::InitializeUser {
+            owner: who.pubkey(),
+            market,
+            user_account: user_account(&who.pubkey(), &market),
+            system_program: system_program::ID,
+        };
+        self.exec(accounts, perps_core::instruction::InitializeUser {}, &[who]).await
     }
 
     async fn liquidate(&mut self, commodity: &str, position: Pubkey) -> Result<(), BanksClientError> {
@@ -604,11 +711,20 @@ impl Env {
         spl_token::state::Account::unpack(&acct.data).unwrap().amount
     }
 
-    /// Alice with `amount` USDC deposited in `commodity`'s market.
+    /// Alice with `amount` USDC deposited in `commodity`'s market, which
+    /// charges no keeper fee (D57 (5)), as the shared harness's test markets
+    /// (`support::set_keeper_fee`), so an order reserves exactly its margin
+    /// and fee.
     async fn funded(mut self, commodity: &str, amount: u64) -> Env {
         self.init_user(commodity).await.unwrap();
         self.deposit(commodity, amount).await.unwrap();
+        self.patch_market(commodity, |m| m.keeper_fee = 0).await;
         self
+    }
+
+    /// alice's free balance in `commodity`'s market: where closes pay out.
+    async fn free(&mut self, commodity: &str) -> u64 {
+        self.user(commodity).await.collateral_balance
     }
 }
 
@@ -665,7 +781,6 @@ async fn collateral_is_isolated_per_market() {
 #[tokio::test]
 async fn open_and_close_long_at_a_profit() {
     let mut env = Env::new().await.funded("OIL", 1_000 * USDC).await;
-    let before = env.token_balance(env.alice.token_account).await;
 
     // 10 contracts at $75 = $750 notional; 5x posts $150
     let position = env.open("OIL", 0, 10, 5).await.unwrap();
@@ -674,10 +789,12 @@ async fn open_and_close_long_at_a_profit() {
     assert_eq!(env.user("OIL").await.collateral_balance, 850 * USDC);
 
     env.set_price("OIL", dollars(80.0), 0).await;
+    let before = env.free("OIL").await;
     env.close("OIL", position).await.unwrap();
 
-    // $150 collateral + $50 profit - 0.05% fee on $750 ($0.375)
-    let received = env.token_balance(env.alice.token_account).await - before;
+    // $150 collateral + $50 profit - 0.05% fee on $750 ($0.375), into the
+    // free balance
+    let received = env.free("OIL").await - before;
     assert_eq!(received, 199_625_000);
     let p: Position = env.load(position).await;
     assert!(p.status == PositionStatus::Closed);
@@ -745,9 +862,10 @@ async fn settlement_closes_positions_when_the_oracle_breaks() {
     let mut env = Env::new().await.funded("OIL", 1_000 * USDC).await;
     let position = env.open("OIL", 0, 10, 5).await.unwrap();
     let abandoned = env.open("OIL", 0, 10, 5).await.unwrap();
-    let before = env.token_balance(env.alice.token_account).await;
+    let before = env.free("OIL").await;
 
-    // April 2020: the price goes negative and the oracle can no longer be used
+    // April 2020: the price goes negative and the oracle can no longer be
+    // used: the close's commit refuses the pinned price
     env.set_price("OIL", dollars(-37.63), 0).await;
     assert_eq!(custom_error(env.close("OIL", position).await), code(PerpsError::InvalidOraclePrice));
 
@@ -758,9 +876,10 @@ async fn settlement_closes_positions_when_the_oracle_breaks() {
 
     assert_eq!(custom_error(env.liquidate("OIL", position).await), code(PerpsError::MarketSettled));
 
-    // Closes at $70: $150 - $50 loss - $0.375 fee
+    // Closes at $70 (close_settled_position, signed by alice): $150 - $50
+    // loss - $0.375 fee, to her free balance
     env.close("OIL", position).await.unwrap();
-    assert_eq!(env.token_balance(env.alice.token_account).await - before, 99_625_000);
+    assert_eq!(env.free("OIL").await - before, 99_625_000);
 
     // Anyone closes a position its owner abandoned, at the settlement price;
     // the equity goes to the owner's free collateral (docs/lp-pool.md §10.5)
@@ -775,33 +894,33 @@ async fn settlement_closes_positions_when_the_oracle_breaks() {
         user_account: user_account(&env.alice.keypair.pubkey(), &k.market),
     };
     env.exec(accounts, perps_core::instruction::CloseSettledPosition {}, &[&keeper]).await.unwrap();
-    assert_eq!(env.user("OIL").await.collateral_balance, 700 * USDC + 99_625_000);
+    assert_eq!(env.user("OIL").await.collateral_balance, 700 * USDC + 2 * 99_625_000);
     assert!(env.load::<Position>(abandoned).await.status == PositionStatus::Closed);
 
-    assert_eq!(custom_error(env.open("OIL", 0, 1, 5).await.map(|_| ())), code(PerpsError::MarketPaused));
+    // A settled market is also paused; a commit reports MarketSettled first
+    assert_eq!(custom_error(env.open("OIL", 0, 1, 5).await.map(|_| ())), code(PerpsError::MarketSettled));
     assert_eq!(custom_error(env.settle("OIL", &authority, 71 * USDC).await), code(PerpsError::MarketSettled));
 }
 
 #[tokio::test]
 async fn funding_is_charged_on_notional() {
     let mut env = Env::new().await.funded("OIL", 10_000 * USDC).await;
-    let before = env.token_balance(env.alice.token_account).await;
     // 100 longs, no shorts: maximum imbalance -> +0.01% for the period
     let position = env.open("OIL", 0, 100, 5).await.unwrap();
 
     let t = env.now().await;
     env.set_time(t + 3_600).await;
     env.update_funding("OIL").await.unwrap();
+    let before = env.free("OIL").await;
     env.close("OIL", position).await.unwrap();
 
     // $1,500 collateral - 0.01% of $7,500 funding ($0.75) - 0.05% fee ($3.75)
-    assert_eq!(env.token_balance(env.alice.token_account).await - before, 1_495_500_000);
+    assert_eq!(env.free("OIL").await - before, 1_495_500_000);
 }
 
 #[tokio::test]
 async fn each_funding_period_is_charged_at_its_own_price() {
     let mut env = Env::new().await.funded("OIL", 10_000 * USDC).await;
-    let before = env.token_balance(env.alice.token_account).await;
     let position = env.open("OIL", 0, 100, 5).await.unwrap();
 
     // 0.01% at $75, then the price doubles and another 0.01% at $150
@@ -813,41 +932,53 @@ async fn each_funding_period_is_charged_at_its_own_price() {
     env.update_funding("OIL").await.unwrap();
     assert_eq!(env.market("OIL").await.funding_rate, 100); // latest period's rate, for display
 
+    let before = env.free("OIL").await;
     env.close("OIL", position).await.unwrap();
     // $1,500 collateral + $7,500 profit - funding ($0.75 + $1.50) - fee ($3.75).
     // Charging both periods at the closing price would have cost $3.00.
-    assert_eq!(env.token_balance(env.alice.token_account).await - before, 8_994_000_000);
+    assert_eq!(env.free("OIL").await - before, 8_994_000_000);
 }
 
+/// The referrer's reward on alice's close goes to the referrer's
+/// UserAccount in the market (D57 (9)), which the execution must name:
+/// another account in its slot is refused (ReferralAccountsRequired).
 #[tokio::test]
 async fn referral_reward_is_paid_to_the_referrer_at_close() {
     let mut env = Env::new().await.funded("OIL", 1_000 * USDC).await;
-    let referral_code = env.refer_alice().await;
-    let before = env.token_balance(env.alice.token_account).await;
+    env.refer_alice().await;
+    let keeper = env.keeper.keypair.insecure_clone();
+    env.init_user_for("OIL", &keeper).await.unwrap();
     let position = env.open("OIL", 0, 10, 5).await.unwrap();
+    let before = env.free("OIL").await;
 
-    // Someone else's token account can't be passed as the referrer's
-    let wrong = env.alice.token_account;
-    assert_eq!(custom_error(env.close_with_referral("OIL", position, Some((referral_code, wrong))).await), code(PerpsError::InvalidReferralParams));
+    // Someone else's account can't be passed as the referrer's
+    let order = env.commit_close("OIL", position).await.unwrap();
+    let o: PendingOrder = env.load(order).await;
+    assert_eq!(o.referrer, keeper.pubkey());
+    env.qualify("OIL", &o).await;
+    let wrong = user_account(&env.alice.keypair.pubkey(), &env.oil.market);
+    assert_eq!(custom_error(env.execute("OIL", order, Some(wrong)).await.map(|_| ())), code(PerpsError::ReferralAccountsRequired));
 
-    let referrer = env.keeper.token_account;
-    env.close_with_referral("OIL", position, Some((referral_code, referrer))).await.unwrap();
+    let referrer = user_account(&keeper.pubkey(), &env.oil.market);
+    env.execute("OIL", order, Some(referrer)).await.unwrap().filled();
     // Fee $0.375 on $750, 10% discount -> $0.3375; referrer gets 20% -> $0.0675
-    assert_eq!(env.token_balance(env.alice.token_account).await - before, 150 * USDC - 337_500);
-    assert_eq!(env.token_balance(referrer).await, 67_500);
+    assert_eq!(env.free("OIL").await - before, 150 * USDC - 337_500);
+    assert_eq!(env.load::<UserAccount>(referrer).await.collateral_balance, 67_500);
     assert_eq!(env.market("OIL").await.insurance_fund, 337_500 - 67_500);
 }
 
 #[tokio::test]
 async fn underwater_close_pays_no_referral_reward() {
     let mut env = Env::new().await.funded("OIL", 1_000 * USDC).await;
-    let referral_code = env.refer_alice().await;
+    env.refer_alice().await;
+    let keeper = env.keeper.keypair.insecure_clone();
+    env.init_user_for("OIL", &keeper).await.unwrap();
     let position = env.open("OIL", 0, 10, 10).await.unwrap();
     // -20%: a $150 loss on $75 collateral
     env.set_price("OIL", dollars(60.0), 0).await;
-    let referrer = env.keeper.token_account;
-    env.close_with_referral("OIL", position, Some((referral_code, referrer))).await.unwrap();
-    assert_eq!(env.token_balance(referrer).await, 0);
+    env.close("OIL", position).await.unwrap();
+    let referrer = user_account(&keeper.pubkey(), &env.oil.market);
+    assert_eq!(env.load::<UserAccount>(referrer).await.collateral_balance, 0);
 }
 
 #[tokio::test]
@@ -900,22 +1031,19 @@ async fn user_accounts_cannot_be_used_in_another_market() {
     let result = env.exec(deposit, perps_core::instruction::DepositCollateral { amount: 10 * USDC }, &[&alice]).await;
     assert_eq!(custom_error(result), constraint_seeds);
 
-    // Opening a GOLD position paid for by OIL collateral
-    let (position, _) = Pubkey::find_program_address(
-        &[b"position", alice.pubkey().as_ref(), gold.market.as_ref(), &0u64.to_le_bytes()],
-        &perps_core::ID,
-    );
-    let open = perps_core::accounts::OpenPosition {
+    // Committing a GOLD order paid for by OIL collateral
+    let commit = perps_core::accounts::CommitOrder {
         owner: alice.pubkey(),
         user_account: oil_account,
         market: gold.market,
-        position,
-        pyth_price_feed: gold.oracle,
-        system_program: system_program::ID,
         lp_pool: support::lp_pool_pda(&gold.market),
+        pyth_price_feed: gold.oracle,
+        order: support::order_pda(&alice.pubkey(), &gold.market, 1),
+        position: support::order_position_pda(&alice.pubkey(), &gold.market, 1),
+        system_program: system_program::ID,
     };
-    let params = OpenPositionParams { side: 0, size: CONTRACT / 100, leverage: 5_000, acceptable_price: 0 };
-    let result = env.exec(open, perps_core::instruction::OpenPosition { params }, &[&alice]).await;
+    let params = CommitOrderParams { nonce: 1, side: 0, size: CONTRACT / 100, leverage: 5_000, acceptable_price: 2_020 * USDC, max_collateral: 5 * USDC };
+    let result = env.exec(commit, perps_core::instruction::CommitOrder { params }, &[&alice]).await;
     assert_eq!(custom_error(result), constraint_seeds);
 
     assert_eq!(env.user("OIL").await.collateral_balance, 1_000 * USDC);
@@ -1043,6 +1171,10 @@ async fn guardian_can_pause_but_not_unpause_or_settle() {
     assert_eq!(custom_error(env.settle("OIL", &guardian, 70 * USDC).await), code(PerpsError::Unauthorized));
 
     env.configure("OIL", unpaused()).await.unwrap();
+    // An order committed in the second of the pause is cancelled by it (D57,
+    // `pause_cancels`): a second later
+    let t = env.now().await;
+    env.set_time(t + 1).await;
     env.open("OIL", 0, 1, 5).await.unwrap();
 }
 
@@ -1158,7 +1290,8 @@ async fn max_open_interest_is_editable_and_zero_keeps_it() {
 /// and an unpause keeps it.
 #[tokio::test]
 async fn delayed_order_params_and_paused_at() {
-    let mut env = Env::new().await.funded("OIL", 1_000 * USDC).await;
+    // No trader (`funded` patches the keeper fee to 0): the defaults as created
+    let mut env = Env::new().await;
     let order_params = |m: &Market| (m.min_delay_secs, m.publish_window_secs, m.keeper_fee, m.liq_max_age_secs, m.conf_adverse_fill);
     let m = env.market("OIL").await;
     assert_eq!(order_params(&m), (3, 30, 100_000, 15, false));
@@ -1235,7 +1368,10 @@ async fn test_schedule_needs_a_localnet_build() {
     let week = 1_794_607_200 + 3_600;
     env.set_time(week + 100).await;
     let position = env.open("OIL", 0, 10, 5).await.unwrap();
-    env.set_time(week + 760).await; // daily break [750, 810)
+    env.set_time(week + 760).await; // daily break [750, 810): refused at commit
+    assert_eq!(custom_error(env.open("OIL", 0, 10, 5).await.map(|_| ())), code(PerpsError::MarketClosed));
+    // An open whose t* (DELAY after the commit) falls in the break
+    env.set_time(week + 750 - DELAY).await;
     assert_eq!(custom_error(env.open("OIL", 0, 10, 5).await.map(|_| ())), code(PerpsError::MarketClosed));
     env.set_time(week + 3_100).await; // weekend [3_000, 3_600)
     assert_eq!(custom_error(env.close("OIL", position).await), code(PerpsError::MarketClosed));

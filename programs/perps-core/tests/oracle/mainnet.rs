@@ -4,7 +4,8 @@
 //! `tests/fixtures/mainnet_*.bin` with their address and owner in
 //! `mainnet_price_updates.json`. The parser reads them, `oracle::read_price`
 //! accepts them under the real Receiver, pinned address and feed id, and a
-//! market whose oracle is one of them opens and closes positions at its price.
+//! market whose oracle is one of them opens and closes positions at its price,
+//! an open order filling at the real update itself (D57).
 //!
 //! XAU/USD is the one market feed Pyth sponsors on Solana (fresh on both
 //! program pairs). The XAG/USD and USOILSPOT accounts exist only under the
@@ -27,7 +28,7 @@ const XAG: [u8; 32] = hex32("f2fb02c32b055c805e7238d628e5e9dadef274376114eb1f012
 const USOILSPOT: [u8; 32] = hex32("925ca92ff005ae943c158e3563f59698ce7e75c5a8c8dd43303a0a154887b3e6");
 const SOL: [u8; 32] = hex32("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d");
 
-/// open_position sides (0 = long, 1 = short; not the venue's SIDE_* masks).
+/// Order sides (0 = long, 1 = short; not the venue's SIDE_* masks).
 const LONG: u8 = 0;
 const SHORT: u8 = 1;
 
@@ -287,9 +288,32 @@ async fn gold_market(file: &str) -> (Base, Fixture) {
     (start_on_feed(ProgramTest::default(), PoolParams::neutral(), LP_SEED, feed).await, f)
 }
 
+/// The real account's bytes with their publish window moved to `(prev,
+/// publish)`: the pinned account a commit anchors on, written into the
+/// market's pinned key as the push oracle writes each update.
+fn restamped(f: &Fixture, prev: i64, publish: i64) -> Vec<u8> {
+    let mut d = f.bytes.to_vec();
+    perps_core::pyth_receiver::set_publish_window(&mut d, prev, publish);
+    d
+}
+
+/// The real account's bytes, unmodified, in a new account its Receiver
+/// owns, as a keeper's post_update leaves an update (any Receiver-owned
+/// account is an order's update under a Receiver, D57).
+fn post_real(base: &mut Base, f: &Fixture) -> Pubkey {
+    let key = Pubkey::new_unique();
+    base.ctx.set_account(&key, &AccountSharedData::from(feed_account(f.bytes.to_vec(), f.receiver)));
+    key
+}
+
 /// Open and close on a market whose oracle is the real mainnet account, on
-/// both program pairs: entry and exit at the account's price, no PnL, the
-/// fees only. The account is never rewritten.
+/// both program pairs, as orders (D57): the open fills at the real update
+/// itself, posted unmodified as an account of its own, at the one target
+/// time it qualifies for, its own publish time (each has prev = publish −
+/// 1). Orders whose t* is its prev_publish_time, or a second past its
+/// publish time, are refused it (PriceOutsideOrderWindow). The pinned
+/// account is a restamped copy, so that the commits anchor those t*. Entry
+/// and exit at the account's price, no PnL, the fees only.
 #[tokio::test]
 async fn trades_on_the_real_xau_push_accounts() {
     for file in ["mainnet_xau_usd_pro.bin", "mainnet_xau_usd_legacy.bin", "localnet_pusher_xau_usd_pro.bin"] {
@@ -298,43 +322,96 @@ async fn trades_on_the_real_xau_push_accounts() {
         assert_eq!((m.pyth_price_feed, m.oracle_program, m.pyth_feed_id), (f.address, f.receiver, XAU), "{}", file);
         let price = six_dp(f.price, f.exponent);
         let alice = trader(&mut base, 10_000 * USDC).await;
-        let p = open(&mut base, &alice, LONG, 1, 5).await.unwrap_or_else(|e| panic!("{}: {:?}", file, e));
+        let v = parse_price_update_v2(f.bytes).unwrap();
+        let (prev, publish) = (v.prev_publish_time, v.publish_time);
+        assert_eq!(prev, publish - 1, "{}", file);
+        // Commits at prev − 3, publish − 3 and publish − 2 on a pinned copy
+        // published at prev − 3: t* = prev, publish, publish + 1
+        set_feed(&mut base, restamped(&f, prev - 4, prev - 3), f.receiver).await;
+        let (a, maxc) = open_bounds(&mut base, LONG, CONTRACT, 5_000, 0).await;
+        let mut orders = Vec::new();
+        for clock in [prev - 3, publish - 3, publish - 2] {
+            set_clock(&mut base, clock).await;
+            let order = commit_open(&mut base, &alice, LONG, CONTRACT, 5_000, a, maxc).await.unwrap_or_else(|e| panic!("{}: {:?}", file, e));
+            orders.push((order, load_order(&mut base, order).await));
+        }
+        let targets: Vec<i64> = orders.iter().map(|(_, o)| o.target_time).collect();
+        assert_eq!(targets, vec![prev, publish, publish + 1], "{}", file);
+        let real = post_real(&mut base, &f);
+        set_clock(&mut base, publish + 1).await;
+        for i in [0, 2] {
+            let (order, o) = &orders[i];
+            let ix = execute_order_ix(&base, &alice.key(), *order, o, real, false);
+            assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perps_err(PerpsError::PriceOutsideOrderWindow), "{} t* {}", file, o.target_time);
+        }
+        let (order, o) = &orders[1];
+        let ix = execute_order_ix(&base, &alice.key(), *order, o, real, false);
+        let e = outcome_in(&send_logs(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap()).filled();
+        assert_eq!((e.publish_time, e.prev_publish_time, e.oracle_price), (publish, prev, price), "{}", file);
+        let p = o.position;
         let pos: Position = load(&mut base, p).await;
         // The house fills at the oracle price (no skew premium at neutral params)
-        assert_eq!((pos.entry_price, pos.size), (price, CONTRACT), "{}", file);
-        let before = token_balance(&mut base, alice.tokens).await;
+        assert_eq!((pos.entry_price, pos.size, pos.last_fill_publish_time), (price, CONTRACT, publish), "{}", file);
+        // The close fills at the update a keeper posts for its own t*, at
+        // the pinned account's (the real) price
+        let before = user(&mut base, &alice.key()).await.collateral_balance;
         close(&mut base, &alice, p).await.unwrap();
-        let back = token_balance(&mut base, alice.tokens).await - before;
+        let back = user(&mut base, &alice.key()).await.collateral_balance - before;
         // No PnL: the margin of 1 contract at 5x comes back less the close
         // fee, ceil(5 bps of the notional) (the open fee was taken from the
-        // collateral at open, as in trading/)
+        // collateral at open, as in trading/), into the free balance
         let margin = price / 5;
         let fee = (price * 5).div_ceil(10_000);
         assert_eq!(back, margin - fee, "{}: margin {} fee {}", file, margin, fee);
-        assert_eq!(raw(&mut base, f.address).await.unwrap().data, f.bytes, "{}", file);
+        // The real bytes the open filled at were never rewritten
+        assert_eq!(raw(&mut base, real).await.unwrap().data, f.bytes, "{}", file);
+        // The other two expire unfilled
+        set_clock(&mut base, orders[2].1.exec_deadline).await;
+        for i in [0, 2] {
+            let (order, o) = &orders[i];
+            let ix = cancel_expired_ix(&base, &alice.key(), *order, o);
+            let c = outcome_in(&send_logs(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap()).cancelled();
+            assert_eq!(c.cause, perps_core::events::OrderCancelled::CAUSE_EXPIRED, "{}", file);
+        }
+        assert_eq!(user(&mut base, &alice.key()).await.reserved_collateral, 0, "{}", file);
     }
 }
 
-/// The same market 61 s after the account's publish time: every price read
-/// is StaleOraclePrice until someone pushes a newer update.
+/// The same market 61 s after the account's publish time: every pinned
+/// price read (liquidate, update_funding, lp_request_withdrawal) is
+/// StaleOraclePrice until someone pushes a newer update. Orders do not wait
+/// for it: a commit takes the pinned price at any age (D57 (11)), and the
+/// order fills at the update a keeper posts for its t*.
 #[tokio::test]
 async fn a_real_account_goes_stale_after_the_age_limit() {
     let (mut base, f) = gold_market("mainnet_xau_usd_pro.bin").await;
     let alice = trader(&mut base, 10_000 * USDC).await;
+    let keeper = trader(&mut base, 0).await;
+    let seed = Lp { kp: base.seed_lp.kp.insecure_clone(), tokens: base.seed_lp.tokens, position: base.seed_lp.position };
     let p = open(&mut base, &alice, SHORT, 1, 5).await.unwrap();
     set_clock(&mut base, f.publish_time + 61).await;
-    assert_eq!(custom_error(close(&mut base, &alice, p).await), perps_err(PerpsError::StaleOraclePrice));
-    assert_eq!(custom_error(open(&mut base, &alice, LONG, 1, 5).await.map(|_| ())), perps_err(PerpsError::StaleOraclePrice));
-    // A newer push into the same account (same layout, a later time) unblocks it
-    let mut data = f.bytes.to_vec();
-    perps_core::pyth_receiver::set_publish_times(&mut data, f.publish_time + 61);
-    set_feed(&mut base, data, f.receiver).await;
+    let stale = perps_err(PerpsError::StaleOraclePrice);
+    assert_eq!(custom_error(liquidate(&mut base, &keeper, &alice.key(), p).await), stale);
+    assert_eq!(custom_error(update_funding(&mut base).await), stale);
+    assert_eq!(custom_error(lp_request(&mut base, &seed, 1).await), stale);
     close(&mut base, &alice, p).await.unwrap();
+    let q = open(&mut base, &alice, LONG, 1, 5).await.unwrap();
+    // A newer push into the same account (same layout, a later time)
+    // unblocks the pinned reads
+    let t = now(&mut base).await;
+    let mut data = f.bytes.to_vec();
+    perps_core::pyth_receiver::set_publish_times(&mut data, t);
+    set_feed(&mut base, data, f.receiver).await;
+    assert_eq!(custom_error(liquidate(&mut base, &keeper, &alice.key(), q).await), perps_err(PerpsError::NotLiquidatable));
+    lp_request(&mut base, &seed, 1).await.unwrap();
 }
 
 /// A market can be created on a stale real account (no age check at
 /// creation, so a market may be set up while closed), but nothing trades on
-/// it: the frozen USOILSPOT account the repo used to pin, and XAG's.
+/// it: the frozen USOILSPOT account the repo used to pin, and XAG's. The
+/// seed deposit reads the pinned price and is refused as stale, so the pool
+/// never has LPs, and an open's commit is refused: on the pinned price's
+/// validation first (USOILSPOT's 8% confidence), else for the empty pool.
 #[tokio::test]
 async fn the_frozen_legacy_accounts_create_but_never_trade() {
     for (file, commodity) in [("mainnet_usoilspot_legacy.bin", "OIL"), ("mainnet_xag_usd_legacy.bin", "SILVER")] {
@@ -347,10 +424,13 @@ async fn the_frozen_legacy_accounts_create_but_never_trade() {
             feed_id: f.feed_id,
             clock: FETCHED_AT,
         };
-        // No seed deposit: it would read the stale price
+        // No seed deposit at creation: it would read the stale price
         let mut base = start_on_feed(ProgramTest::default(), PoolParams::neutral(), 0, feed).await;
         assert_eq!(market(&mut base).await.pyth_price_feed, f.address, "{}", file);
+        let seed = Lp { kp: base.seed_lp.kp.insecure_clone(), tokens: base.seed_lp.tokens, position: base.seed_lp.position };
+        assert_eq!(custom_error(lp_deposit(&mut base, &seed, LP_SEED, 0).await), perps_err(PerpsError::StaleOraclePrice), "{}", file);
         let alice = trader(&mut base, 10_000 * USDC).await;
-        assert_eq!(custom_error(open(&mut base, &alice, LONG, 1, 5).await.map(|_| ())), perps_err(PerpsError::StaleOraclePrice), "{}", file);
+        let want = if file == "mainnet_usoilspot_legacy.bin" { PerpsError::OracleConfidenceTooWide } else { PerpsError::PoolHasNoLps };
+        assert_eq!(commit_refused(open(&mut base, &alice, LONG, 1, 5).await), perps_err(want), "{}", file);
     }
 }

@@ -11,8 +11,10 @@ import {
   decodeMarketFeedId,
   decodeMarketOpenInterest,
   decodeOraclePrice,
+  inOrderWindow,
   isFresh,
   marketOraclePrice,
+  normalizePythPrice,
   parsePriceUpdateV2,
   writePriceUpdateV2,
   type PriceUpdateV2,
@@ -200,5 +202,44 @@ describe('marketOraclePrice (what perps-core would read for the market)', () => 
     expect(marketOraclePrice(other, feed, owner, t)).toBeNull();
     expect(marketOraclePrice(market(), fixture('price_update_v2_partial.bin'), owner, t)).toBeNull();
     expect(marketOraclePrice(market().slice(0, 298), feed, owner, t)).toBeNull();
+  });
+});
+
+describe('the delayed-order price rule (docs/lp-pool.md D57)', () => {
+  const W = 30;
+  const T = 1_794_416_403;
+  const no = (reason: string) => ({ ok: false, reason });
+
+  it('takes only the first update at or after t*, within the window', () => {
+    expect(inOrderWindow(T - 1, T, T, W)).toEqual({ ok: true });
+    // prev = t*: a later update, the one before already covered t*
+    expect(inOrderWindow(T, T + 1, T, W)).toEqual(no('NotFirst'));
+    expect(inOrderWindow(T - 2, T - 1, T, W)).toEqual(no('BeforeTarget'));
+    expect(inOrderWindow(T - 1, T + 1, T, W)).toEqual({ ok: true });
+    expect(inOrderWindow(T - 5, T + W, T, W)).toEqual({ ok: true });
+    expect(inOrderWindow(T - 5, T + W + 1, T, W)).toEqual(no('PastWindow'));
+  });
+
+  it('qualifies a real mainnet update for its own publish second only', () => {
+    // programs/perps-core/tests/fixtures/mainnet_xau_usd_pro.bin, one second after its prev
+    const path = fileURLToPath(new URL('../../../programs/perps-core/tests/fixtures/mainnet_xau_usd_pro.bin', import.meta.url));
+    const parsed = parsePriceUpdateV2(new Uint8Array(readFileSync(path)));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const [prev, publish] = [Number(parsed.update.prevPublishTime), Number(parsed.update.publishTime)];
+    expect(publish - prev).toBe(1);
+    const passes = [];
+    for (let t = publish - 60; t <= publish + 60; t++) if (inOrderWindow(prev, publish, t, W).ok) passes.push(t);
+    expect(passes).toEqual([publish]);
+    // Its price in 6 decimals, as normalize_pyth_price reads it (exponent −3)
+    expect(normalizePythPrice(parsed.update.price, parsed.update.exponent)).toBe(parsed.update.price * 1_000n);
+  });
+
+  it('normalizes prices as the program does', () => {
+    expect(normalizePythPrice(7_261_603_506n, -8)).toBe(72_616_035n);
+    expect(normalizePythPrice(1n, -7)).toBeNull();
+    expect(normalizePythPrice(0n, -6)).toBeNull();
+    expect(normalizePythPrice(-5n, -6)).toBeNull();
+    expect(normalizePythPrice(75n, 0)).toBe(75_000_000n);
   });
 });

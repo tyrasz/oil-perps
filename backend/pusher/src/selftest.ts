@@ -15,7 +15,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js';
 import { LagTracker, checkWatchPolicy, DEFAULT_WATCH_POLICY } from './lag-watch';
-import { CONFIG_DISCRIMINATOR, CONFIG_OFFSETS, DEFAULT_LIQ_MAX_AGE_SECS, MARKET_DISCRIMINATOR, MARKET_OFFSETS, PAUSE_MARKET_DISCRIMINATOR, PERPS_CORE_PROGRAM_ID, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, configAddress } from './perps';
+import { CONFIG_DISCRIMINATOR, CONFIG_OFFSETS, DEFAULT_LIQ_MAX_AGE_SECS, MARKET_DISCRIMINATOR, MARKET_MIN_LEN, MARKET_OFFSETS, PAUSE_MARKET_DISCRIMINATOR, PERPS_CORE_PROGRAM_ID, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, configAddress } from './perps';
 import { loadWatchConfig, observe } from './watcher';
 import { writePriceUpdateV2 } from '../../../frontend/src/utils/oracleAccount';
 import { DEFAULT_MIN_DELAY_SECS, DEFAULT_PUBLISH_WINDOW_SECS, EXEC_GRACE_SECS, clockBehindFeed, execDeadline, executable, inOrderWindow, targetTime } from './timing';
@@ -23,6 +23,7 @@ import { analyse, capture, parseCaptureArgs, probe, probeTargets, signedUpdates,
 import { POST_UPDATE, UPDATE_PRICE_FEED, summariseLag, updateIn, type LagRow, type RpcTransaction } from './clocklag';
 import { feedIdOf } from './feeds';
 import * as bs58 from '@coral-xyz/anchor/dist/cjs/utils/bytes/bs58';
+import { registerOrderTests } from './selftest-orders';
 
 const tests: [string, () => void | Promise<void>][] = [];
 const test = (name: string, f: () => void | Promise<void>) => tests.push([name, f]);
@@ -483,13 +484,13 @@ test('configuration: program pair and API key required, commodities from the fee
 // --- lag watcher (D55) ---
 
 test('the watcher pauses only after lagging for the whole delay in a row', () => {
-  const t = new LagTracker({ lagBps: 10, pauseAfterSecs: 5 });
+  const t = new LagTracker({ pauseAfterSecs: 5 });
   assert.deepStrictEqual(t.observe('GOLD', 'lagging', 100), { action: 'wait', laggingSecs: 0 });
   assert.deepStrictEqual(t.observe('GOLD', 'lagging', 104.9), { action: 'wait', laggingSecs: 4.900000000000006 });
   assert.deepStrictEqual(t.observe('GOLD', 'lagging', 105), { action: 'pause', laggingSecs: 5 });
   // One reading that is not lagging, or that could not be made, restarts the count
   for (const gap of ['ok', 'unknown'] as const) {
-    const u = new LagTracker({ lagBps: 10, pauseAfterSecs: 5 });
+    const u = new LagTracker({ pauseAfterSecs: 5 });
     u.observe('OIL', 'lagging', 0);
     u.observe('OIL', gap, 3);
     assert.deepStrictEqual(u.observe('OIL', 'lagging', 6), { action: 'wait', laggingSecs: 0 });
@@ -499,21 +500,31 @@ test('the watcher pauses only after lagging for the whole delay in a row', () =>
   assert.strictEqual(t.observe('OIL', 'lagging', 106).action, 'wait');
   t.reset('GOLD');
   assert.strictEqual(t.observe('GOLD', 'lagging', 200).action, 'wait');
-  assert.strictEqual(new LagTracker({ lagBps: 10, pauseAfterSecs: 0 }).observe('X', 'lagging', 1).action, 'pause');
+  assert.strictEqual(new LagTracker({ pauseAfterSecs: 0 }).observe('X', 'lagging', 1).action, 'pause');
   checkWatchPolicy(DEFAULT_WATCH_POLICY);
-  assert.throws(() => checkWatchPolicy({ lagBps: 0, pauseAfterSecs: 5 }), /lag threshold/);
-  assert.throws(() => checkWatchPolicy({ lagBps: 10, pauseAfterSecs: 61 }), /pause delay/);
+  assert.deepStrictEqual(DEFAULT_WATCH_POLICY, { pauseAfterSecs: 5 });
+  assert.throws(() => checkWatchPolicy({ pauseAfterSecs: 61 }), /pause delay/);
+  assert.throws(() => checkWatchPolicy({ pauseAfterSecs: -1 }), /pause delay/);
 });
 
 // Field sizes of the IDL's types, to place each field
 const idl = JSON.parse(fs.readFileSync(path.join(__dirname, '../../../frontend/src/idl/perps_core.json'), 'utf8'));
 const size = (t: unknown): number => {
   if (t === 'pubkey') return 32;
-  if (t === 'u8' || t === 'bool') return 1;
+  if (t === 'u8' || t === 'i8' || t === 'bool') return 1;
+  if (t === 'u16' || t === 'i16') return 2;
   if (t === 'u32' || t === 'i32') return 4;
   if (t === 'u64' || t === 'i64') return 8;
+  if (t === 'u128' || t === 'i128') return 16;
   const a = (t as { array?: [unknown, number] }).array;
   if (a) return size(a[0]) * a[1];
+  const d = (t as { defined?: { name: string } }).defined;
+  if (d) {
+    const ty = idl.types.find((x: { name: string }) => x.name === d.name);
+    // A fieldless enum is its one-byte tag; a struct is its fields
+    if (ty.type.kind === 'enum') return 1;
+    return ty.type.fields.reduce((n: number, f: { type: unknown }) => n + size(f.type), 0);
+  }
   throw new Error(`no size for ${JSON.stringify(t)}`);
 };
 const offsetsOf = (name: string): Record<string, number> => {
@@ -524,15 +535,14 @@ const offsetsOf = (name: string): Record<string, number> => {
     out[f.name] = o;
     o += size(f.type);
   }
+  out.__end = o;
   return out;
 };
-
 test('account offsets and discriminators match the committed IDL', () => {
   const m = offsetsOf('Market');
-  assert.deepStrictEqual(MARKET_OFFSETS, {
-    collateralMint: m.collateral_mint, pythPriceFeed: m.pyth_price_feed, commodity: m.commodity, isPaused: m.is_paused,
-    settlementPrice: m.settlement_price, pythFeedId: m.pyth_feed_id, oracleProgram: m.oracle_program, liqMaxAgeSecs: m.liq_max_age_secs,
-  });
+  // Every Market field this package reads, at the IDL's offset
+  assert.deepStrictEqual(MARKET_OFFSETS, Object.fromEntries(Object.keys(MARKET_OFFSETS).map((k) => [k, m[k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)]])));
+  assert.strictEqual(MARKET_MIN_LEN, m.__end);
   const c = offsetsOf('ProtocolConfig');
   assert.deepStrictEqual(CONFIG_OFFSETS, { admin: c.admin, guardian: c.guardian });
   const disc = (list: { name: string; discriminator: number[] }[], n: string) => list.find((x) => x.name === n)!.discriminator;
@@ -606,8 +616,9 @@ test('decodes the market and config fields, and refuses other accounts', () => {
   assert.ok(ix.keys[1].pubkey.equals(configAddress()));
 });
 
-test('one reading: lagging, ok, or unknown with the reason', () => {
+test('one reading: lagging only while the pinned price is too old for liquidations and Hermes is newer', () => {
   const m = decodeMarket(marketBytes(false));
+  assert.strictEqual(m.liqMaxAgeSecs, 15);
   const account = (price: bigint, publishTime: number, feedId = XAU) => ({
     owner: RECEIVER,
     data: writePriceUpdateV2({
@@ -615,15 +626,21 @@ test('one reading: lagging, ok, or unknown with the reason', () => {
       publishTime: BigInt(publishTime), prevPublishTime: BigInt(publishTime - 1), emaPrice: price, emaConf: 0n, postedSlot: 1n,
     }),
   });
-  const P = DEFAULT_WATCH_POLICY;
-  assert.strictEqual(observe(m, account(3_623_512n, T), q(3_627_135n, T + 1), P).obs, 'lagging');
-  assert.strictEqual(observe(m, account(3_623_512n, T), q(3_625_000n, T + 1), P).obs, 'ok');
-  // Hermes not newer: the stored price is the latest there is (off hours)
-  assert.strictEqual(observe(m, account(3_623_512n, T), q(4_000_000n, T), P).obs, 'ok');
-  assert.deepStrictEqual(observe(m, account(3_623_512n, T), undefined, P), { obs: 'unknown', why: 'no Hermes price' });
-  assert.strictEqual(observe(m, null, q(1n, T), P).why, 'pinned feed account missing');
-  assert.match(observe(m, { ...account(3_623_512n, T), owner: MINT }, q(1n, T + 1), P).why!, /owned by/);
-  assert.match(observe(m, account(3_623_512n, T, 'ab'.repeat(32)), q(1n, T + 1), P).why!, /another feed id/);
+  // 16 s old by the cluster clock, Hermes newer: liquidations refuse it (15 s)
+  const stale = observe(m, account(3_623_512n, T), q(3_623_600n, T + 16), T + 16);
+  assert.deepStrictEqual([stale.obs, stale.ageSecs, stale.bps], ['lagging', 16, 1]);
+  // 15 s old is still accepted by liquidate: no pause, however far the price moved (no edge on fills, D57)
+  assert.strictEqual(observe(m, account(3_623_512n, T), q(4_000_000n, T + 15), T + 15).obs, 'ok');
+  // Old but Hermes has nothing newer: the market is closed or Pythnet halted
+  assert.strictEqual(observe(m, account(3_623_512n, T), q(4_000_000n, T), T + 3_600).obs, 'ok');
+  // A market's own bound: 10 s
+  const m10 = decodeMarket(marketBytes(false, 0n, 10));
+  assert.strictEqual(observe(m10, account(3_623_512n, T), q(3_623_512n, T + 1), T + 11).obs, 'lagging');
+  assert.strictEqual(observe(m10, account(3_623_512n, T), q(3_623_512n, T + 1), T + 10).obs, 'ok');
+  assert.deepStrictEqual(observe(m, account(3_623_512n, T), undefined, T), { obs: 'unknown', why: 'no Hermes price' });
+  assert.strictEqual(observe(m, null, q(1n, T), T).why, 'pinned feed account missing');
+  assert.match(observe(m, { ...account(3_623_512n, T), owner: MINT }, q(1n, T + 1), T + 30).why!, /owned by/);
+  assert.match(observe(m, account(3_623_512n, T, 'ab'.repeat(32)), q(1n, T + 1), T + 30).why!, /another feed id/);
 });
 
 test('watcher configuration: mint, key and API key required', () => {
@@ -634,8 +651,10 @@ test('watcher configuration: mint, key and API key required', () => {
   assert.ok(loadWatchConfig(['--dry-run'], { ...env, GUARDIAN_KEYPAIR: '' }).dryRun);
   assert.throws(() => loadWatchConfig(['PLATINUM'], env), /Unknown commodity/);
   assert.throws(() => loadWatchConfig([], { ...env, PAUSE_AFTER_SECS: '90' }), /pause delay/);
-  const c = loadWatchConfig(['GOLD'], { ...env, LAG_BPS: '25', RPC_URLS: 'http://a,http://b' });
-  assert.deepStrictEqual([c.commodities, c.policy, c.rpcUrls], [['GOLD'], { lagBps: 25, pauseAfterSecs: 5 }, ['http://a', 'http://b']]);
+  const c = loadWatchConfig(['GOLD'], { ...env, RPC_URLS: 'http://a,http://b' });
+  assert.deepStrictEqual([c.commodities, c.policy, c.rpcUrls, c.ignored], [['GOLD'], { pauseAfterSecs: 5 }, ['http://a', 'http://b'], []]);
+  // LAG_BPS no longer triggers anything: reported at start, not an exit
+  assert.deepStrictEqual(loadWatchConfig(['GOLD'], { ...env, LAG_BPS: '25' }).ignored, ['LAG_BPS']);
 });
 
 // --- step 0 of the delayed orders: the order window and the timing tools (D57) ---
@@ -904,6 +923,9 @@ test('clock lag: the update a push transaction carries, written or skipped, and 
   assert.deepStrictEqual(s.byHour, [{ hour: '2026-12-05T13', n: 2, min: 1, p50: 1, max: 2 }, { hour: '2026-12-05T14', n: 2, min: -1, p50: -1, max: 3 }]);
   assert.deepStrictEqual(s.pythnetGapSecs, [[1, 4]]);
 });
+
+// --- delayed orders: the executor, the relay, the instruction builders (src/selftest-orders.ts) ---
+registerOrderTests(test);
 
 (async () => {
   let failed = 0;

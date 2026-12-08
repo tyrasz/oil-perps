@@ -9,6 +9,8 @@ import {
   getLpPoolPDA,
   getLpPositionPDA,
   getMarketPDA,
+  getOrderPositionPDA,
+  getPendingOrderPDA,
   getUserAccountPDA,
   isProgramAccount,
 } from './pda';
@@ -71,5 +73,40 @@ describe('LP pool PDAs', () => {
     expect(new Set(pools).size).toBe(COMMODITIES.length);
     const pool = new PublicKey(OIL_POOL);
     expect(getLpPositionPDA(pool, OWNER, 1)[0].equals(getLpPositionPDA(pool, OWNER, 0)[0])).toBe(false);
+  });
+});
+
+describe('delayed-order PDAs (docs/lp-pool.md D57)', () => {
+  // Pinned in programs/perps-core (state/order.rs order_and_position_seeds),
+  // and in orderVectors.json with more nonces
+  const market = new PublicKey(OIL_MARKET);
+
+  it('derive the order and its Position from the order nonce', () => {
+    expect(getPendingOrderPDA(OWNER, market, 1n)[0].toBase58()).toBe('6PRXrpvS1xxEYcW6EpgNAqBa2rt3C1hPfM8R3ahhbSi3');
+    expect(getOrderPositionPDA(OWNER, market, 1n)[0].toBase58()).toBe('HDV5FU1bdGwjYRbdZmNv89npf6wrvinSYtbGkFecYzSs');
+  });
+
+  it('never give open_position\'s address for the same index, nor collide across owners, markets and nonces', () => {
+    const legacy = PublicKey.findProgramAddressSync(
+      [Buffer.from('position'), OWNER.toBuffer(), market.toBuffer(), Buffer.from([1, 0, 0, 0, 0, 0, 0, 0])],
+      PERPS_CORE_PROGRAM_ID
+    )[0];
+    expect(getOrderPositionPDA(OWNER, market, 1n)[0].equals(legacy)).toBe(false);
+    const gold = getCommodityMarket('GOLD');
+    const other = new PublicKey('So11111111111111111111111111111111111111112');
+    const all = [
+      getPendingOrderPDA(OWNER, market, 1n),
+      getOrderPositionPDA(OWNER, market, 1n),
+      getPendingOrderPDA(OWNER, market, 2n),
+      getPendingOrderPDA(OWNER, gold, 1n),
+      getPendingOrderPDA(other, market, 1n),
+    ].map(([k]) => k.toBase58());
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('take any u64 nonce and refuse what is not one', () => {
+    expect(() => getPendingOrderPDA(OWNER, market, (1n << 64n) - 1n)).not.toThrow();
+    expect(() => getPendingOrderPDA(OWNER, market, 1n << 64n)).toThrow(RangeError);
+    expect(() => getOrderPositionPDA(OWNER, market, -1n)).toThrow(RangeError);
   });
 });

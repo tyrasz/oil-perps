@@ -60,25 +60,36 @@ export function getVaultTokenAccountPDA(market: PublicKey): [PublicKey, number] 
   );
 }
 
-/**
- * Derive Position PDA
- * Seeds: ["position", owner_pubkey, market_pubkey, position_index_as_le_bytes]
- */
-export function getPositionPDA(
-  owner: PublicKey,
-  market: PublicKey,
-  positionIndex: number
-): [PublicKey, number] {
-  const indexBuffer = Buffer.alloc(8);
-  indexBuffer.writeBigUInt64LE(BigInt(positionIndex));
+/** A u64 as 8 little-endian bytes (an order nonce seed). */
+function u64Le(x: bigint): Buffer {
+  if (x < 0n || x >= 1n << 64n) throw new RangeError(`not a u64: ${x}`);
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(x);
+  return b;
+}
 
+/**
+ * A delayed order (docs/lp-pool.md D57): every kind (open, close, LP deposit,
+ * LP claim) is a PendingOrder at its owner's next nonce,
+ * `UserAccount.order_nonce + 1`, in that market.
+ * Seeds: ["order", owner, market, nonce (u64 LE)]
+ */
+export function getPendingOrderPDA(owner: PublicKey, market: PublicKey, nonce: bigint): [PublicKey, number] {
   return PublicKey.findProgramAddressSync(
-    [
-      Buffer.from('position'),
-      owner.toBuffer(),
-      market.toBuffer(),
-      indexBuffer,
-    ],
+    [Buffer.from('order'), owner.toBuffer(), market.toBuffer(), u64Le(nonce)],
+    PERPS_CORE_PROGRAM_ID
+  );
+}
+
+/**
+ * The Position an open order creates at commit (status Opening until it
+ * fills), keyed by the order's own nonce under its own prefix (D57 (12)),
+ * never by `Market.total_positions`, which any trader's fill bumps.
+ * Seeds: ["oposition", owner, market, nonce (u64 LE)]
+ */
+export function getOrderPositionPDA(owner: PublicKey, market: PublicKey, nonce: bigint): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('oposition'), owner.toBuffer(), market.toBuffer(), u64Le(nonce)],
     PERPS_CORE_PROGRAM_ID
   );
 }

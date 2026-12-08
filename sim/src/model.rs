@@ -718,14 +718,16 @@ pub fn add_margin(st: &mut St, u: &mut UserAccount, p: &mut Position, amount: u6
 }
 
 // --- open_position (§4.4) ---------------------------------------------------------------
+//
+// The single-instruction house open, kept for the differential test against
+// the engine's open_position (the sim's traders open through orders, D57).
 
+#[cfg(test)]
 #[derive(Clone)]
 pub struct OpenOut {
-    pub position: Position,
     pub exec: u64,
     pub notional: u64,
     pub fee: u64,
-    pub funding: Option<FundingEv>,
 }
 
 fn acceptable_ok(buy: bool, exec: u64, bound: u64) -> bool {
@@ -733,12 +735,71 @@ fn acceptable_ok(buy: bool, exec: u64, bound: u64) -> bool {
 }
 
 /// `Market::can_increase_*_oi`: `oi + pending + size <= max`, false on
-/// overflow. The sim commits no orders yet, so `pending` is 0 here.
+/// overflow; `pending` is the open orders' reserved OI on that side (D57 (1)).
 pub fn oi_fits(oi: u64, pending: u64, size: u64, max: u64) -> bool {
     oi.checked_add(pending).and_then(|x| x.checked_add(size)).map_or(false, |x| x <= max)
 }
 
+/// The price rule (D57): an update qualifies for target time `t` when
+/// `prev < t ≤ publish ≤ t + window`, written out from the design, not
+/// taken from the engine's `order_window`.
+pub fn order_window_ok(prev: i64, publish: i64, t: i64, window: i64) -> bool {
+    prev < t && t <= publish && publish as i128 <= t as i128 + window as i128
+}
+
+/// `pending_bad_debt_*` the engine treats as needing ADL.
+pub fn adl_required(pool: &LpPool) -> bool {
+    pool.pending_bad_debt_long > 0 || pool.pending_bad_debt_short > 0
+}
+
+/// `open_caps` (§4.4 steps 7–8) under the params `p`, on the valuation `v`:
+/// a net-raising open clears the bad-debt and drawdown freezes, then (with
+/// `exposure`) the net cap and the always-on weekend cap on capNAV, the
+/// weekend cap net of the trade's skew-premium shortfall at `exec` (D43);
+/// every open fits the per-account cap on its opened notional. With
+/// `exposure` (open_position and commits) everything is judged on cap option
+/// A's worst case: the net with every pending order on the open's side
+/// filled, and `house` counting the account's pending bounds (D57 (1)).
+/// Without it (an order's execution) only the freezes, on the real net.
+#[allow(clippy::too_many_arguments)]
+pub fn open_caps(st: &St, p: &PoolParams, v: &PoolView, side: Side, size: u64, oracle: u64, exec: u64, house: u64, opened: u64, drawdown: u64, exposure: bool) -> Result<(), Rej> {
+    let pending = match side {
+        Side::Long => st.m.pending_buy_size as i128,
+        Side::Short => -(st.m.pending_sell_size as i128),
+    };
+    let net = if exposure { v.net + pending } else { v.net };
+    let after = net + sign(side) * size as i128;
+    if after.unsigned_abs() > net.unsigned_abs() {
+        if adl_required(&st.pool) {
+            return Err(core("PoolAdlPending"));
+        }
+        if pm::dd_freeze(drawdown, p.dd_freeze_bps) {
+            return Err(core("PoolDrawdownFreeze"));
+        }
+        if !exposure {
+            return Ok(());
+        }
+        let nn = pm::ceil_u(after.unsigned_abs() * oracle as u128, ONE as u128);
+        if !pm::net_cap_ok(nn, p.k_net_bps, v.cap_nav) {
+            return Err(core("PoolExposureLimit"));
+        }
+        // Always on with the weekend bound (D43), not only inside W, against
+        // capNAV net of the trade's skew-premium shortfall (D43)
+        if pm::weekend_bound_on(p.weekend_cap_window_secs) {
+            let short = pm::premium_shortfall(net, after, oracle, exec, size, p.skew_scale, p.max_impact_bps).ok_or_else(overflow)?;
+            if !pm::weekend_cap_ok(nn, g_bps(&st.m, p), p.weekend_lp_loss_bps, v.cap_nav.saturating_sub(short)) {
+                return Err(core("PoolWeekendExposureLimit"));
+            }
+        }
+    }
+    if exposure && !pm::per_account_ok(house, opened, p.per_account_cap_bps, p.k_net_bps, v.cap_nav) {
+        return Err(core("AccountExposureLimit"));
+    }
+    Ok(())
+}
+
 /// open_position by `owner` (house path), with the account constraints first.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Side, size: u64, leverage: u32, acceptable_price: u64) -> Result<OpenOut, Rej> {
     if st.m.is_paused {
@@ -760,7 +821,7 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
         return Err(r);
     }
     let oracle = o.price;
-    let ev = crank(&mut st.m, oracle, now);
+    crank(&mut st.m, oracle, now);
     // `can_increase_*_oi`: the pending orders' reserved OI counts (D57 (1))
     let (oi, pending) = match side {
         Side::Long => (st.m.long_open_interest, st.m.pending_long_oi),
@@ -792,36 +853,8 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
     // account's pending bounds in its house notional (`open_caps`)
     let v = view_touch(st, oracle, now)?;
     let p = st.pool.params;
-    let pending = match side {
-        Side::Long => st.m.pending_buy_size as i128,
-        Side::Short => -(st.m.pending_sell_size as i128),
-    };
-    let net = v.net + pending;
-    let after = net + delta;
-    if after.unsigned_abs() > net.unsigned_abs() {
-        if st.pool.pending_bad_debt_long > 0 || st.pool.pending_bad_debt_short > 0 {
-            return Err(core("PoolAdlPending"));
-        }
-        if pm::dd_freeze(dd_now(&st.pool, &v), p.dd_freeze_bps) {
-            return Err(core("PoolDrawdownFreeze"));
-        }
-        let nn = pm::ceil_u(after.unsigned_abs() * oracle as u128, ONE as u128);
-        if !pm::net_cap_ok(nn, p.k_net_bps, v.cap_nav) {
-            return Err(core("PoolExposureLimit"));
-        }
-        // Always on with the weekend bound (D43), not only inside W
-        // Against capNAV net of the trade's skew-premium shortfall (D43)
-        if pm::weekend_bound_on(p.weekend_cap_window_secs) {
-            let short = pm::premium_shortfall(net, after, oracle, exec, size, p.skew_scale, p.max_impact_bps).ok_or_else(overflow)?;
-            if !pm::weekend_cap_ok(nn, g_bps(&st.m, &p), p.weekend_lp_loss_bps, v.cap_nav.saturating_sub(short)) {
-                return Err(core("PoolWeekendExposureLimit"));
-            }
-        }
-    }
     let house = u.house_entry_notional.checked_add(u.pending_house_notional).ok_or_else(overflow)?;
-    if !pm::per_account_ok(house, notional_exec, p.per_account_cap_bps, p.k_net_bps, v.cap_nav) {
-        return Err(core("AccountExposureLimit"));
-    }
+    open_caps(st, &p, &v, side, size, oracle, exec, house, notional_exec, dd_now(&st.pool, &v), true)?;
     // 9. Effects
     let total = margin + fee;
     u.collateral_balance -= total;
@@ -836,14 +869,7 @@ pub fn open(st: &mut St, u: &mut UserAccount, o: &OracleView, now: i64, side: Si
     st.m.total_trades += 1;
     u.total_positions += 1;
     u.total_trades += 1;
-    let position = Position {
-        owner: u.owner, market: Default::default(), side, size, collateral: margin, entry_price: exec, leverage,
-        realized_pnl: 0, last_funding_payment: f, opened_at: now, last_updated_at: now, status: PositionStatus::Open,
-        execution_source: ExecutionSource::OrderBook, bump: 0, opened_price: exec,
-        // The fill's update, which a liquidation's price may not predate (D57 (2))
-        close_order_nonce: 0, last_fill_publish_time: o.published_at,
-    };
-    Ok(OpenOut { position, exec, notional: notional_exec, fee, funding: ev })
+    Ok(OpenOut { exec, notional: notional_exec, fee })
 }
 
 /// `G_bps` (§3.1).
@@ -913,6 +939,23 @@ pub fn check_close_caps(m: &Market, pool: &LpPool, v: &PoolView, side: Side, siz
     Ok(())
 }
 
+/// Cap option A's close-path caps (D57 (1), `reserved_close_caps`): a close
+/// that does not raise the real |net| is never refused; one that does is
+/// judged by `check_close_caps` on the worst case for its direction, every
+/// pending order trading the same way filled (a long's close sells, so
+/// `net − pending_sell_size`; a short's buys, `net + pending_buy_size`).
+pub fn reserved_close_caps(st: &St, v: &PoolView, side: Side, size: u64, mark: u64, exec: u64) -> Result<(), Rej> {
+    let after = v.net - sign(side) * size as i128;
+    if after.unsigned_abs() <= v.net.unsigned_abs() {
+        return Ok(());
+    }
+    let net = match side {
+        Side::Long => v.net - st.m.pending_sell_size as i128,
+        Side::Short => v.net + st.m.pending_buy_size as i128,
+    };
+    check_close_caps(&st.m, &st.pool, &PoolView { net, ..*v }, side, size, mark, exec)
+}
+
 /// `ceil(opened_notional(x)·taker_fee, 10_000)` (D21, D22).
 pub fn slice_close_fee(p: &Position, x: u64, taker_fee: u32) -> u64 {
     pm::ceil_u(opened_notional(p, x) as u128 * taker_fee as u128, 10_000) as u64
@@ -924,6 +967,13 @@ pub fn slice_close_fee(p: &Position, x: u64, taker_fee: u32) -> u64 {
 /// pending age and the position. Every refusal comes before any write.
 #[allow(clippy::too_many_arguments)]
 pub fn settle_close(st: &mut St, p: &mut Position, u: &mut UserAccount, mark: u64, exec: u64, rule_time: i64, now: i64) -> Result<CloseOut, Rej> {
+    settle_close_with(st, p, u, mark, exec, rule_time, now, true)
+}
+
+/// `settle_close`, the close-path caps checked (`reserved_close_caps`) only
+/// with `caps`: a close order's execution checks none, its commit did (D57 (1)).
+#[allow(clippy::too_many_arguments)]
+pub fn settle_close_with(st: &mut St, p: &mut Position, u: &mut UserAccount, mark: u64, exec: u64, rule_time: i64, now: i64, caps: bool) -> Result<CloseOut, Rej> {
     let is_settled = settled(&st.m);
     let (side, size, c) = (p.side, p.size, p.collateral);
     let v = view(&st.pool, &st.m, mark, rule_time)?;
@@ -933,8 +983,8 @@ pub fn settle_close(st: &mut St, p: &mut Position, u: &mut UserAccount, mark: u6
     if total > 0 && in_profit_close_quiet(&st.m, &st.pool.params, rule_time) {
         return Err(core("ProfitCloseQuiet"));
     }
-    if !is_settled {
-        check_close_caps(&st.m, &st.pool, &v, side, size, mark, exec)?;
+    if !is_settled && caps {
+        reserved_close_caps(st, &v, side, size, mark, exec)?;
     }
     let (p_eff, solvency_hc, bad_debt_hc) = if total > 0 {
         let po = pay_profit(&mut st.pool, &v, side, to_u64(total)?, false)?;
@@ -1844,6 +1894,20 @@ pub fn diff_user(engine: &UserAccount, model: &UserAccount) -> Vec<String> {
         out, engine, model, collateral_balance, total_positions, total_trades, realized_pnl, house_entry_notional,
         order_nonce, reserved_collateral, pending_house_notional,
     );
+    out
+}
+
+/// A PendingOrder as commit wrote it against the model's (the bump aside).
+pub fn diff_order(engine: &perps_core::state::PendingOrder, model: &perps_core::state::PendingOrder) -> Vec<String> {
+    let mut out = Vec::new();
+    diff_fields!(out, engine, model,
+        owner, market, kind, leverage, nonce, size, position, acceptable_price, max_collateral, reserved, keeper_fee, feed_id,
+        oracle_program, anchor_publish_time, committed_at, target_time, exec_deadline, referrer, referral_discount_bps,
+        referral_reward_bps, open_fee_bps, min_shares_out, skew_scale, max_impact_bps, dd_freeze_bps, nps_peak, nps_peak_at,
+    );
+    if engine.side != model.side {
+        out.push(format!("side: engine {}, model {}", engine.side as u8, model.side as u8));
+    }
     out
 }
 

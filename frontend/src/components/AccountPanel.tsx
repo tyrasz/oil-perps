@@ -1,7 +1,7 @@
 import { useWallet } from '@solana/wallet-adapter-react';
 import { usePositions } from '../hooks/usePositions';
 
-/** Header account summary: free balance, realized PnL and the open positions' unrealized PnL at mark. */
+/** Header account summary: free balance, what pending orders reserve, realized PnL and the open positions' unrealized PnL at mark. */
 export function AccountPanel() {
   const { connected } = useWallet();
   const { userAccount, positions } = usePositions();
@@ -20,6 +20,12 @@ export function AccountPanel() {
         <span className="label">Balance</span>
         <span className="value">${userAccount?.collateralBalance.toFixed(2) || '0.00'}</span>
       </div>
+      {(userAccount?.reservedCollateral ?? 0) > 0 && (
+        <div className="account-stat">
+          <span className="label" title="Held by pending orders until their outcome (docs/lp-pool.md D57)">Reserved in pending orders</span>
+          <span className="value">${userAccount!.reservedCollateral!.toFixed(2)}</span>
+        </div>
+      )}
       <div className="account-stat">
         <span className="label" title="Closed and settled positions">Realized PnL</span>
         <span className={`value ${sign(realized)}`}>${realized.toFixed(2)}</span>

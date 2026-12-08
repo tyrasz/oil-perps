@@ -2,7 +2,7 @@
 //! `#[derive(Accounts)]` structs in programs/perps-core/src/instructions
 //! (and target/idl/perps_core.json once generated).
 
-use crate::state::anchor_discriminator;
+use crate::state::{anchor_discriminator, PendingOrderData};
 use crate::{get_lp_pool_pda, get_user_account_pda, get_vault_pda, get_vault_token_pda};
 use solana_client::rpc_client::RpcClient;
 use solana_sdk::{
@@ -12,6 +12,7 @@ use solana_sdk::{
     signature::{Keypair, Signature, Signer},
     transaction::Transaction,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type KeeperResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -27,11 +28,16 @@ pub const ERR_SETTLE_WOULD_BANKRUPT: u32 = 6073;
 /// `PerpsError::FundingNotDue` (6082 = 0x17c2).
 pub const ERR_FUNDING_NOT_DUE: u32 = 6082;
 
+/// Anchor's `AccountNotInitialized` (3012 = 0xbc4): an account the
+/// instruction needs is gone. For a cancel it is the order, which an
+/// executor or the owner resolved first.
+pub const ERR_ACCOUNT_NOT_INITIALIZED: u32 = 3012;
+
 /// `PerpsError` codes of the delayed orders (docs/lp-pool.md D57), appended
 /// after `OracleChangeTimelocked` (6096) so every earlier code stays put.
 /// `error_codes_match_errors_rs` pins them against errors.rs. The
 /// liquidator's refusal classifier matches `OraclePriceBeforeFill`; the
-/// `cancel_expired` sweep will match the others.
+/// cancel sweep (orders.rs) matches `BeforeExecDeadline`.
 #[allow(dead_code)]
 pub mod order_errors {
     pub const ERR_ORDER_NOT_READY: u32 = 6097;
@@ -193,10 +199,84 @@ pub fn write_off_bad_debt(program_id: &Pubkey, signer: &Pubkey, market: &Pubkey)
     }
 }
 
+/// `cancel_expired()` (opens and closes, D57): signer, owner, user_account,
+/// market (writable), position, order. No arguments.
+pub fn cancel_expired(program_id: &Pubkey, signer: &Pubkey, order_key: &Pubkey, o: &PendingOrderData) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*signer, true),
+            AccountMeta::new(o.owner, false),
+            AccountMeta::new(get_user_account_pda(program_id, &o.owner, &o.market).0, false),
+            AccountMeta::new(o.market, false),
+            AccountMeta::new(o.position, false),
+            AccountMeta::new(*order_key, false),
+        ],
+        data: anchor_discriminator("global", "cancel_expired").to_vec(),
+    }
+}
+
+/// `cancel_expired_lp()` (LP deposits and claims, D57 (8)): signer, owner,
+/// user_account, market (read-only), lp_position, order. cancel_expired
+/// refuses LP orders: its `position` is a typed Position.
+pub fn cancel_expired_lp(program_id: &Pubkey, signer: &Pubkey, order_key: &Pubkey, o: &PendingOrderData) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*signer, true),
+            AccountMeta::new(o.owner, false),
+            AccountMeta::new(get_user_account_pda(program_id, &o.owner, &o.market).0, false),
+            AccountMeta::new_readonly(o.market, false),
+            AccountMeta::new(o.position, false),
+            AccountMeta::new(*order_key, false),
+        ],
+        data: anchor_discriminator("global", "cancel_expired_lp").to_vec(),
+    }
+}
+
+/// The cancel instruction for an order's kind.
+pub fn cancel_order(program_id: &Pubkey, signer: &Pubkey, order_key: &Pubkey, o: &PendingOrderData) -> Instruction {
+    if o.is_lp() {
+        cancel_expired_lp(program_id, signer, order_key, o)
+    } else {
+        cancel_expired(program_id, signer, order_key, o)
+    }
+}
+
+/// The compute-unit price every keeper transaction bids, in micro-lamports
+/// (KEEPER_PRIORITY_FEE; 0 = none), set once at start.
+static PRIORITY_FEE: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_priority_fee(micro_lamports: u64) {
+    PRIORITY_FEE.store(micro_lamports, Ordering::Relaxed);
+}
+
+/// The ComputeBudget program (ComputeBudget111111111111111111111111111111).
+pub const COMPUTE_BUDGET_PROGRAM: Pubkey = Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+
+/// `SetComputeUnitPrice(micro_lamports)`: instruction tag 3, then the price as a u64 LE.
+pub fn set_compute_unit_price(micro_lamports: u64) -> Instruction {
+    let mut data = vec![3u8];
+    data.extend_from_slice(&micro_lamports.to_le_bytes());
+    Instruction { program_id: COMPUTE_BUDGET_PROGRAM, accounts: vec![], data }
+}
+
+/// `ixs` with the priority-fee instruction first, when a fee is set.
+pub fn with_priority(ixs: Vec<Instruction>) -> Vec<Instruction> {
+    let fee = PRIORITY_FEE.load(Ordering::Relaxed);
+    if fee == 0 {
+        return ixs;
+    }
+    let mut out = Vec::with_capacity(ixs.len() + 1);
+    out.push(set_compute_unit_price(fee));
+    out.extend(ixs);
+    out
+}
+
 /// Sign with the keeper, send and confirm one instruction.
 pub fn send(client: &RpcClient, keypair: &Keypair, ix: Instruction) -> KeeperResult<Signature> {
     let blockhash = client.get_latest_blockhash()?;
-    let tx = Transaction::new_signed_with_payer(&[ix], Some(&keypair.pubkey()), &[keypair], blockhash);
+    let tx = Transaction::new_signed_with_payer(&with_priority(vec![ix]), Some(&keypair.pubkey()), &[keypair], blockhash);
     Ok(client.send_and_confirm_transaction(&tx)?)
 }
 
@@ -217,7 +297,7 @@ pub fn send_batch(client: &RpcClient, keypair: &Keypair, ixs: Vec<Instruction>, 
     let mut out: Vec<Option<KeeperResult<Signature>>> = Vec::with_capacity(ixs.len());
     let mut pending: Vec<(usize, Signature)> = Vec::new();
     for (i, ix) in ixs.into_iter().enumerate() {
-        let tx = Transaction::new_signed_with_payer(&[ix], Some(&keypair.pubkey()), &[keypair], blockhash);
+        let tx = Transaction::new_signed_with_payer(&with_priority(vec![ix]), Some(&keypair.pubkey()), &[keypair], blockhash);
         match client.send_transaction(&tx) {
             Ok(sig) => {
                 out.push(None);
@@ -335,5 +415,44 @@ mod tests {
         assert!(is_settle_race("Error processing Instruction 0: custom program error: 0x177c"));
         assert!(is_settle_race("custom program error: 0x17b8") && is_settle_race("custom program error: 0x17b9"));
         assert!(!is_settle_race("custom program error: 0x178b")); // MarketClosed is not a race
+    }
+
+    /// The cancel builders against the committed IDL (frontend/src/idl/perps_core.json):
+    /// discriminator, account count and order, signer and writable flags.
+    #[test]
+    fn cancel_builders_match_the_idl() {
+        let idl: serde_json::Value = serde_json::from_str(include_str!("../../../frontend/src/idl/perps_core.json")).unwrap();
+        let spec = |name: &str| idl["instructions"].as_array().unwrap().iter().find(|i| i["name"] == name).unwrap().clone();
+        let program = Pubkey::new_unique();
+        let (signer, key) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let o = PendingOrderData { owner: Pubkey::new_unique(), market: Pubkey::new_unique(), position: Pubkey::new_unique(), ..Default::default() };
+        let lp = PendingOrderData { kind: PendingOrderData::KIND_LP_WITHDRAW, ..o };
+        for (name, ix) in [("cancel_expired", cancel_order(&program, &signer, &key, &o)), ("cancel_expired_lp", cancel_order(&program, &signer, &key, &lp))] {
+            let s = spec(name);
+            let want: Vec<u8> = s["discriminator"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
+            assert_eq!(ix.data, want, "{}", name);
+            assert_eq!(anchor_discriminator("global", name).to_vec(), want);
+            let accounts = s["accounts"].as_array().unwrap();
+            assert_eq!(ix.accounts.len(), accounts.len(), "{}", name);
+            for (a, m) in accounts.iter().zip(&ix.accounts) {
+                assert_eq!(m.is_signer, a["signer"].as_bool().unwrap_or(false), "{}.{}", name, a["name"]);
+                assert_eq!(m.is_writable, a["writable"].as_bool().unwrap_or(false), "{}.{}", name, a["name"]);
+            }
+            let keys: Vec<Pubkey> = ix.accounts.iter().map(|a| a.pubkey).collect();
+            assert_eq!(keys, vec![signer, o.owner, get_user_account_pda(&program, &o.owner, &o.market).0, o.market, o.position, key]);
+        }
+    }
+
+    #[test]
+    fn priority_fee_prefixes_the_compute_unit_price() {
+        let ix = sweep_insurance_excess(&Pubkey::new_unique(), &Pubkey::new_unique(), &Pubkey::new_unique());
+        assert_eq!(with_priority(vec![ix.clone()]).len(), 1);
+        set_priority_fee(5_000);
+        let out = with_priority(vec![ix.clone()]);
+        set_priority_fee(0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].program_id.to_string(), "ComputeBudget111111111111111111111111111111");
+        assert_eq!(out[0].data, [3, 0x88, 0x13, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(out[1], ix);
     }
 }

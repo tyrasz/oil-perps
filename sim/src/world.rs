@@ -8,7 +8,7 @@ use crate::chain::Chain;
 use crate::checks::CheckBook;
 use crate::ledger::Ledger;
 use crate::metrics::Metrics;
-use crate::oracle::{Oracle, OracleConfig};
+use crate::oracle::{Oracle, OracleConfig, PythUpdate};
 use crate::predict::{OracleView, Rej};
 use crate::scenario::Scenario;
 use crate::support::*;
@@ -57,6 +57,10 @@ async fn prime_native_stubs() {
     solana_sdk::native_stubs::install();
 }
 
+/// What each LP wallet holds besides its deposit, for the keeper fees its
+/// orders reserve (D57 (5)).
+const LP_FEE_ALLOWANCE: u64 = 10 * USDC;
+
 /// mm-registry's deploy defaults: 50 bps band, 15 s oracle, $50k per fill, the taker signs.
 pub fn mm_venue_params() -> VenueParams {
     VenueParams { min_signers: 1, ..default_venue_params() }
@@ -77,12 +81,20 @@ pub struct Sim {
     pub oracle_rng: StdRng,
     pub cfg: Config,
     pub oracle: Oracle,
-    /// Last published oracle price (6 dp) and confidence
+    /// What the market's pinned feed account holds (6 dp): written by the
+    /// tick's publication, by the executor's qualifying updates and by the
+    /// pusher's heartbeat (D57); `px`, `conf` and `published_at` mirror it
+    pub pinned: PythUpdate,
     pub px: u64,
     pub conf: u64,
     pub published_at: i64,
     pub now: i64,
     pub tick: u64,
+    /// The run's first clock and the last second the current tick may use:
+    /// the clock steps on an absolute grid (`start_time + tick·tick_secs`)
+    /// and intra-tick steps (executions, probes) stay before the next one
+    pub start_time: i64,
+    pub tick_end: i64,
     pub history: Vec<u64>,
     pub registry: Pubkey,
     pub mm_venue: Pubkey,
@@ -120,14 +132,22 @@ pub struct Sim {
     pub last_failure: Option<crate::chain::TxFailure>,
     /// The last transaction's logs (its events)
     pub last_logs: Vec<String>,
+    /// The last close order filled: its position and what it realized
+    pub last_close: Option<(usize, crate::model::CloseOut)>,
     /// The end-of-run unwind has started
     pub unwinding: bool,
+    /// The step being checked is the fill of a close its commit did not
+    /// judge (`TrackedPending::commit_judged`): invariant 15's tracker files
+    /// it as `exit_rule`, not `order_fill`
+    pub exit_rule_fill: bool,
 }
 
 /// An LP: the harness's wallet (token account, LpPosition) and what it put in and took out.
 pub struct LpWallet {
     pub name: String,
     pub lp: Lp,
+    /// Its UserAccount in the market: LP orders reserve from and pay into it (D57 (8))
+    pub user: Pubkey,
     pub minted: u64,
     pub persona: crate::agents::LpPersona,
     /// When it last tried a flow on its own (agents.rs paces itself)
@@ -137,8 +157,8 @@ pub struct LpWallet {
 }
 
 impl LpWallet {
-    pub fn new(name: &str, lp: Lp, minted: u64, persona: crate::agents::LpPersona) -> LpWallet {
-        LpWallet { name: name.into(), lp, minted, persona, last_try: 0, tries: Default::default() }
+    pub fn new(name: &str, lp: Lp, user: Pubkey, minted: u64, persona: crate::agents::LpPersona) -> LpWallet {
+        LpWallet { name: name.into(), lp, user, minted, persona, last_try: 0, tries: Default::default() }
     }
 }
 
@@ -173,6 +193,9 @@ impl Sim {
         // with the protocol's $1M at t0 (D11, docs/lp-pool.md §16.7)
         let mut base = start_with(pt, crate::chain::pool_params()).await;
         configure(&mut base, cme_config()).await.expect("CME schedule and weekend margins");
+        // The harness's test markets charge no keeper fee; the sim's charges
+        // the default (D57 (5)), so the fee rule is exercised
+        set_keeper_fee(&mut base, perps_core::state::DEFAULT_KEEPER_FEE).await;
         let admin = base.admin.insecure_clone();
 
         // mm-registry, as in its tests
@@ -201,17 +224,22 @@ impl Sim {
         let mut rng = StdRng::seed_from_u64(cfg.seed);
         let now = now(&mut base).await;
         let seed_lp = Lp { kp: base.seed_lp.kp.insecure_clone(), tokens: base.seed_lp.tokens, position: base.seed_lp.position };
-        let seed = LpWallet::new("protocol-seed", seed_lp, LP_SEED, crate::agents::LpPersona::Seed);
+        ensure_user(&mut base, &seed_lp.kp).await;
+        let seed_user = user_pda(&seed_lp.key(), &base.market);
+        let seed = LpWallet::new("protocol-seed", seed_lp, seed_user, LP_SEED, crate::agents::LpPersona::Seed);
         let (weekend_gap, daily_gap) = cfg.scenario.gaps();
         let oracle_cfg = OracleConfig { weekend_gap, daily_gap, ..OracleConfig::default() };
         let mut sim = Sim {
             chain: Chain::new(base),
-            oracle: Oracle::new(oracle_cfg, OIL_PRICE),
+            oracle: Oracle::new(oracle_cfg, OIL_PRICE, cfg.seed),
+            pinned: PythUpdate { price: usd(OIL_PRICE), conf: 0, publish_time: now, prev_publish_time: now },
             px: usd(OIL_PRICE),
             conf: 0,
             published_at: now,
             now,
             tick: 0,
+            start_time: now,
+            tick_end: now + cfg.tick_secs - 1,
             history: Vec::new(),
             registry,
             mm_venue,
@@ -237,7 +265,9 @@ impl Sim {
             pool_stats: Default::default(),
             last_failure: None,
             last_logs: Vec::new(),
+            last_close: None,
             unwinding: false,
+            exit_rule_fill: false,
             rng: StdRng::seed_from_u64(rng.gen()),
             oracle_rng: StdRng::seed_from_u64(cfg.seed ^ 0x6f72_6163_6c65),
             cfg,
@@ -261,9 +291,13 @@ impl Sim {
             lps.push(("lp-buffer", 50_000 * USDC, crate::agents::LpPersona::Sandwich));
         }
         for (name, usdc, persona) in lps {
+            // Its deposit, and the keeper fees its orders reserve (D57 (5))
+            let usdc = usdc + LP_FEE_ALLOWANCE;
             let w = lp(sim.chain.base(), usdc).await;
+            ensure_user(sim.chain.base(), &w.kp).await;
+            let user = user_pda(&w.key(), &sim.chain.base.market);
             sim.total_minted += usdc;
-            sim.lps.push(LpWallet::new(name, w, usdc, persona));
+            sim.lps.push(LpWallet::new(name, w, user, usdc, persona));
         }
         sim.vault_expected = vault_token_balance(sim.chain.base()).await as i128;
         sim.shadow = Some(sim.st().await);
@@ -389,6 +423,17 @@ impl Sim {
         load(self.chain.base(), address).await
     }
 
+    /// LP wallet `lp`'s UserAccount (D57 (8)).
+    pub async fn lp_user(&mut self, lp: usize) -> UserAccount {
+        let u = self.lps[lp].user;
+        load(self.chain.base(), u).await
+    }
+
+    /// LP wallet `lp` as a trader in the market (its token account and UserAccount).
+    pub fn lp_trader(&self, lp: usize) -> Trader {
+        self.lps[lp].lp.trader(&self.chain.base.market)
+    }
+
     pub async fn user_of(&mut self, agent: usize) -> UserAccount {
         let u = self.agents[agent].t.user;
         load(self.chain.base(), u).await
@@ -404,9 +449,48 @@ impl Sim {
         crate::schedule::is_open(self.now)
     }
 
-    /// The oracle as last published.
+    /// The pinned feed as it stands.
     pub fn ov(&self) -> OracleView {
         OracleView { price: self.px, conf: self.conf, published_at: self.published_at }
+    }
+
+    /// Write `u` into the market's pinned feed account (a Full update for
+    /// the market's feed id under the oracle program, at expo −8, with its
+    /// own prev_publish_time), as the pusher or the executor posts it.
+    pub fn write_pinned(&mut self, u: PythUpdate) {
+        let view = update_view(OIL_FEED_ID, u.price as i64 * 100, u.conf * 100, -8, u.publish_time, u.prev_publish_time);
+        let oracle = self.chain.base.oracle;
+        self.chain.base.ctx.set_account(&oracle, &AccountSharedData::from(feed_account(view.to_bytes(), PYTH_PROGRAM)));
+        self.pinned = u;
+        self.px = u.price;
+        self.conf = u.conf;
+        self.published_at = u.publish_time;
+    }
+
+    /// Move the chain's clock forward to `t` (never back).
+    pub async fn move_clock(&mut self, t: i64) {
+        if t > self.now {
+            self.now = t;
+            let base = self.chain.base();
+            let mut clock: Clock = base.ctx.banks_client.get_sysvar().await.unwrap();
+            clock.unix_timestamp = t;
+            base.ctx.set_sysvar(&clock);
+        }
+    }
+
+    /// Seconds left in the tick for intra-tick steps.
+    pub fn room(&self) -> i64 {
+        self.tick_end - self.now
+    }
+
+    /// The pusher's heartbeat: the latest Pythnet update at or before the
+    /// clock into the pinned account, when it is newer than what it holds.
+    pub fn heartbeat(&mut self) {
+        if let Some(u) = self.oracle.latest_at_or_before(self.now) {
+            if u.publish_time > self.pinned.publish_time {
+                self.write_pinned(u);
+            }
+        }
     }
 
     /// Whether the oracle passes the engine's checks (venue age `max_age`) now.
@@ -438,17 +522,6 @@ impl Sim {
             lp_pool: b.lp_pool,
         };
         ix(perps_core::ID, accounts, perps_core::instruction::DepositCollateral { amount })
-    }
-
-    pub fn withdraw_ix(&self, agent: usize, amount: u64) -> Instruction {
-        let t = &self.agents[agent].t;
-        let b = &self.chain.base;
-        let accounts = perps_core::accounts::WithdrawCollateral {
-            owner: t.key(), user_account: t.user, market: b.market, vault: b.vault,
-            vault_token_account: b.vault_token, user_token_account: t.tokens, token_program: spl_token::ID,
-            lp_pool: b.lp_pool,
-        };
-        ix(perps_core::ID, accounts, perps_core::instruction::WithdrawCollateral { amount })
     }
 
     /// liquidate by `liquidator`, its reward to `reward_to` (the keeper's wallet,

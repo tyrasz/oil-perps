@@ -697,24 +697,27 @@ async fn mm_positions_close_and_liquidate_like_any_other() {
     let quote = env.quote().await;
     let keeper = trader(&mut env.base, 0).await;
 
-    // MM long 10 @ $74.97 with 75_000_000; closing at $75 pays collateral + $0.30 - 5 bps of $749.70
+    // MM long 10 @ $74.97 with 75_000_000; closing at $75 (an order, paid
+    // into the free balance, D57) pays collateral + $0.30 - 5 bps of $749.70
     let fa = env.fill(quote, sell(10)).await.unwrap();
-    let mm_tokens = env.mm.t.tokens;
+    let mm = env.mm.key();
+    let free = user(&mut env.base, &mm).await.collateral_balance;
     close(&mut env.base, &env.mm.t, fa.maker_position).await.unwrap();
-    assert_eq!(token_balance(&mut env.base, mm_tokens).await, 75_000_000 + 300_000 - 374_850);
+    assert_eq!(user(&mut env.base, &mm).await.collateral_balance - free, 75_000_000 + 300_000 - 374_850);
     assert_eq!(position(&mut env.base, fa.maker_position).await.status as u8, PositionStatus::Closed as u8);
 
     // MM short 10 @ $75.03 at 10x; at $79 it is under maintenance margin
     let fa = env.fill(quote, buy(10)).await.unwrap();
     set_price(&mut env.base, 79.0).await;
-    let mm = env.mm.key();
     liquidate(&mut env.base, &keeper, &mm, fa.maker_position).await.unwrap();
     assert_eq!(position(&mut env.base, fa.maker_position).await.status as u8, PositionStatus::Liquidated as u8);
     // liquidation_fee (1%) of the maintenance margin (5%) on $750.30
     assert_eq!(token_balance(&mut env.base, keeper.tokens).await, 375_150);
-    // The taker's winning leg still closes, paid from the vault
+    // The taker's winning leg still closes, paid into its free balance
+    let taker = env.taker.key();
+    let free = user(&mut env.base, &taker).await.collateral_balance;
     close(&mut env.base, &env.taker, fa.taker_position).await.unwrap();
-    assert!(token_balance(&mut env.base, env.taker.tokens).await > 75_330_000);
+    assert!(user(&mut env.base, &taker).await.collateral_balance - free > 75_330_000);
 }
 
 /// 8.3 #8: the bond is not tied to open positions.
@@ -763,19 +766,27 @@ async fn fills_do_not_invalidate_prebuilt_fills() {
     let w_kp = w.t.kp.insecure_clone();
     let w_quote = env.post_quote(&w_kp, quote_params()).await.unwrap();
 
-    // W builds and signs a taker fill against the env MM ...
+    // W builds and signs a taker fill against the env MM, and builds a
+    // commit_order (D57) ...
     let mm = env.mm.key();
     let (ixs, fa) = env.fill_tx(&w.key(), &mm, quote, buy(2), |_| {}).await;
     let blockhash = env.base.ctx.get_new_latest_blockhash().await.unwrap();
     let prebuilt = Transaction::new_signed_with_payer(&ixs, Some(&w.key()), &[&w_kp], blockhash);
-    // ... then is the maker in another fill, and in an open_position landing first
+    let (a, maxc) = open_bounds(&mut env.base, 0, CONTRACT, 5_000, 0).await;
+    let (commit, order) = commit_ix(&mut env.base, &w.key(), 0, CONTRACT, 5_000, a, maxc).await;
+    // ... then is the maker in another fill, and the commit lands and its
+    // open fills before the prebuilt fill: the order is seeded by W's own
+    // order nonce, which no fill moves (D57 (12))
     let taker = env.taker.kp.insecure_clone();
     let (ixs2, _) = env.fill_tx(&taker.pubkey(), &w.key(), w_quote, buy(2), |_| {}).await;
     send_as(&mut env.base.ctx, &taker, &ixs2, &[]).await.unwrap();
-    open(&mut env.base, &w.t, 0, 1, 5).await.unwrap();
+    send(&mut env.base.ctx, &[commit], &[&w_kp]).await.unwrap();
+    let opened = load_order(&mut env.base, order).await.position;
+    execute_at(&mut env.base, &w.t, order).await.filled();
     env.base.ctx.banks_client.process_transaction(prebuilt).await.unwrap();
     support::watch_buckets(&mut env.base.ctx, &ixs).await;
     assert_eq!(position(&mut env.base, fa.taker_position).await.owner, w.key());
+    assert_eq!(position(&mut env.base, opened).await.status as u8, PositionStatus::Open as u8);
 }
 
 /// Section 5.3: a two-quote sweep fits in one legacy transaction.

@@ -35,8 +35,8 @@ const K: u64 = 1_000 * USDC;
 /// Sun 2026-11-15 18:00 ET: the weekly reopen.
 const SUNDAY_OPEN: i64 = FRIDAY_CLOSE + 49 * 3_600;
 
-/// A house position of `t`, opened at once (open_position) at the pinned
-/// price.
+/// A house position of `t`, opened through an order (the `open` wrapper:
+/// commit, then executed at t* at the pinned price).
 async fn house(base: &mut Base, t: &Trader, side: u8, contracts: u64, leverage_x: u32) -> Pubkey {
     open(base, t, side, contracts, leverage_x).await.unwrap()
 }
@@ -99,16 +99,17 @@ async fn execute_close_credits_collateral_not_tokens() {
     let (ix, order) = commit_close_ix_for(&mut base, &alice.key(), pos, 0).await;
     let ev: Vec<OrderCommitted> = send_events(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap();
     let o = load_order(&mut base, order).await;
-    assert_eq!((o.kind, o.side as u8, o.nonce, o.size, o.position), (OrderKind::Close, LONG, 1, 100 * CONTRACT, pos));
+    // Nonce 2: the house open was alice's first order
+    assert_eq!((o.kind, o.side as u8, o.nonce, o.size, o.position), (OrderKind::Close, LONG, 2, 100 * CONTRACT, pos));
     assert_eq!((o.acceptable_price, o.max_collateral, o.leverage, o.reserved, o.keeper_fee), (0, 0, 0, KEEPER_FEE, KEEPER_FEE));
     assert_eq!((o.referrer, o.referral_discount_bps, o.referral_reward_bps), (Pubkey::default(), 0, 0));
     assert_eq!((o.committed_at, o.anchor_publish_time, o.target_time, o.exec_deadline), (t_c, t_c, t_c + DELAY, t_c + DELAY + WINDOW + EXEC_GRACE_SECS));
     assert_eq!((ev.len(), ev[0].kind, ev[0].side, ev[0].size, ev[0].reserved), (1, 1, LONG, 100 * CONTRACT, KEEPER_FEE));
-    assert_eq!(position(&mut base, pos).await.close_order_nonce, 1);
+    assert_eq!(position(&mut base, pos).await.close_order_nonce, 2);
     let m = market(&mut base).await;
     assert_eq!((m.pending_sell_size, m.pending_buy_size, m.pending_long_oi, m.pending_short_oi), (100 * CONTRACT, 0, 0, 0));
     let u = user(&mut base, &alice.key()).await;
-    assert_eq!((u.collateral_balance, u.reserved_collateral, u.order_nonce, u.pending_house_notional), (free0 - KEEPER_FEE, KEEPER_FEE, 1, 0));
+    assert_eq!((u.collateral_balance, u.reserved_collateral, u.order_nonce, u.pending_house_notional), (free0 - KEEPER_FEE, KEEPER_FEE, 2, 0));
     // A close-pending position takes more margin
     add_margin(&mut base, &alice, pos, USDC).await.unwrap();
     assert_eq!(position(&mut base, pos).await.collateral, 751 * USDC);
@@ -125,7 +126,7 @@ async fn execute_close_credits_collateral_not_tokens() {
     assert_eq!((e.kind, e.position, e.oracle_price, e.fill_price, e.exec_price), (1, pos, usd(76.0), usd(76.0), usd(76.0)));
     assert_eq!((e.keeper_fee, e.refund), (KEEPER_FEE, KEEPER_FEE));
     if is_sbf() {
-        // close_position's line, byte for byte (D9): Settlement is the payout
+        // The D9 close line, byte for byte: Settlement is the payout
         // before the keeper fee
         let line = format!("Program log: Position closed: PnL={}, Funding=0, Fee=3750000, Settlement={}", 100 * USDC, payout);
         assert!(logs.contains(&line), "{:?}", logs);
@@ -151,7 +152,7 @@ async fn execute_close_credits_collateral_not_tokens() {
 /// Every refusal of commit_close, each leaving the user, the market and the
 /// position as they were: the nonce, another owner, the pinned account,
 /// ClockBehindFeed, an Opening position (PositionNotOpen), a second close
-/// (ClosePending, which close_position also refuses now), a closed position,
+/// (ClosePending), a closed position,
 /// a closed session at the clock and at t*, settlement. A paused market
 /// takes a close, and executes it.
 #[tokio::test]
@@ -164,9 +165,11 @@ async fn commit_close_refusals() {
     let p4 = house(&mut base, &alice, SHORT, 5, 10).await;
     let keys = [alice.user, base.market, pos];
     let refused = |r: Result<(), BanksClientError>| custom_error(r);
+    // The four house opens took alice's nonces 1 to 4
+    let n = next_nonce(&mut base, &alice.key()).await;
     let cases: Vec<(&str, Pubkey, CommitCloseParams, u32)> = vec![
-        ("stale nonce", alice.key(), close_params(0, 0), perr(PerpsError::OrderNonceMismatch)),
-        ("skipped nonce", alice.key(), close_params(2, 0), perr(PerpsError::OrderNonceMismatch)),
+        ("stale nonce", alice.key(), close_params(n - 1, 0), perr(PerpsError::OrderNonceMismatch)),
+        ("skipped nonce", alice.key(), close_params(n + 1, 0), perr(PerpsError::OrderNonceMismatch)),
         ("not the owner", bob.key(), close_params(1, 0), perr(PerpsError::Unauthorized)),
     ];
     for (what, signer, params, want) in cases {
@@ -177,7 +180,7 @@ async fn commit_close_refusals() {
         assert_eq!(snapshot(&mut base, &keys).await, before, "{}", what);
     }
     // Not the pinned account
-    let mut ix = commit_close_ix(&base, &alice.key(), pos, close_params(1, 0), None);
+    let mut ix = commit_close_ix(&base, &alice.key(), pos, close_params(n, 0), None);
     ix.accounts[5].pubkey = Pubkey::new_unique();
     assert_eq!(refused(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::InvalidOracleAccount));
     // ClockBehindFeed: the pinned feed min_delay + 1 ahead of the clock
@@ -191,12 +194,10 @@ async fn commit_close_refusals() {
     let opening = load_order(&mut base, open_order).await.position;
     assert_eq!(commit_err(commit_close(&mut base, &alice, opening, 0).await), perr(PerpsError::PositionNotOpen));
 
-    // A close commits; a second is ClosePending, and so is close_position
+    // A close commits; a second is ClosePending
     let order = commit_close(&mut base, &alice, pos, 0).await.unwrap();
-    assert_eq!(position(&mut base, pos).await.close_order_nonce, 2);
+    assert_eq!(position(&mut base, pos).await.close_order_nonce, n + 1);
     assert_eq!(commit_err(commit_close(&mut base, &alice, pos, 0).await), perr(PerpsError::ClosePending));
-    let ix = close_ix(&base, &alice, pos);
-    assert_eq!(refused(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::ClosePending));
     // A closed position
     let gone = house(&mut base, &alice, SHORT, 1, 10).await;
     close(&mut base, &alice, gone).await.unwrap();
@@ -525,8 +526,8 @@ async fn others_caused_close_misses_charge_no_fee() {
 /// Cap option A on closes (D57 (1)). The net cap, and the weekend cap with
 /// the weekend bound on, bind at commit on the
 /// worst case of the pending orders trading the same way, and a pending
-/// close's reservation is respected by later close commits, close_position
-/// and open commits of the same direction; the other direction's pending
+/// close's reservation is respected by later close and open commits of the
+/// same direction; the other direction's pending
 /// orders do not count for it. Once committed, a close fills although the
 /// t* price leaves B under what the net then needs: the drift option A
 /// accepts, not a miss anyone can force.
@@ -544,11 +545,9 @@ async fn close_caps_bind_at_commit_not_at_execution() {
     // Net 0. carol's close buys 1,000: $75,000 of net, fits
     let order = commit_close(&mut base, &carol, pc, 0).await.unwrap();
     assert_eq!(market(&mut base).await.pending_buy_size, 1_000 * CONTRACT);
-    // dan's would take it to 2,000 with carol's: refused at commit and at once
+    // dan's would take it to 2,000 with carol's: refused at commit
     let exposure = perr(PerpsError::PoolExposureLimit);
     assert_eq!(commit_err(commit_close(&mut base, &dan, pd, 0).await), exposure);
-    let ix = close_ix(&base, &dan, pd);
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&dan.kp]).await), exposure);
     // A long open counts it too: 1,000 + 334 is $100,050
     assert_eq!(commit_err(commit_open(&mut base, &erin, LONG, 334 * CONTRACT, 10_000, usd(76.0), 3_000 * USDC).await), exposure);
     let erin_order = commit_open(&mut base, &erin, LONG, 333 * CONTRACT, 10_000, usd(76.0), 3_000 * USDC).await.unwrap();
@@ -722,7 +721,8 @@ async fn liquidation_keeps_or_voids_a_pending_close() {
     liquidate(&mut base, &keeper, &alice.key(), pa).await.unwrap();
     let a = position(&mut base, pa).await;
     assert!(a.status == PositionStatus::Open && a.size < 100 * CONTRACT);
-    assert_eq!(a.close_order_nonce, 1);
+    // Nonce 2: the house open was alice's first order
+    assert_eq!(a.close_order_nonce, 2);
     // Full: bob's and carol's are void
     for (t, p) in [(&bob, pb), (&carol, pc)] {
         liquidate(&mut base, &keeper, &t.key(), p).await.unwrap();
@@ -852,15 +852,16 @@ async fn settle_pnl_cannot_flip_an_order() {
     let p1 = house(&mut base, &c1, SHORT, 100, 10).await;
     let p2 = house(&mut base, &c2, SHORT, 100, 10).await;
     let n = next_nonce(&mut base, &alice.key()).await;
+    let (n1, n2) = (next_nonce(&mut base, &c1.key()).await, next_nonce(&mut base, &c2.key()).await);
     let ixs = [
         commit_order_ix(&base, &alice.key(), open_params(n, LONG, 100 * CONTRACT, 10_000, usd(77.0), 1_000 * USDC)),
         commit_order_ix(&base, &alice.key(), open_params(n + 1, LONG, 100 * CONTRACT, 10_000, usd(77.0), 1_000 * USDC)),
-        commit_close_ix(&base, &c1.key(), p1, close_params(1, 0), None),
-        commit_close_ix(&base, &c2.key(), p2, close_params(1, 0), None),
+        commit_close_ix(&base, &c1.key(), p1, close_params(n1, 0), None),
+        commit_close_ix(&base, &c2.key(), p2, close_params(n2, 0), None),
     ];
     send(&mut base.ctx, &ixs, &[&alice.kp, &c1.kp, &c2.kp]).await.unwrap();
     let opens = [order_pda(&alice.key(), &base.market, n), order_pda(&alice.key(), &base.market, n + 1)];
-    let closes = [order_pda(&c1.key(), &base.market, 1), order_pda(&c2.key(), &base.market, 1)];
+    let closes = [order_pda(&c1.key(), &base.market, n1), order_pda(&c2.key(), &base.market, n2)];
     let o = load_order(&mut base, opens[0]).await;
     assert_eq!(o.target_time, load_order(&mut base, closes[1]).await.target_time);
     // $76 at t*: the shorts lose
@@ -1238,7 +1239,7 @@ async fn oracle_rotation_cannot_land_while_an_order_is_live() {
 /// bound to miss, or a close reservation held for free (no price band,
 /// nothing reserved when nothing is free, no fee on its miss). So the exits
 /// of every long could be held shut. A close that does not raise the real
-/// |net| is never refused now, immediate or committed; one that raises it
+/// |net| is never refused now; one that raises it
 /// is still judged on the worst case. The price: a pending order on the
 /// same side can then fill past the cap by at most what those exits took
 /// from the net (D57 (1)'s drift, documented at `reserved_close_caps`).
@@ -1266,11 +1267,10 @@ async fn pending_orders_cannot_block_an_exit_that_cuts_the_net() {
     assert_eq!(net(&market(&mut base).await), 0);
     // frank's close would now raise it, and is judged on the worst case
     let exposure = perr(PerpsError::PoolExposureLimit);
-    let ix = close_ix(&base, &frank, pf);
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&frank.kp]).await), exposure);
     assert_eq!(commit_err(commit_close(&mut base, &frank, pf, 0).await), exposure);
     // eve's order fills past the cap by what alice took from the net
-    execute_now(&mut base, &keeper, eve_order).await.unwrap().filled();
+    // (executed late: alice's orders have moved the clock past its t*)
+    execute_late(&mut base, &keeper, eve_order).await.filled();
     assert_eq!(net(&market(&mut base).await), -2_333 * CONTRACT as i128);
     let v = pool_view_at(&mut base, usd(75.0)).await;
     assert!(!pool_math::net_cap_ok(v.net_notional, 1_000, v.b));

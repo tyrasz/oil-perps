@@ -312,8 +312,9 @@ pub fn match_orders(bid: &orderbook::Order, ask: &orderbook::Order, now: i64, ma
 
 /// The probes' sets (adversary.rs): every rejection of the LP pool
 /// (docs/lp-pool.md §12) an instruction can give, the profit-close
-/// quiet time, params validation and the market gates in front of them.
-pub const PROBE_ERRORS: [&str; 39] = [
+/// quiet time, params validation, the market gates in front of them, and
+/// the delayed orders' own (D57).
+pub const PROBE_ERRORS: [&str; 56] = [
     "PoolExposureLimit", "PoolWeekendExposureLimit", "AccountExposureLimit", "PoolAdlPending", "PoolCashInsufficient",
     "PoolWithdrawalsBlocked", "PoolCapWouldBreach", "PoolCashCapExceeded", "PoolInsolvent", "SlippageExceeded",
     "InvalidLpAmount", "InsufficientShares", "WithdrawalPending", "NoWithdrawalPending", "WithdrawalDelayNotElapsed",
@@ -322,35 +323,40 @@ pub const PROBE_ERRORS: [&str; 39] = [
     "PoolDrawdownFreeze", "LpFlowWindowClosed", "FundingStale", "WithdrawalExpired",
     "ProfitCloseQuiet", "InvalidPoolParams", "MarketPaused", "MarketClosed", "MarketSettled", "InvalidPositionReduction",
     "StaleOraclePrice", "OracleConfidenceTooWide", "OraclePriceBelowFloor",
+    // Delayed orders (D57)
+    "ClockBehindFeed", "PriceBoundRequired", "PriceOutsideOrderWindow", "PastExecDeadline", "OrderNotReady", "BeforeExecDeadline",
+    "ClosePending", "WithdrawalClaimPending", "OracleFeedIdMismatch", "InvalidOracleAccount", "PoolParamsChangePending",
+    "OracleChangePending", "MaxCollateralExceeded", "OpenInterestCapExceeded", "InsufficientCollateral", "PositionNotOpen",
+    "ExcessiveLeverage",
+];
+
+/// What an open commit may be refused with in the agents' own trading: the
+/// pinned price's checks, the pool's caps of option A at the pinned price
+/// (D57 (1)), and the rules that hold commits while a change is due.
+const COMMIT_ORDER: [&str; 13] = [
+    "MarketPaused", "MarketSettled", "OracleConfidenceTooWide", "OraclePriceBelowFloor", "PoolAdlPending", "PoolDrawdownFreeze",
+    "PoolExposureLimit", "PoolWeekendExposureLimit", "AccountExposureLimit", "InsufficientCollateral", "PoolParamsChangePending",
+    "OracleChangePending", "ExcessiveLeverage",
 ];
 
 /// Errors each instruction label may legitimately be predicted to fail with.
 /// A prediction outside its label's set is a simulation bug and is reported
 /// as unexpected; MarketClosed is only in the keeper's sets, for its passes at
 /// session edges (agents act only in session). A `_probe` label is sent to
-/// see a rejection on purpose.
+/// see a rejection on purpose. An order's execution is total (D57): its only
+/// refusals are the executor's own mistakes, so only its probes have any.
 pub fn allowed_for(label: &str) -> &'static [&'static str] {
     match label {
-        // The pool's caps on house opens are tried (and refused) as they come
-        "open_position" => &[
-            "MarketPaused", "ExcessiveLeverage", "MarketSettled", "StaleOraclePrice", "OracleConfidenceTooWide", "OraclePriceBelowFloor",
-            "PoolAdlPending", "PoolDrawdownFreeze", "PoolExposureLimit", "PoolWeekendExposureLimit", "AccountExposureLimit", "SlippageExceeded",
+        // The pool's caps on house opens are judged at commit (option A)
+        "commit_order" => &COMMIT_ORDER,
+        "commit_order_probe" | "execute_order_probe" | "cancel_expired_probe" | "commit_close_probe" | "execute_lp_order_probe"
+        | "cancel_expired_lp_probe" | "commit_lp_deposit_probe" | "commit_lp_withdraw_probe" => &PROBE_ERRORS,
+        // A close raising |net| past the close-path caps waits for others
+        "commit_close" => &[
+            "OracleConfidenceTooWide", "OraclePriceBelowFloor", "PoolExposureLimit", "PoolWeekendExposureLimit",
+            "PoolParamsChangePending", "OracleChangePending",
         ],
-        "open_position_probe" => &[
-            "MarketPaused", "ExcessiveLeverage", "MarketSettled", "StaleOraclePrice", "OracleConfidenceTooWide", "OraclePriceBelowFloor",
-            "PoolAdlPending", "PoolDrawdownFreeze", "PoolExposureLimit", "PoolWeekendExposureLimit", "AccountExposureLimit", "SlippageExceeded",
-            "InsufficientCollateral", "OpenInterestCapExceeded",
-        ],
-        // A close can wait out the profit-close quiet time, need cash (the
-        // keeper settles losers), or raise |net| past the close-path caps
-        "close_position" => &[
-            "StaleOraclePrice", "OracleConfidenceTooWide", "OraclePriceBelowFloor",
-            "ProfitCloseQuiet", "PoolCashInsufficient", "PoolExposureLimit", "PoolWeekendExposureLimit", "SlippageExceeded",
-        ],
-        "close_position_probe" => &[
-            "StaleOraclePrice", "OracleConfidenceTooWide", "OraclePriceBelowFloor", "MarketClosed",
-            "ProfitCloseQuiet", "PoolCashInsufficient", "PoolExposureLimit", "PoolWeekendExposureLimit", "SlippageExceeded",
-        ],
+        "execute_order" | "execute_lp_order" | "cancel_expired" | "cancel_expired_lp" => &[],
         "liquidate" | "liquidate_probe" => &[
             "MarketSettled", "MarketClosed", "NotLiquidatable", "StaleOraclePrice", "OracleConfidenceTooWide", "OraclePriceBelowFloor",
         ],
@@ -370,7 +376,7 @@ pub fn allowed_for(label: &str) -> &'static [&'static str] {
             "ExcessiveLeverage", "FillTooLarge", "ApprovalSideNotAllowed", "ApprovalExpired", "ApprovalLeverageExceeded",
             "ApprovalLimitPrice", "ApprovalAllowanceExceeded", "ApprovalPriceDeviation", "AccountNotInitialized",
             "MarketPaused", "SelfTrade", "QuoteExpired", "PriceWorseThanLimit", "InsufficientCollateral",
-            "StaleOraclePrice", "OracleConfidenceTooWide",
+            "StaleOraclePrice", "OracleConfidenceTooWide", "OpenInterestCapExceeded",
         ],
         // The keeper sends a predicted-failing cross once, as its simulate step
         "match_orders" => &[
@@ -379,16 +385,19 @@ pub fn allowed_for(label: &str) -> &'static [&'static str] {
         ],
         "match_orders_probe" => &["FillTooLarge", "SelfTrade", "MarketPaused", "StaleOraclePrice", "OracleConfidenceTooWide"],
         // Probes of the pool's own instructions (adversary.rs): any §12 rejection
-        "adl_probe" | "settle_pnl_probe" | "write_off_probe" | "sweep_probe" | "lp_deposit_probe" | "lp_request_probe"
+        "adl_probe" | "settle_pnl_probe" | "write_off_probe" | "sweep_probe" | "lp_request_probe"
         | "lp_cancel_probe" | "lp_withdraw_probe" | "donate_probe" | "propose_pool_params_probe" => &PROBE_ERRORS,
         "close_settled_position_probe" => &["ProfitCloseQuiet", "PoolCashInsufficient"],
         // LP agents try their flows when they want to (part of the scenario):
-        // the gates refuse them in W, Q, with pending debt, before the delay
-        "lp_deposit" => &["LpFlowWindowClosed", "FundingStale", "PoolAdlPending", "PoolCashCapExceeded", "PoolInsolvent", "SlippageExceeded"],
-        "lp_withdraw" => &[
-            "LpFlowWindowClosed", "FundingStale", "PoolAdlPending", "WithdrawalDelayNotElapsed", "WithdrawalExpired",
-            "PoolWithdrawalsBlocked", "PoolCashInsufficient", "PoolCapWouldBreach",
+        // the gates at t* refuse them in W and Q, with pending debt, before
+        // the delay, after the claim window (D57 (8))
+        "commit_lp_deposit" => &["LpFlowWindowClosed", "PoolAdlPending", "PoolParamsChangePending", "OracleChangePending"],
+        "commit_lp_withdraw" => &[
+            "LpFlowWindowClosed", "PoolAdlPending", "WithdrawalDelayNotElapsed", "WithdrawalExpired", "OracleConfidenceTooWide",
+            "OraclePriceBelowFloor", "PoolParamsChangePending", "OracleChangePending",
         ],
+        // A settled market's LPs exit through the immediate lp_withdraw
+        "lp_withdraw" => &["LpFlowWindowClosed", "PoolCashInsufficient"],
         "lp_request" => &["FundingStale", "WithdrawalPending", "InsufficientShares"],
         _ => &[],
     }

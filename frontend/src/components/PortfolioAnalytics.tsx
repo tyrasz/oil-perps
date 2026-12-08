@@ -15,9 +15,11 @@ export function PortfolioAnalytics() {
     const unrealizedPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
     const totalCollateral = positions.reduce((sum, p) => sum + p.collateral, 0);
     const availableCollateral = userAccount?.collateralBalance ?? 0;
+    // Pending orders hold it apart from the free balance; still the trader's (D57)
+    const reserved = userAccount?.reservedCollateral ?? 0;
 
     return {
-      totalValue: availableCollateral + totalCollateral + unrealizedPnl,
+      totalValue: availableCollateral + reserved + totalCollateral + unrealizedPnl,
       totalPnl: (userAccount?.realizedPnl ?? 0) + unrealizedPnl,
       totalPnlPercent: availableCollateral > 0
         ? ((userAccount?.realizedPnl ?? 0) + unrealizedPnl) / availableCollateral * 100
@@ -145,6 +147,12 @@ export function PortfolioAnalytics() {
             <span className="breakdown-label">Available Collateral</span>
             <span className="breakdown-value">
               ${(userAccount?.collateralBalance ?? 0).toFixed(2)}
+            </span>
+          </div>
+          <div className="breakdown-item">
+            <span className="breakdown-label">Reserved in pending orders</span>
+            <span className="breakdown-value">
+              ${(userAccount?.reservedCollateral ?? 0).toFixed(2)}
             </span>
           </div>
         </div>

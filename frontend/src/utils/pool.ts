@@ -21,7 +21,7 @@ const BPS = 10_000n;
 // Decoding (Anchor returns BN for 64/128-bit fields and numbers below that)
 // ---------------------------------------------------------------------------
 
-type IntLike = { toString(): string } | number | bigint | null | undefined;
+export type IntLike = { toString(): string } | number | bigint | null | undefined;
 
 /** A BN, number or bigint as a bigint (`0n` when absent, e.g. with an older IDL). */
 export function big(x: IntLike): bigint {
@@ -233,6 +233,8 @@ export interface MarketState {
   pendingSellSize: bigint;
   /** Fill at price ± conf against the trader (D57 (6)). */
   confAdverseFill: boolean;
+  /** When a proposed feed rotation may be applied; 0 = none (D47). Commits refuse one due before their deadline (OracleChangePending). */
+  pendingOracleAt: bigint;
 }
 
 export function decodeMarket(raw: Record<string, unknown>): MarketState {
@@ -270,6 +272,7 @@ export function decodeMarket(raw: Record<string, unknown>): MarketState {
     pendingBuySize: big(r.pendingBuySize),
     pendingSellSize: big(r.pendingSellSize),
     confAdverseFill: !!r.confAdverseFill,
+    pendingOracleAt: big(r.pendingOracleAt),
   };
 }
 
@@ -348,6 +351,8 @@ export interface LpPositionAccount {
   depositedCum: bigint;
   withdrawnCum: bigint;
   claimWindowSecs: bigint;
+  /** The nonce of the claim order pending on the request; 0 = none (D57 (8)). */
+  claimNonce: bigint;
 }
 
 export function decodeLpPosition(raw: Record<string, unknown>): LpPositionAccount {
@@ -361,6 +366,7 @@ export function decodeLpPosition(raw: Record<string, unknown>): LpPositionAccoun
     depositedCum: big(r.depositedCum),
     withdrawnCum: big(r.withdrawnCum),
     claimWindowSecs: big(r.claimWindowSecs),
+    claimNonce: big(r.claimNonce),
   };
 }
 
@@ -441,6 +447,48 @@ export function drawdownNow(pool: LpPoolAccount, v: pm.PoolView, now: number): b
 
 export const adlRequired = (pool: LpPoolAccount) => pool.pendingBadDebtLong > 0n || pool.pendingBadDebtShort > 0n;
 
+/**
+ * `adl::pending_age`: open seconds since `since`; on a settled market the
+ * open seconds up to settlement, then every second after it.
+ */
+export function pendingAge(m: MarketState, since: number, now: number): number {
+  if (isSettled(m)) {
+    const s = Math.max(since, Number(m.settledAt));
+    return openSecondsBetween(m.sessionSchedule, since, s) + Math.max(0, now - s);
+  }
+  return openSecondsBetween(m.sessionSchedule, since, now);
+}
+
+/**
+ * The pool as `write_off_due` at `now` leaves it (`adl::write_off_stale`):
+ * every order commit and execution writes off the bad debt whose age
+ * reached `ADL_WRITE_OFF_SECS` before it reads the AdlPending freeze (D57),
+ * so a local pre-check judges that freeze on this.
+ */
+export function poolAfterWriteOff(m: MarketState, pool: LpPoolAccount, now: number): LpPoolAccount {
+  const due = (pending: bigint, since: bigint) => pending > 0n && pendingAge(m, Number(since), now) >= Number(pm.ADL_WRITE_OFF_SECS);
+  const long = due(pool.pendingBadDebtLong, pool.pendingSinceLong);
+  const short = due(pool.pendingBadDebtShort, pool.pendingSinceShort);
+  if (!long && !short) return pool;
+  return {
+    ...pool,
+    pendingBadDebtLong: long ? 0n : pool.pendingBadDebtLong,
+    pendingSinceLong: long ? 0n : pool.pendingSinceLong,
+    pendingBadDebtShort: short ? 0n : pool.pendingBadDebtShort,
+    pendingSinceShort: short ? 0n : pool.pendingSinceShort,
+  };
+}
+
+/**
+ * Cap option A's worst case for an open on `isLong`'s side (`reserved_net`,
+ * D57 (1)): the pool's `net` as if every pending order trading that way
+ * filled and none the other way, `net + pending_buy_size` for a buy and
+ * `net − pending_sell_size` for a sell.
+ */
+export function reservedNet(m: MarketState, buy: boolean, net: bigint): bigint {
+  return buy ? net + m.pendingBuySize : net - m.pendingSellSize;
+}
+
 // ---------------------------------------------------------------------------
 // Opening against the house (instructions/open_position.rs, §4.4)
 // ---------------------------------------------------------------------------
@@ -476,7 +524,17 @@ export function houseQuote(m: MarketState, pool: LpPoolAccount, isLong: boolean,
   return { ok: true, value: { exec, notional, margin, fee, impactBps } };
 }
 
-/** `check_open_caps`: the first cap a house open would break, or null. */
+/**
+ * `open_caps` with every cap on (`check_open_caps`; commit_order's
+ * `commit_caps`): the first cap a house open would break, or null. Judged on
+ * cap option A's worst case (D57 (1)): the net with every pending order on
+ * the open's side filled (`reservedNet`), and `houseEntryNotional` must
+ * already count the account's pending bounds (`houseWithPending`), so an
+ * open never takes headroom a pending order holds. `exec` is the price the
+ * weekend cap's premium shortfall is taken at: commit uses the pinned price
+ * (no premium paid, the larger shortfall); default, the open's skew price
+ * at `oracle` (open_position's).
+ */
 export function checkOpenCaps(
   m: MarketState,
   pool: LpPoolAccount,
@@ -486,12 +544,14 @@ export function checkOpenCaps(
   oracle: bigint,
   houseEntryNotional: bigint,
   openedNotional: bigint,
-  now: number
+  now: number,
+  exec?: bigint
 ): string | null {
   const p = pool.params;
-  const after = isLong ? v.net + size : v.net - size;
+  const net = reservedNet(m, isLong, v.net);
+  const after = isLong ? net + size : net - size;
   const abs = (x: bigint) => (x < 0n ? -x : x);
-  if (abs(after) > abs(v.net)) {
+  if (abs(after) > abs(net)) {
     if (adlRequired(pool)) return 'PoolAdlPending';
     if (pm.ddFreeze(drawdownNow(pool, v, now), p.ddFreezeBps)) return 'PoolDrawdownFreeze';
     const nn = pm.ceilU(abs(after) * oracle, SCALE);
@@ -500,14 +560,26 @@ export function checkOpenCaps(
     // capNAV net of the open's skew-premium shortfall
     if (pm.weekendBoundOn(p.weekendCapWindowSecs)) {
       const g = pm.gBps(p.weekendGapBps, m.initialMarginRatio, m.weekendInitialMarginRatio);
-      const exec = pm.skewPriceRaw(oracle, skewOf(m), isLong ? size : -size, p.skewScale, p.maxImpactBps);
-      const short = exec === null ? null : pm.premiumShortfall(v.net, after, oracle, exec, size, p.skewScale, p.maxImpactBps);
+      const e = exec ?? pm.skewPriceRaw(oracle, skewOf(m), isLong ? size : -size, p.skewScale, p.maxImpactBps);
+      const short = e === null ? null : pm.premiumShortfall(net, after, oracle, e, size, p.skewScale, p.maxImpactBps);
       if (short === null) return 'MathOverflow';
       if (!pm.weekendCapOk(nn, g, p.weekendLpLossBps, max(0n, v.capNav - short))) return 'PoolWeekendExposureLimit';
     }
   }
   if (!pm.perAccountOk(houseEntryNotional, openedNotional, p.perAccountCapBps, p.kNetBps, v.capNav)) return 'AccountExposureLimit';
   return null;
+}
+
+/** `UserAccount::house_with_pending`: house notional plus the pending open orders' bounds (D57 (1)). */
+export const houseWithPending = (houseEntryNotional: bigint, pendingHouseNotional: bigint) => houseEntryNotional + pendingHouseNotional;
+
+/**
+ * `Market::can_increase_*_oi`: open interest plus what pending open orders
+ * reserved plus `size`, within `max_open_interest`.
+ */
+export function oiFits(m: MarketState, isLong: boolean, size: bigint): boolean {
+  const [oi, pending] = isLong ? [m.longOpenInterest, m.pendingLongOi] : [m.shortOpenInterest, m.pendingShortOi];
+  return oi + pending + size <= m.maxOpenInterest;
 }
 
 /** Largest `|net|` (contracts) with `ceil(|net|·oracle, 1e6) ≤ limitNotional`. */
@@ -532,10 +604,23 @@ export interface OpenHeadroom {
 
 /**
  * How much a house open can add before a cap binds (§3), from the same
- * integer rules as `check_open_caps`. Net caps only bind opens that raise
- * `|net|`, so the side that reduces it has headroom up to `|net|` plus the cap.
+ * integer rules as `checkOpenCaps`, on cap option A's worst case for each
+ * side (D57 (1)): a long's net counts every pending buy, a short's every
+ * pending sell, the gross OI cap the pending OI, and `houseEntryNotional`
+ * must already count the account's pending bounds. Net caps only bind opens
+ * that raise that `|net|`, so the side that reduces it has headroom up to
+ * `|net|` plus the cap. `execAtMark`: take the weekend cap's premium
+ * shortfall at `oracle` (commit_order's rule) rather than at the skew price.
  */
-export function openHeadroom(m: MarketState, pool: LpPoolAccount, v: pm.PoolView, houseEntryNotional: bigint, oracle: bigint, now: number): OpenHeadroom {
+export function openHeadroom(
+  m: MarketState,
+  pool: LpPoolAccount,
+  v: pm.PoolView,
+  houseEntryNotional: bigint,
+  oracle: bigint,
+  now: number,
+  opts: { execAtMark?: boolean } = {}
+): OpenHeadroom {
   const p = pool.params;
   let limit = pm.bpsOf(p.kNetBps, v.capNav); // net cap, notional
   let netCap: OpenHeadroom['netCap'] = 'net';
@@ -548,47 +633,48 @@ export function openHeadroom(m: MarketState, pool: LpPoolAccount, v: pm.PoolView
     }
   }
   const maxNet = contractsWithin(limit, oracle);
-  const absNet = v.net < 0n ? -v.net : v.net;
-  const bound = max(absNet, maxNet);
   // The weekend cap counts the open's skew-premium shortfall (D43): past the
   // closed form, the largest accepted |net| by bisection (monotone)
-  const weekendOk = (isLong: boolean, s: bigint): boolean => {
+  const weekendOk = (isLong: boolean, net: bigint, s: bigint): boolean => {
     if (!pm.weekendBoundOn(p.weekendCapWindowSecs) || p.skewScale === 0n || s === 0n) return true;
-    const after = isLong ? v.net + s : v.net - s;
+    const after = isLong ? net + s : net - s;
     const g = pm.gBps(p.weekendGapBps, m.initialMarginRatio, m.weekendInitialMarginRatio);
-    const exec = pm.skewPriceRaw(oracle, skewOf(m), isLong ? s : -s, p.skewScale, p.maxImpactBps);
-    const short = exec === null ? null : pm.premiumShortfall(v.net, after, oracle, exec, s, p.skewScale, p.maxImpactBps);
+    const exec = opts.execAtMark ? oracle : pm.skewPriceRaw(oracle, skewOf(m), isLong ? s : -s, p.skewScale, p.maxImpactBps);
+    const short = exec === null ? null : pm.premiumShortfall(net, after, oracle, exec, s, p.skewScale, p.maxImpactBps);
     if (short === null) return false;
     const nn = pm.ceilU((after < 0n ? -after : after) * oracle, SCALE);
     return pm.weekendCapOk(nn, g, p.weekendLpLossBps, max(0n, v.capNav - short));
-  };
-  const largest = (isLong: boolean, hi: bigint): bigint => {
-    // Sizes that do not raise |net| (up to 2·|net| the other way) always pass
-    let lo = (isLong ? v.net < 0n : v.net > 0n) ? min(hi, 2n * absNet) : 0n;
-    if (weekendOk(isLong, hi)) return hi;
-    while (lo < hi) {
-      const mid = lo + (hi - lo + 1n) / 2n;
-      if (weekendOk(isLong, mid)) lo = mid;
-      else hi = mid - 1n;
-    }
-    return lo;
   };
   let frozen: OpenHeadroom['frozen'] = null;
   if (pool.lpShares === 0n) frozen = 'PoolHasNoLps';
   else if (adlRequired(pool)) frozen = 'PoolAdlPending';
   else if (pm.ddFreeze(drawdownNow(pool, v, now), p.ddFreezeBps)) frozen = 'PoolDrawdownFreeze';
-  // Frozen: only opens that do not raise |net| (up to 2·|net| the other way)
-  const cap = frozen ? absNet : bound;
-  const long = frozen ? max(0n, cap - v.net) : largest(true, max(0n, cap - v.net));
-  const short = frozen ? max(0n, cap + v.net) : largest(false, max(0n, cap + v.net));
+  const side = (isLong: boolean): bigint => {
+    const net = reservedNet(m, isLong, v.net);
+    const absNet = net < 0n ? -net : net;
+    // Toward the other side first: sizes that do not raise |net| (up to
+    // 2·|net| the other way) always pass, frozen or not
+    const free = isLong ? max(0n, absNet - net) : max(0n, absNet + net);
+    if (frozen) return free;
+    const bound = max(absNet, maxNet);
+    let hi = isLong ? max(0n, bound - net) : max(0n, bound + net);
+    if (weekendOk(isLong, net, hi)) return hi;
+    let lo = min(hi, free);
+    while (lo < hi) {
+      const mid = lo + (hi - lo + 1n) / 2n;
+      if (weekendOk(isLong, net, mid)) lo = mid;
+      else hi = mid - 1n;
+    }
+    return lo;
+  };
   let account: bigint | null = null;
   if (p.perAccountCapBps > 0n) {
     const lim = (p.perAccountCapBps * p.kNetBps * v.capNav) / (BPS * BPS);
     account = max(0n, lim - houseEntryNotional);
   }
-  const oiLong = max(0n, m.maxOpenInterest - m.longOpenInterest);
-  const oiShort = max(0n, m.maxOpenInterest - m.shortOpenInterest);
-  return { long, short, netCap, account, oiLong, oiShort, frozen };
+  const oiLong = max(0n, m.maxOpenInterest - m.longOpenInterest - m.pendingLongOi);
+  const oiShort = max(0n, m.maxOpenInterest - m.shortOpenInterest - m.pendingShortOi);
+  return { long: side(true), short: side(false), netCap, account, oiLong, oiShort, frozen };
 }
 
 /**
@@ -624,24 +710,33 @@ export function triggerAcceptablePrice(m: MarketState, pool: LpPoolAccount, isLo
 }
 
 /**
- * `check_close_caps`: a close that raises `|net|` must fit the net and (while
- * the weekend bound is on, D43) weekend caps against `B`, the weekend cap's
- * `B` net of the close's skew-premium shortfall at `exec` (default: the
- * close's skew price, `closeExecPrice`).
+ * `reserved_close_caps` (commit_close and close_position, D57 (1)): a close
+ * that does not raise the real `|net|` is never refused, whatever is
+ * pending. One that raises it must fit the net cap and (while the weekend
+ * bound is on, D43) the weekend cap against `B`, on the worst case for its
+ * direction: every pending order trading the same way fills (a long's close
+ * sells: `net − pending_sell_size`; a short's buys: `net + pending_buy_size`).
+ * The weekend cap's `B` is net of the close's skew-premium shortfall at
+ * `exec`: commit_close takes the pinned price (no premium paid); default,
+ * the close's skew price, `closeExecPrice`.
  */
 // `_now` is kept for callers: the weekend cap no longer depends on the time (D43)
 export function checkCloseCaps(m: MarketState, pool: LpPoolAccount, v: pm.PoolView, isLong: boolean, size: bigint, mark: bigint, _now: number, exec?: bigint): string | null {
   if (isSettled(m)) return null;
-  const after = isLong ? v.net - size : v.net + size;
   const abs = (x: bigint) => (x < 0n ? -x : x);
-  if (abs(after) <= abs(v.net)) return null;
+  const raises = (net: bigint) => abs(isLong ? net - size : net + size) > abs(net);
+  if (!raises(v.net)) return null;
+  // The closing trade: a long's close sells, a short's buys
+  const net = reservedNet(m, !isLong, v.net);
+  if (!raises(net)) return null;
+  const after = isLong ? net - size : net + size;
   const nn = pm.ceilU(abs(after) * mark, SCALE);
   const p = pool.params;
   if (!pm.netCapOk(nn, p.kNetBps, v.b)) return 'PoolExposureLimit';
   if (pm.weekendBoundOn(p.weekendCapWindowSecs)) {
     const g = pm.gBps(p.weekendGapBps, m.initialMarginRatio, m.weekendInitialMarginRatio);
     const e = exec ?? pm.skewPriceRaw(mark, skewOf(m), isLong ? -size : size, p.skewScale, p.maxImpactBps);
-    const short = e === null ? null : pm.premiumShortfall(v.net, after, mark, e, size, p.skewScale, p.maxImpactBps);
+    const short = e === null ? null : pm.premiumShortfall(net, after, mark, e, size, p.skewScale, p.maxImpactBps);
     if (short === null) return 'MathOverflow';
     if (!pm.weekendCapOk(nn, g, p.weekendLpLossBps, max(0n, v.b - short))) return 'PoolWeekendExposureLimit';
   }

@@ -1,8 +1,18 @@
-// Guardian lag watcher (docs/lp-pool.md §18 #21, D55). Pauses a market when
-// its pinned Pyth account has lagged Hermes past LAG_BPS for PAUSE_AFTER_SECS
-// in a row: the pusher is down, or the price moves faster than it can push.
+// Guardian lag watcher (docs/lp-pool.md §18 #21, D55, D57). Pauses a
+// market once its pinned Pyth account is too old for liquidations, past the
+// market's liq_max_age_secs by the cluster clock, while Hermes has a newer
+// update, for PAUSE_AFTER_SECS in a row: the pusher is down or its pushes
+// are not landing, and the keeper cannot liquidate or ADL on that price.
 // Run it apart from the pusher (another host, other RPCs), since the pusher
 // failing is what it watches for.
+//
+// Why that trigger and no tighter one (critique #12 of the delayed-order
+// plan): fills no longer read the pinned price (an order fills at the update
+// of its own t*, D57), so a pinned price that lags Hermes gives no trader an
+// edge, and a pause is not free: every pause cancels every pending open and
+// LP deposit committed before it (Market.paused_at). What a lagging pinned
+// price still stalls is liquidation and ADL (D57 (2)), so the watcher pauses
+// only when those stall, and new positions stop until the feed is fixed.
 //
 //   PERPS_COLLATERAL_MINT=<mint> GUARDIAN_KEYPAIR=~/guardian.json PYTH_API_KEY=... \
 //     RPC_URLS=https://a,https://b npx tsx src/watcher.ts [--dry-run] [COMMODITY ...]
@@ -16,15 +26,15 @@
 //   RPC_URLS               comma-separated; the first reads and confirms, every one
 //                          gets the pause (default https://api.mainnet-beta.solana.com)
 //   PERPS_PROGRAM_ID       default Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS
-//   LAG_BPS                lagging = Hermes newer and at least this far away (default 10)
-//   PAUSE_AFTER_SECS       pause after lagging this long in a row (default 5)
+//   PAUSE_AFTER_SECS       pause after stalled this long in a row (default 5)
 //   POLL_MS                loop period (default 1000)
 //
 // It only ever sends pause_market. It cannot unpause: resuming a market is
-// the admin's update_market_config, after the cause is fixed. Pause stops
-// new positions and LP deposits; closes, liquidations, funding and LP
-// withdrawals continue (pause_market.rs).
-import { Keypair, PublicKey, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
+// the admin's update_market_config, after the cause is fixed. A pause stops
+// new opens and LP deposits and cancels the pending ones with no fee;
+// closes, liquidations, funding and LP withdrawals continue (pause_market.rs,
+// Market::pause_cancels).
+import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { PYTH_FEED_IDS, feedIdToHex } from '../../../frontend/src/config/pythFeeds';
 import { parsePriceUpdateV2 } from '../../../frontend/src/utils/oracleAccount';
 import { DEFAULT_WATCH_POLICY, LagTracker, checkWatchPolicy, type Observation, type WatchPolicy } from './lag-watch';
@@ -33,7 +43,7 @@ import { HermesAuthError, HermesPool } from './hermes';
 import { log } from './log';
 import { Rpcs, sendInOrder } from './rpc';
 import { PERPS_CORE_PROGRAM_ID, configAddress, decodeConfig, decodeMarket, marketAddress, pauseMarketIx, type MarketView } from './perps';
-import { lagging, type Quote } from './policy';
+import { clockUnixTimestamp, deviationBps, type Quote } from './policy';
 
 export interface WatchConfig {
   program: PublicKey;
@@ -46,6 +56,8 @@ export interface WatchConfig {
   pollMs: number;
   dryRun: boolean;
   keypairFile?: string;
+  /** set variables that no longer do anything (LAG_BPS: the trigger is no longer a price lag), reported at start */
+  ignored: string[];
 }
 
 function num(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -67,7 +79,6 @@ export function loadWatchConfig(argv: string[], env: NodeJS.ProcessEnv = process
   const known = Object.keys(PYTH_FEED_IDS);
   for (const c of named) if (!known.includes(c)) throw new Error(`Unknown commodity ${c} (known: ${known.join(', ')})`);
   const policy: WatchPolicy = {
-    lagBps: num(env, 'LAG_BPS', DEFAULT_WATCH_POLICY.lagBps),
     pauseAfterSecs: num(env, 'PAUSE_AFTER_SECS', DEFAULT_WATCH_POLICY.pauseAfterSecs),
   };
   checkWatchPolicy(policy);
@@ -84,11 +95,24 @@ export function loadWatchConfig(argv: string[], env: NodeJS.ProcessEnv = process
     pollMs: num(env, 'POLL_MS', 1_000),
     dryRun,
     keypairFile: env.GUARDIAN_KEYPAIR,
+    ignored: env.LAG_BPS ? ['LAG_BPS'] : [],
   };
 }
 
-/** One market's reading: what the account holds and what Hermes has, or why it could not be read. */
-export function observe(m: MarketView, info: { owner: PublicKey; data: Uint8Array } | null, hermes: Quote | undefined, policy: WatchPolicy): { obs: Observation; why?: string; stored?: Quote } {
+/**
+ * One market's reading at cluster time `now`: `lagging` when Hermes has a
+ * newer update than the pinned account and the account is older than the
+ * market's liq_max_age_secs (liquidate and adl refuse it), `ok` otherwise,
+ * or `unknown` with the reason it could not be made. `bps` is how far
+ * Hermes is from the stored price, reported with the evidence; a price
+ * move alone is no trigger (the module comment says why).
+ */
+export function observe(
+  m: MarketView,
+  info: { owner: PublicKey; data: Uint8Array } | null,
+  hermes: Quote | undefined,
+  now: number
+): { obs: Observation; why?: string; stored?: Quote; ageSecs?: number; bps?: number } {
   if (!hermes) return { obs: 'unknown', why: 'no Hermes price' };
   if (!info) return { obs: 'unknown', why: 'pinned feed account missing' };
   if (!info.owner.equals(m.oracleProgram)) return { obs: 'unknown', why: `pinned feed owned by ${info.owner}, not ${m.oracleProgram}` };
@@ -96,8 +120,10 @@ export function observe(m: MarketView, info: { owner: PublicKey; data: Uint8Arra
   if (!p.ok) return { obs: 'unknown', why: `pinned feed unusable (${p.reason})` };
   if (feedIdToHex(p.update.feedId) !== feedIdToHex(m.pythFeedId)) return { obs: 'unknown', why: 'pinned feed carries another feed id' };
   const stored: Quote = { price: p.update.price, exponent: p.update.exponent, publishTime: Number(p.update.publishTime) };
-  const isLagging = lagging(stored, hermes, { lagAlertBps: policy.lagBps });
-  return { obs: isLagging ? 'lagging' : 'ok', stored };
+  const ageSecs = now - stored.publishTime;
+  const bps = deviationBps(hermes, stored);
+  const stalled = hermes.publishTime > stored.publishTime && ageSecs > m.liqMaxAgeSecs;
+  return { obs: stalled ? 'lagging' : 'ok', stored, ageSecs, bps };
 }
 
 export async function watch(cfg: WatchConfig): Promise<void> {
@@ -133,6 +159,7 @@ export async function watch(cfg: WatchConfig): Promise<void> {
     markets: markets.map((m) => ({ commodity: m.commodity, address: m.address.toBase58() })),
     policy: cfg.policy,
     dryRun: cfg.dryRun,
+    ...(cfg.ignored.length ? { ignored: cfg.ignored, note: 'the watcher pauses on a pinned price too old for liquidations, not on a price lag' } : {}),
   });
 
   for (;;) {
@@ -154,8 +181,8 @@ export async function watch(cfg: WatchConfig): Promise<void> {
       });
       if (live.length) {
         const ids = [...new Set(live.map((m) => feedIdToHex(m.view.pythFeedId)))];
-        const [feeds, quotes] = await Promise.all([
-          primary.getMultipleAccountsInfo(live.map((m) => m.view.pythPriceFeed)),
+        const [reads, quotes] = await Promise.all([
+          primary.getMultipleAccountsInfo([...live.map((m) => m.view.pythPriceFeed), SYSVAR_CLOCK_PUBKEY]),
           hermes.latest(ids, false).then((h) => h.quotes).catch((e) => {
             // A refused key is fatal here too: it will not fix itself
             if (e instanceof HermesAuthError) throw e;
@@ -164,9 +191,13 @@ export async function watch(cfg: WatchConfig): Promise<void> {
           }),
         ]);
         const now = Date.now() / 1000;
+        // Ages by the cluster clock, read with the feeds, as liquidate's;
+        // wall time (about a second ahead, D57 (3)) only if it is missing
+        const clock = reads[live.length];
+        const chainNow = (clock && clockUnixTimestamp(clock.data)) ?? Math.floor(now);
         for (const [i, m] of live.entries()) {
           const hq = quotes.get(feedIdToHex(m.view.pythFeedId));
-          const { obs, why, stored } = observe(m.view, feeds[i], hq, cfg.policy);
+          const { obs, why, stored, ageSecs, bps } = observe(m.view, reads[i], hq, chainNow);
           // Logged when the reason changes, not every tick
           if (why !== lastWhy.get(m.commodity)) {
             if (why) log('unknown', { commodity: m.commodity, why });
@@ -182,6 +213,9 @@ export async function watch(cfg: WatchConfig): Promise<void> {
             storedPrice: stored!.price,
             storedPublishTime: stored!.publishTime,
             exponent: hq!.exponent,
+            ageSecs,
+            liqMaxAgeSecs: m.view.liqMaxAgeSecs,
+            bps,
           };
           if (v.action === 'wait') {
             log('lagging', evidence);

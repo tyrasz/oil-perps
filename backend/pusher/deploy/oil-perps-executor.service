@@ -1,0 +1,32 @@
+# systemd unit for the order executor (docs/pusher.md#executor).
+#   /etc/oil-perps/executor.env       (executor.env.example; mode 0600: holds PYTH_API_KEY)
+#   /etc/oil-perps/executor-key.json  (its own fee payer, never the pusher's; mode 0400, owner executor)
+#   checkout at /opt/oil-perps with `npm ci --ignore-scripts` in backend/pusher
+[Unit]
+Description=oil-perps delayed-order executor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=executor
+Group=executor
+WorkingDirectory=/opt/oil-perps/backend/pusher
+EnvironmentFile=/etc/oil-perps/executor.env
+Environment=EXECUTOR_KEYPAIR=/etc/oil-perps/executor-key.json NODE_OPTIONS=--no-warnings
+ExecStart=/usr/bin/node --import tsx src/executor.ts
+# SIGTERM: it stops after the current pass; an order in flight is finished or
+# left to the next executor, the keeper's sweep, or this one after a restart
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=always
+RestartSec=2
+# 2 = configuration, 3 = Hermes refused the API key: a restart will not fix either
+RestartPreventExitStatus=2 3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/oil-perps
+
+[Install]
+WantedBy=multi-user.target

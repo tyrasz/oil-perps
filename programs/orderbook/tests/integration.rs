@@ -363,10 +363,14 @@ async fn adverse_resting_price_is_margined_and_nets_out() {
     assert_eq!(market(&mut env.base).await.insurance_fund, insurance);
     assert_conservation(&mut env.base, usd(75.0), &owners, &positions).await;
 
-    // Close both at $75: -/+ $6 PnL, a 378_000 fee on each $756 leg
+    // Close both at $75 (orders, paid into the free balances, D57): -/+ $6
+    // PnL, a 378_000 fee on each $756 leg
+    let free = |u: perps_core::state::UserAccount| u.collateral_balance;
+    let before = (free(user(&mut env.base, &alice.pubkey()).await), free(user(&mut env.base, &bob.pubkey()).await));
     close(&mut env.base, &env.alice, fa.taker_position).await.unwrap();
     close(&mut env.base, &env.bob, fa.maker_position).await.unwrap();
-    let (paid_alice, paid_bob) = (token_balance(&mut env.base, env.alice.tokens).await, token_balance(&mut env.base, env.bob.tokens).await);
+    let after = (free(user(&mut env.base, &alice.pubkey()).await), free(user(&mut env.base, &bob.pubkey()).await));
+    let (paid_alice, paid_bob) = (after.0 - before.0, after.1 - before.1);
     assert_eq!((paid_alice, paid_bob), (150_822_000, 156_822_000));
     assert_eq!(paid_alice + paid_bob, 157_200_000 + 151_200_000 - 756_000);
     assert_eq!(market(&mut env.base).await.insurance_fund, insurance + 756_000);
@@ -686,7 +690,10 @@ async fn match_fails_atomically_when_collateral_is_gone() {
 #[tokio::test]
 async fn pre_built_transactions_survive_each_other() {
     // Spec A4: the taker position comes from the matcher's nonce, so nothing
-    // landing first invalidates a transaction already built
+    // landing first invalidates a transaction already built. The same holds
+    // for commit_order (D57 (12)): an order and its Position are seeded by
+    // the committer's own order nonce, which no match moves, so a commit
+    // built before matches lands after them, alice's too, a party to both
     let mut env = Env::new().await;
     let admin = env.base.admin.insecure_clone();
     let (alice, bob) = (env.alice.kp.insecure_clone(), env.bob.kp.insecure_clone());
@@ -700,13 +707,22 @@ async fn pre_built_transactions_survive_each_other() {
     let (n1, n2) = (env.nonce(), env.nonce());
     let (ix1, fa1) = env.match_ix(&admin.pubkey(), bob_bid, alice_ask, n1).await;
     let (ix2, fa2) = env.match_ix(&admin.pubkey(), alice_bid, bob_ask, n2).await;
-    let (open, position) = open_ix(&mut env.base, &carol.key(), 0, CONTRACT, 5_000).await;
+    let (a, maxc) = open_bounds(&mut env.base, 0, CONTRACT, 5_000, 0).await;
+    let (carol_commit, carol_order) = commit_ix(&mut env.base, &carol.key(), 0, CONTRACT, 5_000, a, maxc).await;
+    let (alice_commit, alice_order) = commit_ix(&mut env.base, &alice.pubkey(), 0, CONTRACT, 5_000, a, maxc).await;
     assert_eq!((fa1.maker, fa2.taker), (alice.pubkey(), alice.pubkey()));
 
     env.send_match(&admin, ix1).await.unwrap();
     env.send_match(&admin, ix2).await.unwrap();
-    send(&mut env.base.ctx, &[open], &[&carol.kp]).await.unwrap();
-    for p in [fa1.taker_position, fa1.maker_position, fa2.taker_position, fa2.maker_position, position] {
+    send(&mut env.base.ctx, &[carol_commit], &[&carol.kp]).await.unwrap();
+    send(&mut env.base.ctx, &[alice_commit], &[&alice]).await.unwrap();
+    let mut positions = vec![fa1.taker_position, fa1.maker_position, fa2.taker_position, fa2.maker_position];
+    for (t, order) in [(&carol, carol_order), (&env.alice, alice_order)] {
+        positions.push(load_order(&mut env.base, order).await.position);
+        let owner = Trader { kp: t.kp.insecure_clone(), tokens: t.tokens, user: t.user };
+        execute_at(&mut env.base, &owner, order).await.filled();
+    }
+    for p in positions {
         assert!(load::<Position>(&mut env.base, p).await.status == PositionStatus::Open);
     }
 }
@@ -728,9 +744,11 @@ async fn book_positions_close_and_liquidate() {
     // notional x maintenance margin x liquidation fee = 750_000_000 x 5% x 1%
     assert_eq!(token_balance(&mut env.base, keeper.tokens).await, 375_000);
 
-    // Alice's long is paid in full: collateral + $40 - 375_000 fee
+    // Alice's long is paid in full, into her free balance: collateral + $40
+    // - 375_000 fee
+    let before = user(&mut env.base, &alice.pubkey()).await.collateral_balance;
     close(&mut env.base, &env.alice, fa.taker_position).await.unwrap();
-    assert_eq!(token_balance(&mut env.base, env.alice.tokens).await, 75_000_000 + 40_000_000 - 375_000);
+    assert_eq!(user(&mut env.base, &alice.pubkey()).await.collateral_balance - before, 75_000_000 + 40_000_000 - 375_000);
 }
 
 #[tokio::test]

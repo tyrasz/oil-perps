@@ -64,6 +64,29 @@ fn skewed() -> PoolParams {
     PoolParams { skew_scale: 2_500_000_000_000, max_impact_bps: 100, ..fees() }
 }
 
+/// support's `start_with` on a market that charges the default keeper fee
+/// (D57 (5)), which these tests price in; test markets charge none unless
+/// set (`set_keeper_fee`).
+async fn start_with(pt: ProgramTest, params: PoolParams) -> Base {
+    let mut base = crate::support::start_with(pt, params).await;
+    set_keeper_fee(&mut base, KEEPER_FEE).await;
+    base
+}
+
+/// support's `start_seeded` with the default keeper fee.
+async fn start_seeded(pt: ProgramTest, params: PoolParams, seed: u64) -> Base {
+    let mut base = crate::support::start_seeded(pt, params, seed).await;
+    set_keeper_fee(&mut base, KEEPER_FEE).await;
+    base
+}
+
+/// support's `start_on_feed` with the default keeper fee.
+async fn start_on_feed(pt: ProgramTest, params: PoolParams, seed: u64, feed: FeedSetup) -> Base {
+    let mut base = crate::support::start_on_feed(pt, params, seed, feed).await;
+    set_keeper_fee(&mut base, KEEPER_FEE).await;
+    base
+}
+
 /// A market on `params`, alice with $20,000 deposited, and a keeper with a
 /// UserAccount and nothing in it.
 async fn setup(params: PoolParams) -> (Base, Trader, Trader) {
@@ -388,12 +411,12 @@ async fn a_reservation_costs_what_it_reserves() {
         assert_eq!(commit_err(commit_open(&mut base, &mallory, side, size, 10_000, a, maxc).await), want, "{}", what);
         assert_eq!(snapshot(&mut base, &[user_key, market_key]).await, before, "{}", what);
     }
-    // Nothing was reserved: alice commits and opens at once
+    // Nothing was reserved: alice commits, opens through a second order
+    // while the first is pending, and both fill
     let m = market(&mut base).await;
     assert_eq!((m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size), (0, 0, 0, 0));
     let first = commit_open(&mut base, &alice, LONG, CONTRACT, 10_000, usd(76.0), 10 * USDC).await.unwrap();
-    let (ix, _) = open_ix(&mut base, &alice.key(), LONG, CONTRACT, 10_000).await;
-    send(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap();
+    open(&mut base, &alice, LONG, 1, 10).await.unwrap();
     execute_at(&mut base, &keeper, first).await.filled();
 
     // At the band's edges: a long bound of $67.50 with $6,742.50 of margin
@@ -426,10 +449,10 @@ async fn a_reservation_costs_what_it_reserves() {
 
 /// The `Opening` Position a commit creates holds nothing and every
 /// position instruction refuses it (milestone 7's constraints, here on a
-/// real commit): liquidate, adl, settle_position_pnl and close_position with
-/// PositionAlreadyClosed, add_margin with PositionNotOpen, and on a settled
-/// market close_settled_position too. Only the order's own execution or
-/// cancellation touches it.
+/// real commit): liquidate, adl and settle_position_pnl with
+/// PositionAlreadyClosed, commit_close and add_margin with PositionNotOpen,
+/// and on a settled market close_settled_position too. Only the order's own
+/// execution or cancellation touches it.
 #[tokio::test]
 async fn a_committed_position_is_inert() {
     let (mut base, alice, keeper) = setup(fees()).await;
@@ -441,8 +464,7 @@ async fn a_committed_position_is_inert() {
     assert_eq!(custom_error(liquidate(&mut base, &keeper, &alice.key(), p).await), closed);
     assert_eq!(custom_error(adl(&mut base, None, &alice.key(), p, 0, 0).await), closed);
     assert_eq!(custom_error(settle_pnl(&mut base, p).await), closed);
-    let ix = close_ix(&base, &alice, p);
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), closed);
+    assert_eq!(commit_err(commit_close(&mut base, &alice, p, 0).await), perr(PerpsError::PositionNotOpen));
     assert_eq!(custom_error(add_margin(&mut base, &alice, p, USDC).await), perr(PerpsError::PositionNotOpen));
     assert_eq!(snapshot(&mut base, &[p, alice.user]).await, before);
     settle(&mut base, 75 * USDC).await.unwrap();
@@ -518,12 +540,13 @@ async fn execute_fills_at_the_qualifying_update() {
     assert_eq!(m.insurance_fund, fee);
     assert_conservation(&mut base, mid, &[alice.key(), keeper.key()], &[o.position]).await;
 
-    // The same line from open_position, for the record of its format
+    // A short's line in the same format
     if is_sbf() {
         let bob = trader(&mut base, 1_000 * USDC).await;
         set_time(&mut base, t_star + 1).await;
-        let (ix, _) = open_ix(&mut base, &bob.key(), SHORT, 10 * CONTRACT, 5_000).await;
-        let logs = send_logs(&mut base.ctx, &[ix], &[&bob.kp]).await.unwrap();
+        let (a, maxc) = open_bounds(&mut base, SHORT, 10 * CONTRACT, 5_000, 0).await;
+        let order = commit_open(&mut base, &bob, SHORT, 10 * CONTRACT, 5_000, a, maxc).await.unwrap();
+        let logs = execute_at_logs(&mut base, &bob, order).await;
         assert!(logs.iter().any(|l| l.starts_with("Program log: Position opened: SHORT 10000000 @ ") && l.ends_with(" with 5x leverage")), "{:?}", logs);
     }
 }
@@ -821,8 +844,7 @@ async fn a_freeze_at_execution_uses_the_commits_peak() {
     let keeper = trader(&mut base, 0).await;
     let bob = trader(&mut base, 100_000 * USDC).await;
     let mallory = trader(&mut base, 10_000 * USDC).await;
-    let (ix, bob_pos) = open_ix(&mut base, &bob.key(), LONG, 10_000 * CONTRACT, 10_000).await;
-    send(&mut base.ctx, &[ix], &[&bob.kp]).await.unwrap();
+    let bob_pos = open(&mut base, &bob, LONG, 10_000, 10).await.unwrap();
 
     // $80 at t*: bob is up $50,000, the pool's NAV per share 5% under the
     // commit's peak. A net-raising long misses, no fee
@@ -1066,8 +1088,8 @@ async fn orders_commit_and_execute_together() {
 // ---------------------------------------------------------------------------
 
 /// A venue fill into OI a pending open reserved is refused
-/// (OpenInterestCapExceeded), as is an immediate open_position; a fill
-/// within the rest of the cap lands, and the order still fills.
+/// (OpenInterestCapExceeded), as is another open's commit; a fill within
+/// the rest of the cap lands, and the order still fills.
 #[tokio::test]
 async fn venue_self_cross_cannot_cancel_a_pending_open() {
     let mut pt = ProgramTest::default();
@@ -1092,9 +1114,8 @@ async fn venue_self_cross_cannot_cancel_a_pending_open() {
         custom_error(crate::venue::relay_fill(&mut base, &crate::venue::RELAY, &fa, fill(51 * CONTRACT, 1), &[]).await),
         perr(PerpsError::OpenInterestCapExceeded)
     );
-    let (ix, _) = open_ix(&mut base, &alice.key(), 0, 51 * CONTRACT, 10_000).await;
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::OpenInterestCapExceeded));
-    // Commits count the reservation too
+    assert_eq!(commit_refused(open_with(&mut base, &alice, 0, 51 * CONTRACT, 10_000, 0).await), perr(PerpsError::OpenInterestCapExceeded));
+    // Others' commits count the reservation too
     assert_eq!(commit_err(commit_open(&mut base, &maker, LONG, 51 * CONTRACT, 10_000, usd(76.0), 1_000 * USDC).await), perr(PerpsError::OpenInterestCapExceeded));
     crate::venue::relay_fill(&mut base, &crate::venue::RELAY, &fa, fill(50 * CONTRACT, 1), &[]).await.unwrap();
     let e = execute_at(&mut base, &keeper, order).await.filled();
@@ -1173,16 +1194,18 @@ async fn exposure_caps_bind_at_commit() {
     assert_buckets(&mut base).await;
 }
 
-/// Review finding: open_position checked the net, weekend and per-account
-/// caps on the real net and the account's open notional only, so it took
-/// the headroom a pending order held, and the order then filled past the
-/// caps (execution re-checks only the freezes). open_position now judges
-/// its open on cap option A's worst case, as commit does: the pending
-/// orders on its side filled first, and the account's pending bounds in
-/// its house notional. An open that fits beside the reservations lands, and
-/// the order then fills within the caps.
+/// A second open committed while a first is pending cannot take the cap
+/// headroom the first reserves: commit judges it on cap option A's worst
+/// case (the pending orders on its side filled first, and the account's
+/// pending bounds in its house notional), so the pending order still fills
+/// within the net and per-account caps. Each later open is a second order
+/// committed and executed while the first is pending (`open_with`): one
+/// that fits beside the reservations lands. (This began as a review finding
+/// against the immediate open_position, which took the headroom; nothing
+/// tests open_position since every open became an order, and milestone 15
+/// removes it.)
 #[tokio::test]
-async fn immediate_opens_respect_pending_reservations() {
+async fn second_orders_respect_pending_reservations() {
     // Per account: 2.5% × k_net 10× of $1M = $250,000
     let (mut base, _, keeper) = setup(PoolParams { per_account_cap_bps: 250, ..fees() }).await;
     let alice = trader(&mut base, 100_000 * USDC).await;
@@ -1192,13 +1215,11 @@ async fn immediate_opens_respect_pending_reservations() {
         commit_err(commit_open(&mut base, &alice, LONG, 2_000 * CONTRACT, 10_000, usd(75.0), 15_000 * USDC).await),
         perr(PerpsError::AccountExposureLimit)
     );
-    // $150,000 more at once is refused as well; $99,975 fits
-    let (ix, _) = open_ix(&mut base, &alice.key(), LONG, 2_000 * CONTRACT, 10_000).await;
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::AccountExposureLimit));
-    let (ix, _) = open_ix(&mut base, &alice.key(), SHORT, 1_334 * CONTRACT, 10_000).await;
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::AccountExposureLimit));
-    let (ix, _) = open_ix(&mut base, &alice.key(), LONG, 1_333 * CONTRACT, 10_000).await;
-    send(&mut base.ctx, &[ix], &[&alice.kp]).await.unwrap();
+    // $150,000 more is refused as well; $99,975 fits (a price bound of
+    // $75, so the notional bound is $99,975)
+    assert_eq!(commit_refused(open_with(&mut base, &alice, LONG, 2_000 * CONTRACT, 10_000, usd(75.0)).await), perr(PerpsError::AccountExposureLimit));
+    assert_eq!(commit_refused(open_with(&mut base, &alice, SHORT, 1_334 * CONTRACT, 10_000, usd(75.0)).await), perr(PerpsError::AccountExposureLimit));
+    open_with(&mut base, &alice, LONG, 1_333 * CONTRACT, 10_000, usd(75.0)).await.unwrap();
     execute_at(&mut base, &keeper, order).await.filled();
     let u = user(&mut base, &alice.key()).await;
     assert_eq!((u.house_entry_notional, u.pending_house_notional), (150_000 * USDC + 99_975 * USDC, 0));
@@ -1211,16 +1232,13 @@ async fn immediate_opens_respect_pending_reservations() {
     let bob = trader(&mut base, 20_000 * USDC).await;
     let order = commit_open(&mut base, &alice, LONG, 1_000 * CONTRACT, 10_000, usd(76.0), 8_000 * USDC).await.unwrap();
     assert_eq!(commit_err(commit_open(&mut base, &bob, LONG, 334 * CONTRACT, 10_000, usd(76.0), 3_000 * USDC).await), perr(PerpsError::PoolExposureLimit));
-    // bob's 1,000 long at once: $150,000 in the worst case, refused; 334
+    // bob's 1,000 long: $150,000 in the worst case, refused; 334
     // likewise; 333 fits. A short's worst case leaves the pending long out
     for n in [1_000, 334] {
-        let (ix, _) = open_ix(&mut base, &bob.key(), LONG, n * CONTRACT, 10_000).await;
-        assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&bob.kp]).await), perr(PerpsError::PoolExposureLimit), "{}", n);
+        assert_eq!(commit_refused(open(&mut base, &bob, LONG, n, 10).await), perr(PerpsError::PoolExposureLimit), "{}", n);
     }
-    let (ix, _) = open_ix(&mut base, &bob.key(), LONG, 333 * CONTRACT, 10_000).await;
-    send(&mut base.ctx, &[ix], &[&bob.kp]).await.unwrap();
-    let (ix, short) = open_ix(&mut base, &bob.key(), SHORT, 1_000 * CONTRACT, 10_000).await;
-    send(&mut base.ctx, &[ix], &[&bob.kp]).await.unwrap();
+    open(&mut base, &bob, LONG, 333, 10).await.unwrap();
+    let short = open(&mut base, &bob, SHORT, 1_000, 10).await.unwrap();
     // Closing the short again leaves the pool long 333 with 1,000 pending
     close(&mut base, &bob, short).await.unwrap();
     execute_at(&mut base, &keeper, order).await.filled();

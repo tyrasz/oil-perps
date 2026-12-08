@@ -25,7 +25,7 @@ const program = {
   account: {
     position: { all: positionAll },
     market: { fetchMultiple: vi.fn(async () => [{ maintenanceMarginRatio: 500, cumulativeFunding: bn(0) }]) },
-    userAccount: { fetchNullable: vi.fn(async () => null) },
+    userAccount: { fetchNullable: vi.fn(async (): Promise<unknown> => null) },
     lpPool: { fetchMultiple: vi.fn(async () => [{ params: { backstopThresholdBps: 6_667, liqPenaltyBps: 200 } }]) },
   },
 };
@@ -118,4 +118,30 @@ describe('useOnChainPositions', () => {
     await act(async () => resolveAlice([oilLong]));
     expect(result.current.positions).toHaveLength(0);
   });
+
+  it('keeps opening positions out of positions and history, and marks a pending close', async () => {
+    const opening = { publicKey: key('opos1'), account: { ...oilLong.account, size: bn(0), collateral: bn(0), status: { opening: {} } } };
+    const closing = { publicKey: key('pos2'), account: { ...oilLong.account, closeOrderNonce: { toString: () => '9' } } };
+    positionAll.mockResolvedValue([opening, closing, oilLong]);
+    setOilPrice(75);
+    const { result } = renderHook(() => useOnChainPositions());
+    await waitFor(() => expect(result.current.positions).toHaveLength(2));
+    expect(result.current.openingPositions).toEqual(['opos1']);
+    expect(result.current.closedPositions).toHaveLength(0);
+    const [p2, p1] = result.current.positions;
+    expect([p2.address, p2.closePending, p2.closeBlockedReason]).toEqual(['pos2', true, 'Close pending']);
+    expect([p1.address, p1.closePending, p1.closeBlockedReason]).toEqual(['pos1', false, null]);
+  });
+
+  it("reads the account's reserve and order nonce", async () => {
+    positionAll.mockResolvedValue([]);
+    program.account.userAccount.fetchNullable.mockResolvedValueOnce({
+      owner: key('alice'), collateralBalance: bn(9_000_000_000), totalPositions: 1, totalTrades: bn(1), realizedPnl: bn(0), bump: 0,
+      houseEntryNotional: bn(0), orderNonce: { toString: () => '12' }, reservedCollateral: bn(841_400_000), pendingHouseNotional: bn(7_550_000_000),
+    });
+    const { result } = renderHook(() => useOnChainPositions());
+    await waitFor(() => expect(result.current.userAccount).not.toBeNull());
+    expect(result.current.userAccount).toMatchObject({ collateralBalance: 9_000, reservedCollateral: 841.4, pendingHouseNotional: 7_550, orderNonce: '12' });
+  });
 });
+

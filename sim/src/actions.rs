@@ -9,7 +9,7 @@
 
 use crate::chain::{events, TxFailure};
 use crate::checks::Class;
-use crate::ledger::{Route, Settlement};
+use crate::ledger::{PendingEnd, Route, Settlement};
 use crate::model::{self, Deficit, FundingEv, St};
 use crate::predict::{self, Leg, Rej, Terms};
 use crate::support::*;
@@ -216,28 +216,13 @@ impl Sim {
         }
     }
 
-    /// withdraw_collateral of `amount`, checked: free collateral and wallet move by exactly it.
+    /// withdraw_collateral of `amount` by agent `agent`, checked: free
+    /// collateral and wallet move by exactly it (`withdraw_for`).
     pub async fn withdraw(&mut self, agent: usize, amount: u64, label: &str) -> bool {
-        let free = self.user_of(agent).await.collateral_balance;
-        let vault = vault_token_balance(self.chain.base()).await;
-        let user = self.agents[agent].t.user;
-        let (mut st, mut u) = (self.st().await, self.user_at(user).await);
-        let predicted = predict::withdraw(free, amount, vault).or(model::withdraw(&mut st, &mut u, amount).err());
-        let wallet = self.wallet(agent).await;
-        let kp = self.agents[agent].t.kp.insecure_clone();
-        let ix = self.withdraw_ix(agent, amount);
-        if self.run(label, &[ix], &[&kp], predicted).await.is_err() {
+        let t = Trader { kp: self.agents[agent].t.kp.insecure_clone(), tokens: self.agents[agent].t.tokens, user: self.agents[agent].t.user };
+        if !self.withdraw_for(&t, amount, label).await {
             return false;
         }
-        self.expect_st(label, &st).await;
-        self.expect_user(label, user, &u).await;
-        let after_free = self.user_of(agent).await.collateral_balance;
-        let paid = self.wallet(agent).await as i128 - wallet as i128;
-        let (tick, now) = (self.tick, self.now);
-        self.checks.check(tick, now, "9_settlement_accounting", paid == amount as i128 && after_free + amount == free, || {
-            format!("withdraw of {} from {}: wallet +{}, free {} -> {}", amount, free, paid, free, after_free)
-        });
-        self.vault_expected -= amount as i128;
         if !self.ledger.open_of(agent).is_empty() {
             self.hit("withdraw.with_open_positions");
         }
@@ -285,58 +270,26 @@ impl Sim {
         try_load::<VenueApproval>(self.chain.base(), address).await.map(|a| Terms::from(&a))
     }
 
-    // --- house: open_position at the oracle -------------------------------------------
+    // --- house: open orders against the pool (D57) -------------------------------------
 
-    pub async fn open_house(&mut self, agent: usize, side: Side, size: u64, leverage: u32, label: &str) -> bool {
-        self.open_house_bounded(agent, side, size, leverage, 0, label).await
+    /// Commit an open against the pool for `agent` with the frontend's
+    /// default bounds (`orders::open_bounds`): the acceptable price `tol_bps`
+    /// past the execution price at the pinned price, `max_collateral` the
+    /// margin of a fill within 1% of it. Returns the pending order.
+    pub async fn open_house(&mut self, agent: usize, side: Side, size: u64, leverage: u32, tol_bps: f64, label: &str) -> Option<usize> {
+        let st = self.st().await;
+        let (a, max_collateral) = crate::orders::open_bounds(&st, &self.ov(), self.now, side, size, leverage, tol_bps);
+        // The pinned price cannot be read: the commit refuses on it, whatever the bounds
+        let a = if a == 0 { self.px.max(1) } else { a };
+        let max_collateral = max_collateral.max(1);
+        self.commit_open(agent, side, size, leverage, a, max_collateral, label).await
     }
 
-    /// open_position against the pool at the skew price, `acceptable_price`
-    /// bounding it (0: none), predicted and checked by the model (§4.4).
-    pub async fn open_house_bounded(&mut self, agent: usize, side: Side, size: u64, leverage: u32, acceptable_price: u64, label: &str) -> bool {
-        let user = self.agents[agent].t.user;
-        let owner = self.agents[agent].t.key();
-        let (mut st, mut u) = (self.st().await, self.user_at(user).await);
-        let res = model::open(&mut st, &mut u, &self.ov(), self.now, side, size, leverage, acceptable_price);
-        let predicted = res.as_ref().err().copied();
-        if !self.should_send(label, predicted) {
-            return false;
-        }
-        let (ix, position) = open_ix_with(self.chain.base(), &owner, side as u8, size, leverage, acceptable_price).await;
-        let kp = self.agents[agent].t.kp.insecure_clone();
-        let Ok(ok) = self.run(label, &[ix], &[&kp], predicted).await else { return false };
-        let (tick, now) = (self.tick, self.now);
-        let Ok(out) = res else {
-            // Landed against the prediction (invariant 10 has it): track what the engine did
-            self.resync().await;
-            if let Some(p) = try_load::<Position>(self.chain.base(), position).await {
-                self.ledger.add_position(position, agent, Route::House, tick, p);
-            }
-            return true;
-        };
-        self.expect_st(label, &st).await;
-        self.expect_user(label, user, &u).await;
-        let p = self.expect_position(label, position, &out.position).await;
-        self.check_events(label, &ok.logs, out.funding, &[]);
-        let m = &st.m;
-        self.checks.check(tick, now, "8_fill_accounting", p.market == self.chain.base.market && p.execution_source == ExecutionSource::OrderBook, || {
-            format!("open_position {}: wrong market or source", position)
-        });
-        // No house position is born below IM at the oracle either
-        let (im, _) = model::margin_ratios(m, now);
-        self.checks.check(tick, now, "8_fill_accounting", model::margin_ratio_bps(&p, self.px, m.cumulative_funding) >= im as i128, || {
-            format!("open_position {}: born below IM at the oracle ({} bps)", position, model::margin_ratio_bps(&p, self.px, m.cumulative_funding))
-        });
-        self.ledger.add_position(position, agent, Route::House, tick, p);
-        self.metrics.record_volume(Route::House, out.notional);
-        self.pool_stats.open_fees += out.fee;
-        self.pool_stats.house_opens += 1;
-        self.agents[agent].stats.opens += 1;
-        self.hit("open_position");
-        if out.exec != self.px {
-            self.hit("open_position.skew_impact");
-        }
-        true
+    /// `open_house` with a 1% bound, executed at once (the probes): how it ended.
+    pub async fn open_now(&mut self, agent: usize, side: Side, size: u64, leverage: u32, label: &str) -> Option<PendingEnd> {
+        let pi = self.open_house(agent, side, size, leverage, 100.0, label).await?;
+        self.resolve_orders(&[pi]).await;
+        self.ledger.pending[pi].end.clone()
     }
 
     // --- mm-registry: the SDK's one-shot taker transaction ------------------------------
@@ -594,73 +547,29 @@ impl Sim {
         Some(pair)
     }
 
-    // --- close ---------------------------------------------------------------------------
+    // --- close orders (D57) -------------------------------------------------------------
 
-    /// close_position for the tracked position `idx`, checked against the model.
+    /// Commit a close of tracked position `idx` with no price bound. Returns
+    /// whether the commit landed.
     pub async fn close_tracked(&mut self, idx: usize, label: &str) -> bool {
         self.close_bounded(idx, 0, label).await
     }
 
-    /// close_position with an `acceptable_price` bound (0: none), §4.5.
+    /// Commit a close of `idx` with an `acceptable_price` bound (0: none):
+    /// the order executes in the tick's execute phase.
     pub async fn close_bounded(&mut self, idx: usize, acceptable_price: u64, label: &str) -> bool {
-        let address = self.ledger.positions[idx].address;
-        let owner = self.ledger.positions[idx].owner;
-        let user = self.agents[owner].t.user;
-        let before: Position = load(self.chain.base(), address).await;
-        let (mut st, mut u, mut p) = (self.st().await, self.user_at(user).await, before.clone());
-        let res = model::close_position(&mut st, &mut p, &mut u, &self.ov(), self.now, acceptable_price);
-        let predicted = res.as_ref().err().copied();
-        if !self.should_send(label, predicted) {
+        if self.ledger.positions[idx].state.close_order_nonce != 0 {
             return false;
         }
-        let wallet = self.wallet(owner).await;
-        let ix = close_ix_with(&self.chain.base, &self.agents[owner].t, address, acceptable_price);
-        let kp = self.agents[owner].t.kp.insecure_clone();
-        let Ok(ok) = self.run(label, &[ix], &[&kp], predicted).await else { return false };
-        let paid = self.wallet(owner).await as i128 - wallet as i128;
-        let Ok(out) = res else {
-            self.resync().await;
-            self.vault_expected -= paid;
-            let after: Position = load(self.chain.base(), address).await;
-            self.ledger.update(idx, after);
-            return true;
-        };
-        let (tick, now) = (self.tick, self.now);
-        self.expect_st(label, &st).await;
-        self.expect_user(label, user, &u).await;
-        let after = self.expect_position(label, address, &p).await;
-        let deficits: Vec<Deficit> = out.deficit.into_iter().collect();
-        self.check_events(label, &ok.logs, out.funding, &deficits);
-        self.checks.check(tick, now, "9_settlement_accounting", paid == out.payout as i128, || {
-            format!("close of {}: paid {}, model {} ({:?})", address, paid, out.payout, out)
-        });
-        // 2b: the vault pays what the model says it pays
-        self.vault_expected -= out.payout as i128;
-        self.ledger.update(idx, after);
-        self.record_close_piece(idx, &before, &out, paid, st.m.cumulative_funding, false);
-        self.check_pair(idx).await;
-        self.metrics.record_close(out.fee, out.deficit.map_or(0, |d| d.d));
-        self.hit("close");
-        if st.m.settlement_price > 0 {
-            self.hit("close.at_settlement");
-        }
-        if out.exec != out.mark {
-            self.hit("close.skew_impact");
-        }
-        if out.solvency_hc + out.bad_debt_hc > 0 {
-            self.hit("close.haircut");
-        }
-        if let Some(d) = out.deficit {
-            self.hit("close.deficit");
-            self.record_bad_debt("close", idx, &d);
-        }
-        let a = &mut self.agents[owner];
-        a.stats.closes += 1;
-        a.stats.fees_paid += out.fee;
-        if let Some(book) = a.mm.as_mut() {
-            book.econ.close_fees += out.fee;
-        }
-        true
+        self.commit_close(idx, acceptable_price, label).await.is_some()
+    }
+
+    /// Commit a close of `idx` and execute it at once (the probes, the
+    /// unwind's rounds): how it ended, None if the commit did not land.
+    pub async fn close_now(&mut self, idx: usize, acceptable_price: u64, label: &str) -> Option<PendingEnd> {
+        let pi = self.commit_close(idx, acceptable_price, label).await?;
+        self.resolve_orders(&[pi]).await;
+        self.ledger.pending[pi].end.clone()
     }
 
     /// Record a full close (close_position or close_settled_position) of `idx`.
@@ -739,24 +648,18 @@ impl Sim {
 
     // --- LP flows (§9) ------------------------------------------------------------------------
 
-    /// lp_deposit by LP wallet `lp`, checked against the model.
-    pub async fn lp_deposit(&mut self, lp: usize, amount: u64, min_shares_out: u64, label: &str) -> bool {
-        let (mut st, mut pos) = (self.st().await, self.lp_position(lp).await);
-        let predicted = model::lp_deposit(&mut st, &mut pos, amount, min_shares_out, &self.ov(), self.now).err();
-        if !self.should_send(label, predicted) {
-            return false;
-        }
-        let ix = lp_deposit_ix(&self.chain.base, &self.lps[lp].lp, amount, min_shares_out);
-        let kp = self.lps[lp].lp.kp.insecure_clone();
-        let pre = self.st().await;
-        if self.run(label, &[ix], &[&kp], predicted).await.is_err() {
-            return false;
-        }
-        self.check_lp_gates(label, LpFlow::Deposit, &pre, None);
-        self.vault_expected += amount as i128;
-        self.after_lp(label, lp, &st, &pos, predicted).await;
-        self.hit("lp_deposit");
-        true
+    /// An LP deposit order by LP wallet `lp`, executed at once: how it ended.
+    pub async fn lp_deposit_now(&mut self, lp: usize, amount: u64, min_shares_out: u64, label: &str) -> Option<PendingEnd> {
+        let pi = self.commit_lp_deposit(lp, amount, min_shares_out, label).await?;
+        self.resolve_orders(&[pi]).await;
+        self.ledger.pending[pi].end.clone()
+    }
+
+    /// A claim order by LP wallet `lp`, executed at once: how it ended.
+    pub async fn lp_claim_now(&mut self, lp: usize, label: &str) -> Option<PendingEnd> {
+        let pi = self.commit_lp_claim(lp, label).await?;
+        self.resolve_orders(&[pi]).await;
+        self.ledger.pending[pi].end.clone()
     }
 
     pub async fn lp_request(&mut self, lp: usize, shares: u64, label: &str) -> bool {
@@ -771,7 +674,7 @@ impl Sim {
         if self.run(label, &[ix], &[&kp], predicted).await.is_err() {
             return false;
         }
-        self.check_lp_gates(label, LpFlow::Request, &pre, None);
+        self.check_lp_gates(label, LpFlow::Request, &pre, None, self.now, false);
         self.after_lp(label, lp, &st, &pos, predicted).await;
         self.hit("lp_request");
         true
@@ -796,8 +699,10 @@ impl Sim {
         true
     }
 
-    /// lp_withdraw by `lp`: the tokens it received (None: not sent or failed).
-    pub async fn lp_withdraw(&mut self, lp: usize, label: &str) -> Option<u64> {
+    /// The immediate lp_withdraw of a settled market (D57 (8): the one LP
+    /// exit that is not an order), paid to the LP's wallet: the tokens it
+    /// received (None: not sent or failed).
+    pub async fn lp_withdraw_settled(&mut self, lp: usize, label: &str) -> Option<u64> {
         let (mut st, mut pos) = (self.st().await, self.lp_position(lp).await);
         let res = model::lp_withdraw(&mut st, &mut pos, &self.ov(), self.now);
         let predicted = res.as_ref().err().copied();
@@ -806,11 +711,11 @@ impl Sim {
         }
         let tokens = self.lps[lp].lp.tokens;
         let wallet = token_balance(self.chain.base(), tokens).await;
-        let ix = lp_withdraw_ix(&self.chain.base, &self.lps[lp].lp);
+        let ix = lp_withdraw_settled_ix(&self.chain.base, &self.lps[lp].lp);
         let kp = self.lps[lp].lp.kp.insecure_clone();
         let (pre, pre_pos) = (self.st().await, self.lp_position(lp).await);
         self.run(label, &[ix], &[&kp], predicted).await.ok()?;
-        self.check_lp_gates(label, LpFlow::Withdraw, &pre, Some(&pre_pos));
+        self.check_lp_gates(label, LpFlow::Withdraw, &pre, Some(&pre_pos), self.now, true);
         let got = token_balance(self.chain.base(), tokens).await - wallet;
         self.vault_expected -= got as i128;
         let (tick, now) = (self.tick, self.now);
@@ -818,36 +723,47 @@ impl Sim {
             self.checks.check(tick, now, "9_settlement_accounting", got == value, || format!("{}: LP received {}, model {}", label, got, value));
         }
         self.after_lp(label, lp, &st, &pos, predicted).await;
-        self.hit("lp_withdraw");
+        self.hit("lp_withdraw.settled");
         Some(got)
     }
 
     /// Invariant 14: an LP flow that landed passed every gate of §9 (D17,
     /// F5, F12), recomputed here from the sim's own schedule and the
-    /// accounts as they were before it: in session (or settled), funding
-    /// current, and for deposits and withdrawals no pending bad debt and not
-    /// inside `Q`; for withdrawals also not inside `W`, past the delay and
-    /// within the claim window, and once settled past the settled quiet time (D41).
-    fn check_lp_gates(&mut self, label: &str, flow: LpFlow, pre: &St, pos: Option<&LpPosition>) {
+    /// accounts as they were before it. A commit (D57 (8)) is judged at the
+    /// clock (in session, past the delay and within the claim window) and at
+    /// its t* `t_rule` (in session, outside `Q`, a claim outside `W`), with no
+    /// funding gate (execution cranks to t* first) and no pending bad debt;
+    /// an order's fill (`executed`) at t* with funding current there; a
+    /// request at the clock with funding current; a settled withdrawal past
+    /// the settled quiet time (D41).
+    pub fn check_lp_gates(&mut self, label: &str, flow: LpFlow, pre: &St, pos: Option<&LpPosition>, t_rule: i64, executed: bool) {
         let (now, tick) = (self.now, self.tick);
         let p = &pre.pool.params;
         let settled = pre.m.settlement_price > 0;
-        let open = crate::schedule::is_open(now);
+        let order = flow != LpFlow::Request && !settled;
         let mut broken: Vec<String> = Vec::new();
         if !settled {
-            if !open {
-                broken.push("market closed".into());
+            let times: &[i64] = if order && !executed { &[now, t_rule] } else { &[t_rule] };
+            for &t in times {
+                if !crate::schedule::is_open(t) {
+                    broken.push(format!("market closed at {}", t));
+                }
             }
-            let since = open_secs_between(pre.m.last_funding_time, now) + pre.m.funding_carry_secs as i64;
-            if since >= pre.m.funding_interval {
-                broken.push(format!("funding stale ({} open s due)", since));
+            let t = if order { t_rule } else { now };
+            let open = crate::schedule::is_open(t);
+            // Only a request checks funding: an order's execution cranks it to t* first
+            if flow == LpFlow::Request {
+                let since = open_secs_between(pre.m.last_funding_time, now) + pre.m.funding_carry_secs as i64;
+                if since >= pre.m.funding_interval {
+                    broken.push(format!("funding stale ({} open s due)", since));
+                }
             }
-            let quiet = open && p.lp_reopen_quiet_secs > 0 && !crate::schedule::is_open(now - p.lp_reopen_quiet_secs as i64);
+            let quiet = open && p.lp_reopen_quiet_secs > 0 && !crate::schedule::is_open(t - p.lp_reopen_quiet_secs as i64);
             if quiet && flow != LpFlow::Request {
-                broken.push("inside Q".into());
+                broken.push(format!("inside Q at {}", t));
             }
-            if flow == LpFlow::Withdraw && crate::schedule::in_pre_close_window(now, p.weekend_cap_window_secs) {
-                broken.push("inside W".into());
+            if flow == LpFlow::Withdraw && crate::schedule::in_pre_close_window(t, p.weekend_cap_window_secs) {
+                broken.push(format!("inside W at {}", t));
             }
         }
         // D41: a settled withdrawal waits out the longer quiet time after settled_at
@@ -855,7 +771,11 @@ impl Sim {
         if settled && flow == LpFlow::Withdraw && pre.m.settled_at > 0 && now - pre.m.settled_at < settled_quiet {
             broken.push("inside the settled quiet time".into());
         }
-        let pending = pre.pool.pending_bad_debt_long + pre.pool.pending_bad_debt_short;
+        // Bad debt left once what is due is written off (commits and
+        // executions write it off first, D57)
+        let mut after = pre.clone();
+        crate::orders::write_off_due(&mut after, now);
+        let pending = after.pool.pending_bad_debt_long + after.pool.pending_bad_debt_short;
         if pending > 0 && flow != LpFlow::Request {
             broken.push(format!("{} bad debt pending", pending));
         }
@@ -868,7 +788,7 @@ impl Sim {
                 broken.push("after the claim window".into());
             }
         }
-        self.checks.check(tick, now, crate::checks::LP_GATES, broken.is_empty(), || format!("{} landed at {}: {}", label, now, broken.join(", ")));
+        self.checks.check(tick, now, crate::checks::LP_GATES, broken.is_empty(), || format!("{} landed at {} (t* {}): {}", label, now, t_rule, broken.join(", ")));
     }
 
     /// donate_to_pool of `amount` by agent `donor` (minted to its wallet

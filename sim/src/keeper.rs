@@ -604,7 +604,8 @@ impl Sim {
             let r = model::realized(p, mark, m.cumulative_funding);
             if r > 0 {
                 winners += r;
-            } else if r < 0 && -r < p.collateral as i128 {
+            } else if r < 0 && -r < p.collateral as i128 && p.close_order_nonce == 0 {
+                // A loser with a close pending settles through it (ClosePending, D57)
                 losers.push((r, idx));
             }
         }

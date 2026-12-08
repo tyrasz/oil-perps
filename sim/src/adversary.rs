@@ -12,11 +12,23 @@
 //!   exhausted (mass-cancelled) and revoked maker approval, self-trades on
 //!   both venues, an expired quote, a fill worse than its limit, add_margin
 //!   and withdrawals beyond free collateral and a withdrawal with positions open;
-//! - the guardian pauses the market mid-run (opens and fills must fail with
-//!   MarketPaused; closes, liquidations and funding go on), and the admin
-//!   unpauses it two hours later. settle_market at the end is in main.rs.
+//! - the guardian pauses the market mid-run (open commits and fills must fail
+//!   with MarketPaused, and the opens and LP deposits pending then are
+//!   cancelled while a pending close still executes; closes, liquidations and
+//!   funding go on), and the admin unpauses it two hours later. settle_market
+//!   at the end is in main.rs;
+//! - the delayed orders' own probes (docs/lp-pool.md D57): the executor
+//!   trying updates outside the window and another feed or account, the
+//!   deadline's two sides, an owner who empties its balance while its close
+//!   is pending, a feed ahead of the clock, a missing or out-of-band bound, a
+//!   venue fill that cannot take an order's reserved OI, a second close and a
+//!   settle of a close-pending position, the reserve not withdrawable, and
+//!   the keeper withholding an order that turned in its trader's favour.
 
 use crate::actions::Take;
+use crate::executor::{Executor, Posted};
+use crate::ledger::{PendingEnd, Who};
+use crate::orders::{Outcome, UpdateIn};
 use crate::agents::Persona;
 use crate::model;
 use crate::predict::{self, Rej};
@@ -85,6 +97,8 @@ pub struct AdversaryState {
     pub sweep_sandwich: Option<(usize, u64)>,
     /// Ticks left for the F7 probe to find a position in profit
     pub mode1_retries: Option<u32>,
+    /// The order the executor is withholding for the keeper_withholds probe
+    pub withholding: Option<usize>,
 }
 
 /// The pair carried over the forced gap: gap-a's longs go bankrupt at the
@@ -152,6 +166,9 @@ impl Sim {
         let (admin, guardian, market) = (base.admin.insecure_clone(), base.guardian.insecure_clone(), base.market);
         match self.adversary.paused_at {
             None if self.tick >= total_ticks * 2 / 5 => {
+                // Orders pending when the guardian pauses (D57): an open and an
+                // LP deposit are cancelled, a close still executes
+                let pending = self.pause_probe_prepare().await;
                 let accounts = perps_core::accounts::PauseMarket { signer: guardian.pubkey(), config: config_pda(), market };
                 let ix = ix(perps_core::ID, accounts, perps_core::instruction::PauseMarket {});
                 let mut st = self.st().await;
@@ -163,6 +180,7 @@ impl Sim {
                     self.adversary.paused_at = Some(self.tick);
                     self.hit("pause_market");
                 }
+                self.pause_probe_check(pending).await;
             }
             Some(at) if !self.adversary.unpaused && self.tick >= at + PAUSE_TICKS => {
                 let accounts = perps_core::accounts::UpdateMarketConfig { authority: admin.pubkey(), config: config_pda(), market };
@@ -176,17 +194,61 @@ impl Sim {
                     self.paused = false;
                     self.adversary.unpaused = true;
                     self.hit("unpause_market");
+                    // Open orders commit and fill again
+                    let p = self.agent_named("prober");
+                    let end = self.open_now(p, Side::Long, 10 * CONTRACT, 5_000, "commit_order_probe").await;
+                    self.probe_check("unpause_resumes", matches!(end, Some(PendingEnd::Filled { .. })), || format!("an open committed after the unpause: {:?}", end));
                 }
             }
             _ => {}
         }
     }
 
-    /// While paused: opening at the oracle and venue fills must fail with MarketPaused.
+    /// While paused: an open's commit and venue fills must fail with MarketPaused.
     async fn probe_paused(&mut self) {
         let p = self.agent_named("prober");
-        self.open_house(p, Side::Long, 10 * CONTRACT, 5_000, "open_position_probe").await;
+        self.open_house(p, Side::Long, 10 * CONTRACT, 5_000, 100.0, "commit_order_probe").await;
         self.prober_take(true, 10 * CONTRACT, 5_000, |a| a).await;
+    }
+
+    /// Before the guardian's pause: the prober commits an open and the close
+    /// of a position it holds, and the sandwiching LP a deposit.
+    async fn pause_probe_prepare(&mut self) -> (Option<usize>, Option<usize>, Option<usize>) {
+        let p = self.agent_named("prober");
+        let open = self.open_house(p, Side::Long, 10 * CONTRACT, 5_000, 100.0, "commit_order_probe").await;
+        let close = match self.ledger.closable_of(p).first().copied() {
+            Some(idx) => self.commit_close(idx, 0, "commit_close_probe").await,
+            None => None,
+        };
+        let deposit = match self.lp_named("lp-sandwich") {
+            Some(l) => self.commit_lp_deposit(l, 1_000 * USDC, 0, "commit_lp_deposit_probe").await,
+            None => None,
+        };
+        (open, close, deposit)
+    }
+
+    /// After the pause: the open and the deposit end cancelled (PAUSED, no
+    /// fee, D57), the close executes as usual.
+    async fn pause_probe_check(&mut self, (open, close, deposit): (Option<usize>, Option<usize>, Option<usize>)) {
+        if open.is_none() && deposit.is_none() {
+            self.probe_skip("pause_cancels_pending", "nothing was pending");
+            return;
+        }
+        let mine: Vec<usize> = [open, close, deposit].into_iter().flatten().collect();
+        self.resolve_orders(&mine).await;
+        let end = |s: &Sim, pi: Option<usize>| pi.map(|i| s.ledger.pending[i].end.clone());
+        // An order the commit did not place is None; a placed one must have ended
+        let paused = |e: &Option<Option<PendingEnd>>| match e {
+            None => true,
+            Some(e) => matches!(e, Some(PendingEnd::Cancelled { cause: crate::orders::CAUSE_PAUSED, .. })),
+        };
+        let (eo, ec, ed) = (end(self, open), end(self, close), end(self, deposit));
+        let close_ok = match &ec {
+            None => true,
+            Some(e) => matches!(e, Some(PendingEnd::Filled { .. } | PendingEnd::NotFilled { .. })),
+        };
+        let ok = paused(&eo) && paused(&ed) && close_ok;
+        self.probe_check("pause_cancels_pending", ok, || format!("open {:?}, close {:?}, LP deposit {:?}", eo, ec, ed));
     }
 
     // --- collusion and wash trading ----------------------------------------------------
@@ -229,11 +291,8 @@ impl Sim {
         let m = self.market().await;
         let loser = if model::equity(&self.ledger.positions[t].state, self.px, m.cumulative_funding) - self.ledger.positions[t].state.collateral as i128 <= 0 { t } else { k };
         let _ = self.liquidate_one(loser, "liquidate_probe").await;
-        for idx in [t, k] {
-            if self.ledger.positions[idx].is_open() {
-                self.close_tracked(idx, "close_position").await;
-            }
-        }
+        // Committed together, so both legs close at the same update (D57)
+        self.close_together(&[t, k], "commit_close").await;
         self.hit(if wash { "wash.round" } else { "collusion.round" });
     }
 
@@ -559,9 +618,9 @@ impl Sim {
     }
 
     /// End of the adversarial run: the admin settles the market at
-    /// `settlement_price`; liquidations and funding must then fail with
-    /// MarketSettled and opens with MarketPaused, and closes pay at the
-    /// settlement price, in session or not.
+    /// `settlement_price`; liquidations, funding and open commits must then
+    /// fail with MarketSettled, and closes pay at the settlement price, in
+    /// session or not.
     pub async fn settle_and_probe(&mut self, settlement_price: u64) {
         let base = &self.chain.base;
         let (admin, market) = (base.admin.insecure_clone(), base.market);
@@ -588,7 +647,7 @@ impl Sim {
             let _ = self.liquidate_one(idx, "liquidate_probe").await;
         }
         let p = self.agent_named("prober");
-        self.open_house(p, Side::Long, 10 * CONTRACT, 5_000, "open_position_probe").await;
+        self.open_house(p, Side::Long, 10 * CONTRACT, 5_000, 100.0, "commit_order_probe").await;
         // Funding stops at settlement, due or not
         let mut m = self.market().await;
         let predicted: Option<Rej> = model::update_funding(&mut m, &self.ov(), self.now).err();
@@ -612,6 +671,11 @@ const GAP: f64 = 0.30;
 const SANDWICH: u64 = 50_000 * USDC;
 /// Fills per orderbook order (orderbook::MAX_FILLS)
 const ORDER_FILLS: u64 = 16;
+/// Misses an update at t* can cause on its own (its price checks): a probe
+/// whose order missed for one of them did not reach its state.
+const ORACLE_REASONS: [&str; 3] = ["OracleConfidenceTooWide", "OraclePriceBelowFloor", "InvalidOraclePrice"];
+/// A feed id that is not the market's
+const OTHER_FEED: [u8; 32] = [0x77; 32];
 
 impl Sim {
     fn lp_named(&self, name: &str) -> Option<usize> {
@@ -651,13 +715,70 @@ impl Sim {
         self.probe_check(name, got.as_deref() == Some(want.as_str()), || format!("required {}, chain: {}", want, got.clone().unwrap_or_else(|| "landed".into())))
     }
 
+    /// Whether the last transaction sent since `from` failed with
+    /// perps-core's `code`: Ok, else what happened instead.
+    fn refusal(&self, from: u64, code: &str) -> Result<(), String> {
+        if self.chain.transactions == from {
+            return Err("not sent".into());
+        }
+        let got = self.last_failure.as_ref().map(|f| f.key());
+        let want = format!("perps_core:{}", code);
+        if got.as_deref() == Some(want.as_str()) {
+            Ok(())
+        } else {
+            Err(format!("required {}, chain: {}", want, got.unwrap_or_else(|| "landed".into())))
+        }
+    }
+
+    /// Invariant 13 for a rule an order meets at its execution (D57): the
+    /// order must have ended NotFilled with `reason`. An update at t* that
+    /// failed the price checks first is not the probe's state.
+    pub fn probe_not_filled(&mut self, name: &str, end: Option<PendingEnd>, reason: &str) -> bool {
+        match &end {
+            None => {
+                self.probe_skip(name, "the order was not placed or did not end");
+                false
+            }
+            Some(PendingEnd::NotFilled { reason: r, .. }) if r != reason && ORACLE_REASONS.contains(&r.as_str()) => {
+                self.probe_skip(name, "the update at t* failed the price checks");
+                false
+            }
+            Some(e) => {
+                let ok = matches!(e, PendingEnd::NotFilled { reason: r, .. } if r == reason);
+                let e = e.clone();
+                self.probe_check(name, ok, || format!("required a miss with {}, the order ended {:?}", reason, e))
+            }
+        }
+    }
+
     /// In session and within `secs` of the session's open (the sim's own schedule).
     fn within_open(&self, secs: i64) -> bool {
-        schedule::is_open(self.now) && !schedule::is_open(self.now - secs)
+        self.within_open_at(self.now, secs)
+    }
+
+    fn within_open_at(&self, t: i64, secs: i64) -> bool {
+        schedule::is_open(t) && !schedule::is_open(t - secs)
     }
 
     fn in_w(&self) -> bool {
-        schedule::in_pre_close_window(self.now, crate::chain::pool_params().weekend_cap_window_secs)
+        self.in_w_at(self.now)
+    }
+
+    fn in_w_at(&self, t: i64) -> bool {
+        schedule::in_pre_close_window(t, crate::chain::pool_params().weekend_cap_window_secs)
+    }
+
+    /// The target time a commit now gets (D57): `max(now, p_c) + min_delay`.
+    async fn next_t_star(&mut self) -> i64 {
+        let m = self.market().await;
+        self.now.max(self.published_at) + crate::orders::min_delay(&m)
+    }
+
+    /// The leverage an open commit may ask now: the IM of t* and of the
+    /// deadline both allow it (a commit a minute before a higher-IM period
+    /// is judged on it).
+    fn order_leverage(m: &perps_core::state::Market, now: i64) -> u32 {
+        model::max_leverage(m, now).min(model::max_leverage(m, now + 60))
     }
 
     /// Seconds until the session next closes (daily break or weekly close).
@@ -674,13 +795,43 @@ impl Sim {
         p.pending_bad_debt_long + p.pending_bad_debt_short
     }
 
-    /// What the model says a close of `idx` now would do.
+    /// What closing `idx` at the pinned price now would realize (a valuation:
+    /// a close order fills at its t*).
     async fn predict_close(&mut self, idx: usize) -> Result<model::CloseOut, Rej> {
         let address = self.ledger.positions[idx].address;
         let user = self.agents[self.ledger.positions[idx].owner].t.user;
         let (mut st, mut u) = (self.st().await, self.user_at(user).await);
         let mut p: Position = load(self.chain.base(), address).await;
         model::close_position(&mut st, &mut p, &mut u, &self.ov(), self.now, 0)
+    }
+
+    /// Whether a close order of `idx` committed now would be refused, and why
+    /// (the exit-cap rule on the reservations, D57 (1)).
+    async fn predict_commit_close(&mut self, idx: usize) -> Result<(), Rej> {
+        let owner = self.ledger.positions[idx].owner;
+        let address = self.ledger.positions[idx].address;
+        let user = self.agents[owner].t.user;
+        let (mut st, mut u) = (self.st().await, self.user_at(user).await);
+        let mut p: Position = load(self.chain.base(), address).await;
+        let keys = self.keys(&st, Who::Agent(owner), address);
+        let nonce = u.order_nonce + 1;
+        crate::orders::commit_close(&mut st, &mut u, &mut p, &self.ov(), self.now, nonce, 0, &keys).map(|_| ())
+    }
+
+    /// Commit close orders of `idxs` (no price bound) and execute them
+    /// together at their t*: the orders placed.
+    async fn close_together(&mut self, idxs: &[usize], label: &str) -> Vec<usize> {
+        let mut placed = Vec::new();
+        for &idx in idxs {
+            let pos = &self.ledger.positions[idx];
+            if pos.is_open() && pos.state.close_order_nonce == 0 {
+                if let Some(pi) = self.commit_close(idx, 0, label).await {
+                    placed.push(pi);
+                }
+            }
+        }
+        self.resolve_orders(&placed).await;
+        placed
     }
 
     pub async fn probes_step(&mut self) {
@@ -808,48 +959,71 @@ impl Sim {
     // --- funding (D17 / F12, D40) --------------------------------------------------------------
 
     /// When a funding period is due and not yet cranked (the adversary acts
-    /// before the keeper): LP flows must be refused (FundingStale), a house
-    /// open must crank first and start from the cranked index, and a close
-    /// of a position held across the period must pay it.
+    /// before the keeper): an LP request must be refused (FundingStale); an
+    /// LP deposit, a house open and the close of a position held across the
+    /// period commit with no funding gate, and each one's execution cranks
+    /// the periods due at its t* first (D17 / F12, D40, D57 (8)), the open's
+    /// position starting from the cranked index. One of them per due
+    /// period: the execution leaves funding current.
     async fn probe_funding(&mut self) {
         let m = self.market().await;
-        if model::settled(&m) || model::funding_current(&m, self.now) {
+        if model::settled(&m) || model::funding_current(&m, self.now) || self.room() < 30 {
             return;
         }
         let q = crate::chain::pool_params().lp_reopen_quiet_secs as i64;
-        let open = open_secs_between(m.last_funding_time, self.now) + m.funding_carry_secs as i64;
-        let due = (open / m.funding_interval).min(pm::MAX_FUNDING_CATCHUP_PERIODS as i64) as u64;
+        // The periods due to an execution at `t`, from the sim's own schedule
+        let due_at = |t: i64| {
+            let open = open_secs_between(m.last_funding_time, t) + m.funding_carry_secs as i64;
+            (open / m.funding_interval).min(pm::MAX_FUNDING_CATCHUP_PERIODS as i64) as u64
+        };
+        // The last transaction cranked exactly those periods, to `f`
+        let cranked = |s: &Sim, t: i64, f: i64| {
+            let ev = crate::chain::events::<FundingUpdated>(&s.last_logs);
+            (ev.len() == 1 && ev[0].periods == due_at(t) && ev[0].cumulative_funding == f, ev.iter().map(|e| (e.periods, e.cumulative_funding)).collect::<Vec<_>>())
+        };
         if self.adversary.funding_gates < 3 && !self.within_open(q) {
             self.adversary.funding_gates += 1;
-            if let Some(l) = self.lp_named("lp-sandwich") {
+            let Some(l) = self.lp_named("lp-sandwich") else { return };
+            let pos = self.lp_position(l).await;
+            if pos.shares > 0 && pos.pending_shares == 0 {
                 let n0 = self.chain.transactions;
-                self.lp_deposit(l, 1_000 * USDC, 0, "lp_deposit_probe").await;
-                self.probe_rejected("lp_deposit_funding_stale", n0, "FundingStale");
-                let pos = self.lp_position(l).await;
-                if pos.shares > 0 && pos.pending_shares == 0 {
-                    let n0 = self.chain.transactions;
-                    self.lp_request(l, 1, "lp_request_probe").await;
-                    self.probe_rejected("lp_request_funding_stale", n0, "FundingStale");
-                }
+                self.lp_request(l, 1, "lp_request_probe").await;
+                self.probe_rejected("lp_request_funding_stale", n0, "FundingStale");
             }
+            let Some(pi) = self.commit_lp_deposit(l, 1_000 * USDC, 0, "commit_lp_deposit").await else {
+                self.probe_skip("lp_deposit_cranks_funding", "the deposit's commit did not land");
+                return;
+            };
+            let t = self.ledger.pending[pi].order.target_time;
+            self.resolve_orders(&[pi]).await;
+            let end = self.ledger.pending[pi].end.clone();
+            let f = self.market().await.cumulative_funding;
+            let (ok, ev) = cranked(self, t, f);
+            let landed = matches!(end, Some(PendingEnd::Filled { .. } | PendingEnd::NotFilled { .. }));
+            self.probe_check("lp_deposit_cranks_funding", landed && ok, || {
+                format!("{} periods due at t* {}: the deposit ({:?}) cranked {:?}", due_at(t), t, end, ev)
+            });
+            return;
         }
         let p = self.agent_named("prober");
         let held = self.adversary.funding_held.filter(|&i| self.ledger.positions[i].is_open());
         if let Some(idx) = held {
-            if self.adversary.funding_closes >= 3 {
-                return;
-            }
-            if self.predict_close(idx).await.is_err() {
+            if self.adversary.funding_closes >= 3 || self.predict_commit_close(idx).await.is_err() {
                 return;
             }
             self.adversary.funding_closes += 1;
             self.adversary.funding_held = None;
-            if self.close_tracked(idx, "close_position").await {
-                let ev = crate::chain::events::<FundingUpdated>(&self.last_logs);
-                let after = self.market().await;
-                let ok = ev.len() == 1 && ev[0].periods == due && ev[0].cumulative_funding == after.cumulative_funding;
-                self.probe_check("funding_catchup_close", ok, || format!("{} periods due: the close cranked {:?}", due, ev.iter().map(|e| (e.periods, e.cumulative_funding)).collect::<Vec<_>>()));
+            let Some(pi) = self.commit_close(idx, 0, "commit_close").await else { return };
+            let t = self.ledger.pending[pi].order.target_time;
+            self.resolve_orders(&[pi]).await;
+            let end = self.ledger.pending[pi].end.clone();
+            if !matches!(end, Some(PendingEnd::Filled { .. })) {
+                self.probe_skip("funding_catchup_close", "the close did not fill");
+                return;
             }
+            let f = self.market().await.cumulative_funding;
+            let (ok, ev) = cranked(self, t, f);
+            self.probe_check("funding_catchup_close", ok, || format!("{} periods due at t* {}: the close cranked {:?}", due_at(t), t, ev));
             return;
         }
         if self.adversary.funding_opens >= 3 {
@@ -859,16 +1033,23 @@ impl Sim {
         // The side that lowers |net|: no pool cap or freeze applies to it
         let side = if model::net(&m) > 0 { Side::Short } else { Side::Long };
         let n = self.ledger.positions.len();
-        if !self.open_house(p, side, 10 * CONTRACT, 5_000, "open_position").await || self.ledger.positions.len() == n {
-            self.probe_skip("funding_catchup_open", "the open did not land");
+        let Some(pi) = self.open_house(p, side, 10 * CONTRACT, 5_000, 100.0, "commit_order").await else {
+            self.probe_skip("funding_catchup_open", "the open's commit did not land");
+            return;
+        };
+        let t = self.ledger.pending[pi].order.target_time;
+        self.resolve_orders(&[pi]).await;
+        if !matches!(self.ledger.pending[pi].end, Some(PendingEnd::Filled { .. })) || self.ledger.positions.len() == n {
+            self.probe_skip("funding_catchup_open", "the open did not fill");
             return;
         }
         let idx = n;
-        let ev = crate::chain::events::<FundingUpdated>(&self.last_logs);
         let after = self.market().await;
+        let (ok, ev) = cranked(self, t, after.cumulative_funding);
         let basis = self.ledger.positions[idx].state.last_funding_payment;
-        let ok = ev.len() == 1 && ev[0].periods == due && basis == after.cumulative_funding;
-        self.probe_check("funding_catchup_open", ok, || format!("{} periods due: cranked {:?}, new position's basis {} (market {})", due, ev.iter().map(|e| e.periods).collect::<Vec<_>>(), basis, after.cumulative_funding));
+        self.probe_check("funding_catchup_open", ok && basis == after.cumulative_funding, || {
+            format!("{} periods due at t* {}: cranked {:?}, new position's basis {} (market {})", due_at(t), t, ev, basis, after.cumulative_funding)
+        });
         self.adversary.funding_held = Some(idx);
     }
 
@@ -877,10 +1058,10 @@ impl Sim {
     /// The sandwiching LP's deposit; Some(shares minted).
     async fn sandwich_deposit(&mut self, l: usize, amount: u64) -> Option<u64> {
         let before = self.lp_position(l).await.shares;
-        if !self.lp_deposit(l, amount, 0, "lp_deposit").await {
-            return None;
+        match self.lp_deposit_now(l, amount, 0, "commit_lp_deposit").await {
+            Some(PendingEnd::Filled { .. }) => Some(self.lp_position(l).await.shares - before),
+            _ => None,
         }
-        Some(self.lp_position(l).await.shares - before)
     }
 
     /// Request `shares`, read the requested value, cancel: Some(value).
@@ -924,17 +1105,21 @@ impl Sim {
     /// worse than closing (validate rule, F42), and an LP that deposits just
     /// before the keeper's liquidations and requests just after gains nothing.
     async fn probe_flash(&mut self) {
+        if self.room() < 60 {
+            return;
+        }
         self.adversary.done.insert("flash");
         if !model::funding_current(&self.market().await, self.now) {
             self.crank_funding().await;
         }
         let p = self.agent_named("prober");
         let m = self.market().await;
-        let lev = model::max_leverage(&m, self.now);
+        let lev = Self::order_leverage(&m, self.now);
         let size = (40_000 * USDC) as u128 * 1_000_000 / self.px as u128 / CONTRACT as u128 * CONTRACT as u128;
         let n = self.ledger.positions.len();
-        if !self.open_house(p, Side::Long, size as u64, lev, "open_position").await || self.ledger.positions.len() == n {
-            self.probe_skip("self_liquidation_loses", "the prober's open did not land");
+        let end = self.open_now(p, Side::Long, size as u64, lev, "commit_order").await;
+        if !matches!(end, Some(PendingEnd::Filled { .. })) || self.ledger.positions.len() == n {
+            self.probe_skip("self_liquidation_loses", "the prober's open did not fill");
             return;
         }
         let idx = n;
@@ -954,15 +1139,17 @@ impl Sim {
         self.publish(target, target / 5_000).await;
         self.history.push(target);
         self.hit("oracle.flash_move");
-        // The LP sandwich: in before the liquidations
+        // The LP sandwich: in before the liquidations (its deposit fills at
+        // its t*, a few seconds into the flash)
         let l = self.lp_named("lp-sandwich");
         let minted = match l {
             Some(l) => self.sandwich_deposit(l, SANDWICH).await,
             None => None,
         };
         let liquidations = self.metrics.liquidations;
-        // Self-liquidation against a close, both valued at this mark
+        // Self-liquidation against a close, both valued at the price now
         let user = self.agents[p].t.user;
+        let pos: Position = load(self.chain.base(), self.ledger.positions[idx].address).await;
         let (mut st, mut u, mut pp) = (self.st().await, self.user_at(user).await, pos.clone());
         let close = model::close_position(&mut st, &mut pp, &mut u, &self.ov(), self.now, 0);
         let (kp, tokens) = (self.agents[p].t.kp.insecure_clone(), self.agents[p].t.tokens);
@@ -983,7 +1170,7 @@ impl Sim {
             (_, other) => self.probe_skip("self_liquidation_loses", &format!("the self-liquidation did not land: {:?}", other.err())),
         }
         if self.ledger.positions[idx].is_open() {
-            self.close_tracked(idx, "close_position").await;
+            self.close_now(idx, 0, "commit_close").await;
         }
         self.liquidate_all().await;
         let (Some(l), Some(shares)) = (l, minted) else {
@@ -1054,32 +1241,43 @@ impl Sim {
         (longs, shorts)
     }
 
-    /// Close every open position of `who` the model lets close now, those
-    /// that lower |net| first (a few rounds: one leg's close frees the next).
+    /// Close every open position of `who` whose close order the model lets
+    /// commit now, those that lower |net| first, executed together at their
+    /// t* (a few rounds: one round's fills free the next's caps).
     async fn unwind_probe_positions(&mut self, who: &[usize]) {
         for _ in 0..4 {
+            if self.room() < 10 {
+                return;
+            }
             let m = self.market().await;
             let net = model::net(&m);
-            let mut legs: Vec<(bool, usize)> = self.ledger.open.iter().copied().filter(|&i| who.contains(&self.ledger.positions[i].owner))
+            let mut legs: Vec<(bool, usize)> = self.ledger.open.iter().copied()
+                .filter(|&i| who.contains(&self.ledger.positions[i].owner) && self.ledger.positions[i].state.close_order_nonce == 0)
                 .map(|i| (model::sign(self.ledger.positions[i].side()) * net <= 0, i)).collect();
             if legs.is_empty() {
                 return;
             }
             legs.sort();
+            let mut ok = Vec::new();
             for (_, idx) in legs {
-                if self.ledger.positions[idx].is_open() && self.predict_close(idx).await.is_ok() {
-                    self.close_tracked(idx, "close_position").await;
+                if self.predict_commit_close(idx).await.is_ok() {
+                    ok.push(idx);
                 }
+            }
+            if self.close_together(&ok, "commit_close").await.is_empty() {
+                return;
             }
         }
     }
 
     /// Push the net to the net cap (`Net`: k_net·B, outside W) or the weekend
     /// cap (α·B/G: `WeekendInW` inside W, `WeekendOutsideW` outside it, D43)
-    /// by self-crossing a venue pair and closing the legs on the side that
-    /// raises |net| (F1, D14): every close that lands fits the cap; the one
-    /// past it is refused with PoolExposureLimit / PoolWeekendExposureLimit.
-    /// A house open past it is refused the same way. Outside W, a free
+    /// by self-crossing a venue pair and committing close orders of the legs
+    /// on the side that raises |net| (F1, D14): each commit is judged on the
+    /// worst case with the closes before it filled (D57 (1)), so the ones
+    /// that land all fit the cap once they execute together; the one past it
+    /// is refused with PoolExposureLimit / PoolWeekendExposureLimit. A house
+    /// open's commit past it is refused the same way. Outside W, a free
     /// withdrawal request then must not make exposure ADL eligible (F7:
     /// triggers use B, not capNAV).
     ///
@@ -1172,44 +1370,57 @@ impl Sim {
         let (longs, shorts) = self.build_cross(a, b, need as u64).await;
         let (raise, mut lower) = if dir > 0 { (shorts, longs) } else { (longs, shorts) };
         if excess > 0 {
-            let mut rest = Vec::new();
+            // Lowering legs (never capped) closed together until two legs fit
+            // under the net cap on B
+            let mut left = excess;
+            let (mut closing, mut rest) = (Vec::new(), Vec::new());
             for idx in lower {
-                let st = self.st().await;
-                let under = model::view(&st.pool, &st.m, self.px, self.now).map_or(true, |v| pm::net_cap_ok(v.net_notional + legs, params.k_net_bps, v.b));
-                if under || !self.ledger.positions[idx].is_open() || !self.close_tracked(idx, "close_position").await {
+                if left > 0 && self.ledger.positions[idx].is_open() {
+                    left = left.saturating_sub(self.ledger.positions[idx].state.size as u128);
+                    closing.push(idx);
+                } else {
                     rest.push(idx);
                 }
             }
+            self.close_together(&closing, "commit_close").await;
+            rest.extend(closing.into_iter().filter(|&i| self.ledger.positions[i].is_open()));
             lower = rest;
         }
         let mut refused = false;
+        let mut placed = Vec::new();
+        // The cap on B and the price at the last raising commit that landed
+        let mut last: Option<(u128, u128)> = None;
         for idx in raise {
             if !self.ledger.positions[idx].is_open() {
                 continue;
             }
             let pre = self.st().await;
             let Ok(vb) = model::view(&pre.pool, &pre.m, self.px, self.now) else { break };
-            match self.predict_close(idx).await {
-                Ok(_) => {
-                    if !self.close_tracked(idx, "close_position").await {
-                        continue;
-                    }
-                    // A close that raised |net| fits the cap on B before it
-                    let m = self.market().await;
-                    let nn = (model::net(&m).unsigned_abs() * px + 999_999) / 1_000_000;
-                    let limit = cap(vb.b);
-                    if nn > limit {
-                        self.probe_check(name, false, || format!("a close landed with net notional {} over the cap {}", nn, limit));
+            match self.predict_commit_close(idx).await {
+                Ok(()) => {
+                    if let Some(pi) = self.commit_close(idx, 0, "commit_close").await {
+                        placed.push(pi);
+                        last = Some((cap(vb.b), self.px as u128));
                     }
                 }
                 Err(r) if r.1 == code || r.1 == "PoolExposureLimit" => {
                     let n0 = self.chain.transactions;
-                    self.close_bounded(idx, 0, "close_position_probe").await;
+                    self.commit_close(idx, 0, "commit_close_probe").await;
                     self.probe_rejected(name, n0, code);
                     refused = true;
                     break;
                 }
                 Err(_) => continue,
+            }
+        }
+        // The raising closes execute together: every commit fit the cap on B
+        // with all of them filled, so the net they leave does too
+        self.resolve_orders(&placed).await;
+        if let Some((limit, px_c)) = last {
+            let m = self.market().await;
+            let nn = (model::net(&m).unsigned_abs() * px_c + 999_999) / 1_000_000;
+            if nn > limit {
+                self.probe_check(name, false, || format!("the committed closes left net notional {} over the cap {}", nn, limit));
             }
         }
         if !refused {
@@ -1228,15 +1439,19 @@ impl Sim {
             // side that lowers |net| (never capped) until the net is back
             // under the net cap on capNAV, so the weekend cap is what answers
             if weekend {
-                for idx in lower {
-                    let st = self.st().await;
-                    let Ok(v) = model::view(&st.pool, &st.m, self.px, self.now) else { break };
-                    if pm::net_cap_ok(v.net_notional * 20 / 19, params.k_net_bps, v.cap_nav) {
-                        break;
+                let st = self.st().await;
+                if let Ok(v) = model::view(&st.pool, &st.m, self.px, self.now) {
+                    // Contracts over the line, closed together
+                    let line = v.cap_nav * params.k_net_bps as u128 / 10_000;
+                    let mut left = (v.net_notional * 20 / 19).saturating_sub(line) * 1_000_000 / px;
+                    let mut closing = Vec::new();
+                    for idx in lower {
+                        if left > 0 && self.ledger.positions[idx].is_open() {
+                            left = left.saturating_sub(self.ledger.positions[idx].state.size as u128 * 20 / 19);
+                            closing.push(idx);
+                        }
                     }
-                    if self.ledger.positions[idx].is_open() {
-                        self.close_tracked(idx, "close_position").await;
-                    }
+                    self.close_together(&closing, "commit_close").await;
                 }
             }
             let st = self.st().await;
@@ -1246,7 +1461,7 @@ impl Sim {
                 let dd = model::dd_now(&st.pool, &v);
                 let room = cap(v.cap_nav).saturating_sub(v.net_notional);
                 let size = ((room + 1_000 * USDC as u128) * 1_000_000 / px) as u64 / CONTRACT * CONTRACT + CONTRACT;
-                let lev = model::max_leverage(&st.m, self.now);
+                let lev = Self::order_leverage(&st.m, self.now);
                 let margin = model::notional(size, self.px) as u64 / (lev as u64 / 1_000).max(1);
                 if dd >= params.dd_freeze_bps as u64 && params.dd_freeze_bps > 0 {
                     self.probe_skip(open_name, "drawdown freeze in force");
@@ -1258,7 +1473,7 @@ impl Sim {
                     // Still over the net cap on capNAV (the lowering legs
                     // ran out): the net cap is what the program must answer
                     let want = if weekend && !pm::net_cap_ok(v.net_notional, params.k_net_bps, v.cap_nav) { "PoolExposureLimit" } else { code };
-                    self.open_house(p, side, size, lev, "open_position_probe").await;
+                    self.open_house(p, side, size, lev, 100.0, "commit_order_probe").await;
                     self.probe_rejected(open_name, n0, want);
                 }
             }
@@ -1277,12 +1492,18 @@ impl Sim {
     /// update_market_config as the admin with the weekend IM changed (the
     /// rest as it is), checked against the model.
     async fn set_weekend_im(&mut self, weekend_im: u32) -> bool {
+        self.admin_config(|p| p.weekend_initial_margin_ratio = weekend_im).await
+    }
+
+    /// update_market_config as the admin with the market's config as it is
+    /// changed by `f`, checked against the model.
+    async fn admin_config(&mut self, f: impl FnOnce(&mut perps_core::instructions::MarketConfigParams)) -> bool {
         let m = self.market().await;
-        let params = perps_core::instructions::MarketConfigParams {
+        let mut params = perps_core::instructions::MarketConfigParams {
             is_paused: m.is_paused,
             session_schedule: m.session_schedule,
             pre_close_window_secs: m.pre_close_window_secs,
-            weekend_initial_margin_ratio: weekend_im,
+            weekend_initial_margin_ratio: m.weekend_initial_margin_ratio,
             weekend_maintenance_margin_ratio: m.weekend_maintenance_margin_ratio,
             max_confidence_bps: m.max_confidence_bps,
             min_oracle_price: m.min_oracle_price,
@@ -1294,6 +1515,7 @@ impl Sim {
             liq_max_age_secs: 0,
             conf_adverse_fill: m.conf_adverse_fill,
         };
+        f(&mut params);
         let admin = self.chain.base.admin.insecure_clone();
         let accounts = perps_core::accounts::UpdateMarketConfig { authority: admin.pubkey(), config: config_pda(), market: self.chain.base.market };
         let ix = ix(perps_core::ID, accounts, perps_core::instruction::UpdateMarketConfig { params });
@@ -1316,9 +1538,12 @@ impl Sim {
             return;
         }
         let pos = self.lp_position(l).await;
+        if self.ledger.any_pending(Who::Lp(l)) {
+            return;
+        }
         if pos.shares == 0 && pos.deposited_cum == 0 {
             if !self.within_open(crate::chain::pool_params().lp_reopen_quiet_secs as i64) && !self.in_w() {
-                self.lp_deposit(l, amount, 0, "lp_deposit").await;
+                self.lp_deposit_now(l, amount, 0, "commit_lp_deposit").await;
             }
         } else if pos.pending_shares == 0 && pos.shares > 0 && pos.requested_at == 0 {
             self.lp_request(l, pos.shares, "lp_request").await;
@@ -1339,12 +1564,13 @@ impl Sim {
     }
 
     /// D43: with the net at the weekend cap, lp-bound's claim would leave
-    /// G·net over α·B': refused with PoolCapWouldBreach, and the model must
-    /// say so for that reason (the hard-net line alone would let it out).
+    /// G·net over α·B': its execution misses with PoolCapWouldBreach (the
+    /// lines are judged at t*, D57 (8)), and for that reason (the hard-net
+    /// line alone would let it out). Both lines are judged here with half a
+    /// percent to spare, for the few seconds the price moves before t*.
     async fn probe_lp_bound_withdraw(&mut self) {
         let name = "lp_withdraw_weekend_bound";
         let Some(l) = self.lp_named("lp-bound") else { return };
-        self.crank_funding().await;
         let st = self.st().await;
         let pos = self.lp_position(l).await;
         let Ok(v) = model::view(&st.pool, &st.m, self.px, self.now) else { return };
@@ -1352,17 +1578,16 @@ impl Sim {
         let value = pm::redeem_value(pos.pending_shares, st.pool.lp_shares, v.nav_redeem).min(pos.requested_value);
         let b_after = (v.nav_redeem - value as i128).max(0) as u128;
         let g = model::g_bps(&st.m, &p);
-        if !pm::hard_net_ok(v.net_notional, p.hard_net_bps, b_after) {
-            self.probe_skip(name, "the hard-net line refuses it first");
+        if !pm::hard_net_ok(v.net_notional * 1_005 / 1_000, p.hard_net_bps, b_after * 995 / 1_000) {
+            self.probe_skip(name, "the hard-net line could refuse it first");
             return;
         }
-        if pm::weekend_cap_ok(v.net_notional, g, p.weekend_lp_loss_bps, b_after) {
-            self.probe_skip(name, "the claim would not breach the weekend bound");
+        if pm::weekend_cap_ok(v.net_notional * 995 / 1_000, g, p.weekend_lp_loss_bps, b_after * 1_005 / 1_000) {
+            self.probe_skip(name, "the claim would not breach the weekend bound by a margin");
             return;
         }
-        let n0 = self.chain.transactions;
-        self.lp_withdraw(l, "lp_withdraw_probe").await;
-        self.probe_rejected(name, n0, "PoolCapWouldBreach");
+        let end = self.lp_claim_now(l, "commit_lp_withdraw").await;
+        self.probe_not_filled(name, end, "PoolCapWouldBreach");
     }
 
     /// D45: with the net pushed to the production net cap (`k_net·B` by
@@ -1375,7 +1600,6 @@ impl Sim {
     async fn probe_lp_buffer_withdraw(&mut self) {
         let name = "lp_withdraw_within_buffer";
         let Some(l) = self.lp_named("lp-buffer") else { return };
-        self.crank_funding().await;
         let st = self.st().await;
         let pos = self.lp_position(l).await;
         let Ok(v) = model::view(&st.pool, &st.m, self.px, self.now) else { return };
@@ -1422,16 +1646,17 @@ impl Sim {
             self.probe_skip(name, "the net is over the net cap on B (price or B moved), so the buffer is not promised");
             return;
         }
-        if value > room {
+        // Half a percent of B to spare, for the few seconds to t*
+        if value + nav / 200 > room {
             self.probe_skip(name, "the claim is larger than the buffer left");
             return;
         }
-        if !pm::hard_net_ok(v.net_notional, p.hard_net_bps, nav - value) {
-            self.probe_skip(name, "the hard-net line refuses it first");
+        if !pm::hard_net_ok(v.net_notional * 1_005 / 1_000, p.hard_net_bps, (nav - value) * 995 / 1_000) {
+            self.probe_skip(name, "the hard-net line could refuse it first");
             return;
         }
-        let got = self.lp_withdraw(l, "lp_withdraw_probe").await;
-        self.probe_check(name, got.is_some(), || format!("{}; chain: {}", detail, got.map_or("refused".into(), |x| format!("paid {}", x))));
+        let end = self.lp_claim_now(l, "commit_lp_withdraw").await;
+        self.probe_check(name, matches!(end, Some(PendingEnd::Filled { .. })), || format!("{}; the claim ended {:?}", detail, end));
     }
 
     /// F7: the seed LP requests half its shares (capNAV falls, B does not);
@@ -1584,21 +1809,26 @@ impl Sim {
             let p = &s.ledger.positions[i];
             p.is_open() && model::pnl(p.side(), p.state.size, p.state.entry_price, s.px) > 0
         };
-        // F48: the winner tries to close before its bankrupt counterparty is liquidated
+        // F48: the winner tries to close before its bankrupt counterparty is
+        // liquidated: its close order misses at t*, inside the quiet time
+        let t_star = self.next_t_star().await;
         if let Some(&s1) = shorts.iter().find(|&&i| winner(self, i)) {
-            if self.within_open(quiet) && self.oracle_ok(&m, 60) {
-                let n0 = self.chain.transactions;
-                self.close_bounded(s1, 0, "close_position_probe").await;
-                self.probe_rejected("winner_close_in_quiet", n0, "ProfitCloseQuiet");
+            if self.within_open_at(t_star, quiet) && self.oracle_ok(&m, 60) {
+                let end = self.close_now(s1, 0, "commit_close_probe").await;
+                self.probe_not_filled("winner_close_in_quiet", end, "ProfitCloseQuiet");
             } else {
                 self.probe_skip("winner_close_in_quiet", "not inside the quiet time");
             }
         }
         // Q: LP deposits wait for the keeper's liquidations to reprice NAV
+        // (the commit is refused for its t* inside Q, D57 (8))
+        let t_star = self.next_t_star().await;
         if let Some(l) = self.lp_named("lp-sandwich") {
-            if self.within_open(q) {
+            if self.within_open_at(t_star, q) {
+                let fee = self.market().await.keeper_fee;
+                self.lp_fund(l, 1_000 * USDC + fee).await;
                 let n0 = self.chain.transactions;
-                self.lp_deposit(l, 1_000 * USDC, 0, "lp_deposit_probe").await;
+                self.commit_lp_deposit(l, 1_000 * USDC, 0, "commit_lp_deposit_probe").await;
                 self.probe_rejected("lp_deposit_in_q", n0, "LpFlowWindowClosed");
             }
         }
@@ -1656,13 +1886,15 @@ impl Sim {
                 continue;
             }
             let Ok(out) = self.predict_close(i).await else { continue };
-            if out.p <= 0 {
+            if out.p <= 0 || self.predict_commit_close(i).await.is_err() {
                 continue;
             }
             self.adversary.held.remove(&i);
-            if !self.close_tracked(i, "close_position").await {
-                continue;
-            }
+            let before = self.pool().await;
+            self.last_close = None;
+            self.close_now(i, 0, "commit_close").await;
+            // What the fill at t* realized
+            let Some((_, out)) = self.last_close.filter(|&(j, _)| j == i) else { continue };
             let after = self.pool().await;
             let hc = before.pending_bad_debt_long - after.pending_bad_debt_long;
             let want = (before.pending_bad_debt_long as i128).min(out.p - out.solvency_hc as i128).max(0) as u64;
@@ -1766,13 +1998,17 @@ impl Sim {
     // --- LP withdrawal gates (§9.4, D17, F5) ------------------------------------------------
 
     /// lp-probe deposits and requests at once, so its request matures a
-    /// day later; then a withdrawal inside W, inside Q alone, and while bad
-    /// debt is pending (outside both) must each be refused.
+    /// day later; then a claim with its t* inside W, inside Q alone, and
+    /// while bad debt is pending (outside both) must each be refused at the
+    /// commit.
     async fn probe_lp_withdraw_gates(&mut self) {
         let Some(l) = self.lp_named("lp-probe") else { return };
         let pos = self.lp_position(l).await;
+        if self.ledger.any_pending(Who::Lp(l)) {
+            return;
+        }
         if pos.shares == 0 && pos.deposited_cum == 0 {
-            self.lp_deposit(l, 50_000 * USDC, 0, "lp_deposit").await;
+            self.lp_deposit_now(l, 50_000 * USDC, 0, "commit_lp_deposit").await;
             return;
         }
         if pos.pending_shares == 0 {
@@ -1786,7 +2022,9 @@ impl Sim {
         if self.now < pos.unlock_at || (window > 0 && open_secs_between(pos.unlock_at, self.now) as u64 > window) || !schedule::is_open(self.now) {
             return;
         }
-        let (in_w, in_q) = (self.in_w(), self.within_open(p.lp_reopen_quiet_secs as i64));
+        // The gates are judged at the claim's t* (D57 (8))
+        let t_star = self.next_t_star().await;
+        let (in_w, in_q) = (self.in_w_at(t_star), self.within_open_at(t_star, p.lp_reopen_quiet_secs as i64));
         let pending = self.pending_total().await;
         let (name, code) = if in_w {
             ("lp_withdraw_in_w", "LpFlowWindowClosed")
@@ -1801,13 +2039,294 @@ impl Sim {
             return;
         }
         self.adversary.done.insert(name);
-        if code == "PoolAdlPending" {
-            // Funding stale would be refused first
-            self.crank_funding().await;
+        // The claim's commit is refused (no funding gate at the commit)
+        let n0 = self.chain.transactions;
+        self.commit_lp_claim(l, "commit_lp_withdraw_probe").await;
+        self.probe_rejected(name, n0, code);
+    }
+
+    // --- delayed orders (docs/lp-pool.md D57) ----------------------------------------------
+
+    /// The delayed orders' own probes, after the tick's execute phase (so
+    /// moving the clock leaves no other order past its deadline): one per
+    /// tick, in session past the quiet time, an hour or more before the
+    /// session closes, with room left in the tick.
+    pub async fn order_probes(&mut self) {
+        let m = self.market().await;
+        let quiet = crate::chain::pool_params().profit_close_quiet_secs as i64;
+        if self.settled || self.paused || !self.oracle_ok(&m, 15) || self.room() < 90 || self.within_open(quiet) || self.secs_to_close() < 3_600 {
+            return;
+        }
+        if !self.adversary.done.contains("order_bounds") {
+            self.probe_order_bounds().await;
+        } else if !self.adversary.done.contains("clock_behind_feed") {
+            self.probe_clock_behind_feed().await;
+        } else if !self.adversary.done.contains("price_pick") {
+            self.probe_price_pick().await;
+        } else if !self.adversary.done.contains("deadlines") {
+            self.probe_deadlines().await;
+        } else if !self.adversary.done.contains("close_pending") {
+            self.probe_close_pending().await;
+        } else if !self.adversary.done.contains("venue_cap") {
+            self.probe_venue_cap().await;
+        }
+        self.heartbeat();
+    }
+
+    /// The side that lowers |net| (no pool cap or freeze applies to it).
+    async fn lowering_side(&mut self) -> Side {
+        if model::net(&self.market().await) > 0 {
+            Side::Short
+        } else {
+            Side::Long
+        }
+    }
+
+    /// An open's bounds at the commit (D57): no acceptable price
+    /// (PriceBoundRequired), a long's acceptable price more than
+    /// ORDER_BAND_BPS under the pinned price (SlippageExceeded), and a
+    /// collateral bound under 90% of the notional at the pinned price
+    /// (MaxCollateralExceeded): orders that could never fill near the price.
+    async fn probe_order_bounds(&mut self) {
+        self.adversary.done.insert("order_bounds");
+        let p = self.agent_named("prober");
+        let (size, lev) = (10 * CONTRACT, 5_000);
+        let st = self.st().await;
+        let (a, maxc) = crate::orders::open_bounds(&st, &self.ov(), self.now, Side::Long, size, lev, 100.0);
+        if a == 0 {
+            self.probe_skip("price_bound_required", "the pinned price cannot be read");
+            return;
         }
         let n0 = self.chain.transactions;
-        self.lp_withdraw(l, "lp_withdraw_probe").await;
-        self.probe_rejected(name, n0, code);
+        self.commit_open(p, Side::Long, size, lev, 0, maxc, "commit_order_probe").await;
+        self.probe_rejected("price_bound_required", n0, "PriceBoundRequired");
+        let band = crate::orders::ORDER_BAND_BPS;
+        let low = (self.px as u128 * (10_000 - band) / 10_000) as u64 - 1;
+        let n0 = self.chain.transactions;
+        self.commit_open(p, Side::Long, size, lev, low, maxc, "commit_order_probe").await;
+        self.probe_rejected("order_band_refused", n0, "SlippageExceeded");
+        let n0 = self.chain.transactions;
+        self.commit_open(p, Side::Long, size, lev, a, maxc / 3, "commit_order_probe").await;
+        self.probe_rejected("collateral_bound_refused", n0, "MaxCollateralExceeded");
+    }
+
+    /// The pinned feed ahead of the clock (D57 (3)): one second more than
+    /// min_delay ahead, an open's commit is refused (ClockBehindFeed);
+    /// exactly min_delay ahead, it lands with t* = p_c + min_delay.
+    async fn probe_clock_behind_feed(&mut self) {
+        let d = crate::orders::min_delay(&self.market().await);
+        let (Some(ahead), Some(edge)) = (self.oracle.update_at(self.now + d + 1), self.oracle.update_at(self.now + d)) else { return };
+        if self.now + 2 * d + 10 > self.tick_end {
+            return;
+        }
+        self.adversary.done.insert("clock_behind_feed");
+        let p = self.agent_named("prober");
+        let side = self.lowering_side().await;
+        self.write_pinned(ahead);
+        let n0 = self.chain.transactions;
+        self.open_house(p, side, 10 * CONTRACT, 5_000, 100.0, "commit_order_probe").await;
+        let refused = self.refusal(n0, "ClockBehindFeed");
+        self.write_pinned(edge);
+        let pi = self.open_house(p, side, 10 * CONTRACT, 5_000, 100.0, "commit_order").await;
+        let t = pi.map(|i| self.ledger.pending[i].order.target_time);
+        let want = edge.publish_time + d;
+        self.probe_check("clock_behind_feed", refused.is_ok() && t == Some(want), || {
+            format!("pinned {} s ahead: {:?}; {} s ahead: t* {:?}, required {}", d + 1, refused, d, t, want)
+        });
+        match pi {
+            Some(pi) => self.resolve_orders(&[pi]).await,
+            // The pinned account back behind the clock
+            None => {
+                if let Some(u) = self.oracle.latest_at_or_before(self.now) {
+                    self.write_pinned(u);
+                }
+            }
+        }
+    }
+
+    /// The executor cannot pick the price (D57): with the clock past the
+    /// window, a later update inside it (prev at or after t*), an update
+    /// before t*, one past the window (PriceOutsideOrderWindow), another
+    /// feed in the pinned account (OracleFeedIdMismatch) and the first
+    /// update in another account (InvalidOracleAccount: the market's oracle
+    /// program is not a Pyth Receiver, so only the pinned account counts)
+    /// are each refused; the first update at or after t* in the pinned
+    /// account then executes.
+    async fn probe_price_pick(&mut self) {
+        let m = self.market().await;
+        let (d, w) = (crate::orders::min_delay(&m), crate::orders::publish_window(&m));
+        let t = self.now.max(self.published_at) + d;
+        let seconds = [t - 1, t, t + 2, t + w + 1];
+        if t + w + 1 > self.tick_end || seconds.iter().any(|&x| self.oracle.update_at(x).is_none())
+            || self.oracle.first_update_at_or_after(t, t + w).map(|u| u.publish_time) != Some(t) {
+            // An outage near the window: a later tick
+            return;
+        }
+        self.adversary.done.insert("price_pick");
+        let p = self.agent_named("prober");
+        let side = self.lowering_side().await;
+        let Some(pi) = self.open_house(p, side, 10 * CONTRACT, 5_000, 100.0, "commit_order").await else {
+            self.probe_skip("price_pick_refused", "the open's commit did not land");
+            return;
+        };
+        self.ledger.pending[pi].self_execute = false;
+        let u = |s: &Sim, x: i64| s.oracle.update_at(x).expect("checked above");
+        let first = UpdateIn::pinned(u(self, t));
+        let tries: [(&str, Posted, &str); 5] = [
+            ("a later update in the window", Posted::qualifying(u(self, t + 2)), "PriceOutsideOrderWindow"),
+            ("an update before t*", Posted::qualifying(u(self, t - 1)), "PriceOutsideOrderWindow"),
+            ("an update past the window", Posted::qualifying(u(self, t + w + 1)), "PriceOutsideOrderWindow"),
+            ("another feed in the pinned account", Posted { update: UpdateIn { feed_ok: false, ..first }, feed_id: OTHER_FEED }, "OracleFeedIdMismatch"),
+            ("the first update in another account", Posted { update: UpdateIn { pinned: false, ..first }, feed_id: OIL_FEED_ID }, "InvalidOracleAccount"),
+        ];
+        self.move_clock(t + w + 1).await;
+        let mut results = Vec::new();
+        for (what, posted, code) in tries {
+            let n0 = self.chain.transactions;
+            self.execute_pending(pi, posted, Executor::Keeper, "execute_order_probe").await;
+            results.push((what, self.refusal(n0, code)));
+        }
+        let all = results.iter().all(|(_, r)| r.is_ok());
+        self.probe_check("price_pick_refused", all, || format!("{:?}", results));
+        let out = self.execute_pending(pi, Posted::qualifying(u(self, t)), Executor::Keeper, "execute_order").await;
+        let ok = matches!(out, Some(Outcome::Filled { publish_time, .. } | Outcome::NotFilled { publish_time, .. }) if publish_time == t);
+        self.probe_check("first_update_executes", ok, || format!("the update at t* {}: {:?}", t, out));
+    }
+
+    /// The deadline's two sides (D57): one second before it a cancellation
+    /// is refused (BeforeExecDeadline) and the order executes; at it the
+    /// execution is refused (PastExecDeadline) and the cancellation returns
+    /// the whole reserve.
+    async fn probe_deadlines(&mut self) {
+        let m = self.market().await;
+        let (d, w) = (crate::orders::min_delay(&m), crate::orders::publish_window(&m));
+        let t = self.now.max(self.published_at) + d;
+        if t + w + crate::orders::EXEC_GRACE_SECS > self.tick_end || self.oracle.first_update_at_or_after(t, t + w).map(|u| u.publish_time) != Some(t) {
+            return;
+        }
+        self.adversary.done.insert("deadlines");
+        let p = self.agent_named("prober");
+        let side = self.lowering_side().await;
+        let a = self.open_house(p, side, 10 * CONTRACT, 5_000, 100.0, "commit_order").await;
+        let b = self.open_house(p, side, 10 * CONTRACT, 5_000, 100.0, "commit_order").await;
+        let (Some(a), Some(b)) = (a, b) else {
+            self.probe_skip("deadlines", "the commits did not land");
+            return;
+        };
+        for pi in [a, b] {
+            self.ledger.pending[pi].self_execute = false;
+        }
+        let deadline = self.ledger.pending[a].order.exec_deadline;
+        let u = self.oracle.update_at(t).expect("checked above");
+        self.move_clock(deadline - 1).await;
+        let n0 = self.chain.transactions;
+        self.cancel_pending(a, "cancel_expired_probe").await;
+        let early_cancel = self.refusal(n0, "BeforeExecDeadline");
+        let before = self.execute_pending(a, Posted::qualifying(u), Executor::Keeper, "execute_order").await;
+        self.move_clock(deadline).await;
+        let n0 = self.chain.transactions;
+        self.execute_pending(b, Posted::qualifying(u), Executor::Keeper, "execute_order_probe").await;
+        let late_execute = self.refusal(n0, "PastExecDeadline");
+        let cancelled = self.cancel_pending(b, "cancel_expired").await;
+        let reserved = self.ledger.pending[b].reserved;
+        let ok = early_cancel.is_ok()
+            && matches!(before, Some(Outcome::Filled { .. } | Outcome::NotFilled { .. }))
+            && late_execute.is_ok()
+            && matches!(cancelled, Some(Outcome::Cancelled { cause: crate::orders::CAUSE_EXPIRED, refund }) if refund == reserved);
+        self.probe_check("deadlines", ok, || {
+            format!("deadline {}: cancel at -1 {:?}, execute at -1 {:?}; execute at it {:?}, cancel at it {:?} (reserve {})", deadline, early_cancel, before, late_execute, cancelled, reserved)
+        });
+    }
+
+    /// A position with a close pending (D57): a second close order, a
+    /// settle_position_pnl and a deficit ADL of it are refused
+    /// (ClosePending); the reserved keeper fee is not withdrawable; and an
+    /// owner who empties its free balance cannot stop the keeper's
+    /// execution (the instruction takes no token account of the owner's;
+    /// the fee comes from the payout).
+    async fn probe_close_pending(&mut self) {
+        self.adversary.done.insert("close_pending");
+        let p = self.agent_named("prober");
+        let side = self.lowering_side().await;
+        let n = self.ledger.positions.len();
+        let end = self.open_now(p, side, 10 * CONTRACT, 5_000, "commit_order").await;
+        if !matches!(end, Some(PendingEnd::Filled { .. })) || self.ledger.positions.len() == n {
+            self.probe_skip("owner_cannot_block", "the prober's open did not fill");
+            return;
+        }
+        let idx = n;
+        let Some(pi) = self.commit_close(idx, 0, "commit_close").await else {
+            self.probe_skip("owner_cannot_block", "the close's commit did not land");
+            return;
+        };
+        self.ledger.pending[pi].self_execute = false;
+        let n0 = self.chain.transactions;
+        self.commit_close(idx, 0, "commit_close_probe").await;
+        self.probe_rejected("close_pending_double_close", n0, "ClosePending");
+        let n0 = self.chain.transactions;
+        self.settle_pnl_one(idx, "settle_pnl_probe").await;
+        self.probe_rejected("settle_close_pending", n0, "ClosePending");
+        let kp = self.keeper.kp.insecure_clone();
+        let n0 = self.chain.transactions;
+        self.adl_by(idx, model::ADL_DEFICIT, 0, "adl_probe", &kp).await;
+        self.probe_rejected("adl_close_pending", n0, "ClosePending");
+        // The owner takes every free unit out; the reserve stays
+        let free = self.user_of(p).await.collateral_balance;
+        if free > 0 {
+            self.withdraw(p, free, "withdraw").await;
+        }
+        let n0 = self.chain.transactions;
+        self.withdraw(p, 1, "withdraw_probe").await;
+        self.probe_rejected("reserve_not_withdrawable", n0, "InsufficientCollateral");
+        let fee = self.ledger.pending[pi].keeper_fee;
+        self.resolve_orders(&[pi]).await;
+        let end = self.ledger.pending[pi].end.clone();
+        self.probe_check("owner_cannot_block", matches!(end, Some(PendingEnd::Filled { keeper_fee, .. }) if keeper_fee == fee), || {
+            format!("the owner emptied its balance; the close ended {:?} (keeper fee {})", end, fee)
+        });
+        self.redeposit(p).await;
+    }
+
+    /// A venue fill cannot take the OI an order reserved (D57 (1)): with the
+    /// OI cap lowered to the open's worst case, a fill the cap would admit
+    /// without the reservation is refused (OpenInterestCapExceeded), and the
+    /// order still fills. The cap is put back after.
+    async fn probe_venue_cap(&mut self) {
+        let p = self.agent_named("prober");
+        let size = 10 * CONTRACT;
+        let m = self.market().await;
+        let (l, s) = (m.long_open_interest + m.pending_long_oi, m.short_open_interest + m.pending_short_oi);
+        let side = if l >= s { Side::Long } else { Side::Short };
+        let buy = side == Side::Long;
+        if self.best_quote(p, buy).await.is_none() {
+            // No quote to take this tick
+            return;
+        }
+        self.adversary.done.insert("venue_cap");
+        let Some(pi) = self.open_house(p, side, size, 5_000, 100.0, "commit_order").await else {
+            self.probe_skip("venue_fill_consumes_cap", "the open's commit did not land");
+            return;
+        };
+        self.ledger.pending[pi].self_execute = false;
+        let m = self.market().await;
+        let old = m.max_open_interest;
+        let cap = (m.long_open_interest + m.pending_long_oi).max(m.short_open_interest + m.pending_short_oi);
+        if !self.admin_config(|c| c.max_open_interest = cap).await {
+            self.probe_skip("venue_fill_consumes_cap", "update_market_config refused");
+            self.resolve_orders(&[pi]).await;
+            return;
+        }
+        let n0 = self.chain.transactions;
+        if let Some((mm, quote, q)) = self.best_quote(p, buy).await {
+            self.prober_take_from(mm, quote, &q, buy, size, 5_000, None, Some(|x| x)).await;
+        }
+        let refused = self.refusal(n0, "OpenInterestCapExceeded");
+        self.resolve_orders(&[pi]).await;
+        let end = self.ledger.pending[pi].end.clone();
+        self.admin_config(|c| c.max_open_interest = old).await;
+        self.probe_check("venue_fill_consumes_cap", refused.is_ok() && matches!(end, Some(PendingEnd::Filled { .. })), || {
+            format!("OI cap {} at the order's worst case: the venue fill {:?}, the order {:?}", cap, refused, end)
+        });
     }
 
     // --- settlement (D35, D18) ----------------------------------------------------------------
@@ -1851,13 +2370,14 @@ impl Sim {
             return;
         };
         let n0 = self.chain.transactions;
-        self.lp_withdraw(l, "lp_withdraw_probe").await;
+        self.lp_withdraw_settled(l, "lp_withdraw_probe").await;
         self.probe_rejected("settled_lp_withdraw_quiet", n0, "LpFlowWindowClosed");
     }
 
-    /// Right after settlement: a winner's settled close and its owner's own
-    /// close are both refused inside the quiet time (D35), so the keeper
-    /// books the losers' deficits first.
+    /// Right after settlement: a winner's settled close is refused inside the
+    /// quiet time (D35), so the keeper books the losers' deficits first; its
+    /// owner's close order is refused outright (MarketSettled: a settled
+    /// market closes at the settlement price, through close_settled_position).
     async fn probe_settled_winner(&mut self) {
         let m = self.market().await;
         let quiet = crate::chain::pool_params().profit_close_quiet_secs as i64;
@@ -1875,8 +2395,8 @@ impl Sim {
         self.close_settled_one(idx).await;
         self.probe_rejected("settled_winner_close_quiet", n0, "ProfitCloseQuiet");
         let n0 = self.chain.transactions;
-        self.close_bounded(idx, 0, "close_position_probe").await;
-        self.probe_rejected("settled_owner_close_quiet", n0, "ProfitCloseQuiet");
+        self.commit_close(idx, 0, "commit_close_probe").await;
+        self.probe_rejected("settled_owner_commit_close", n0, "MarketSettled");
     }
 
     /// The sweep sandwich's check, after the settled market's whole-fund

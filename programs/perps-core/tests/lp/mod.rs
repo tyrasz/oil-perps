@@ -6,6 +6,17 @@
 //!
 //! Some states that need specific pool numbers (pending debt, cash losses,
 //! insurance) are written with `patch` and documented where they are.
+//!
+//! Deposits after the seed and claims on an unsettled market are orders
+//! (D57 (8)): the harness's `lp_deposit` and `lp_withdraw` commit them and
+//! execute them at t*. A deposit's gates at the clock and at t* refuse its
+//! commit; the pool's state at t* (the cash cap, insolvency, the minimum
+//! mint) makes it miss, the reserve back in full. A claim's request, delay
+//! and window are judged at its commit, its gates at t* too, and the pool's
+//! state at t* (cash, the caps, the drawdown block) makes it miss, keeping
+//! the request. A claim pays into the LP's UserAccount, not its wallet: the
+//! payouts below are read there (`claimed`). The seed deposit and the
+//! settled lp_withdraw stay immediate.
 
 use crate::support::*;
 use perps_core::errors::PerpsError;
@@ -49,13 +60,24 @@ async fn send_current(base: &mut Base, ix: Instruction, signer: &Keypair) -> Res
     send(&mut base.ctx, &ixs, &[signer]).await
 }
 
-/// An LP with `usdc` in its wallet that deposits all of it.
+/// An LP with `usdc` in its wallet that deposits all of it (an order, or
+/// the seed into an empty pool).
 async fn deposited_lp(base: &mut Base, usdc: u64) -> Lp {
     let l = lp(base, usdc).await;
-    let ix = lp_deposit_ix(base, &l, usdc, 0);
-    send_current(base, ix, &l.kp).await.unwrap();
+    lp_deposit(base, &l, usdc, 0).await.unwrap();
     l
 }
+
+/// What `l`'s claims have paid into its UserAccount (its free balance; 0
+/// before it has one).
+async fn claimed(base: &mut Base, l: &Lp) -> u64 {
+    let u = user_pda(&l.key(), &base.market);
+    try_load::<perps_core::state::UserAccount>(base, u).await.map(|u| u.collateral_balance).unwrap_or(0)
+}
+
+/// The markets' default min_delay_secs (D57 (3)): an order's t* is this
+/// long after its commit when the pinned feed is not ahead of the clock.
+const DELAY: i64 = 3;
 
 /// floor(a·b/c) in u128.
 fn mul_div(a: u64, b: u64, c: u64) -> u64 {
@@ -134,7 +156,8 @@ async fn harness_seed_and_later_deposits_floor() {
     let l2 = lp(&mut base, 1_000 * USDC).await;
     // floor(1e9·1e12 / (1e12 + 1))
     let expected = 999_999_999;
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, 1_000 * USDC, expected + 1).await), perr(PerpsError::SlippageExceeded));
+    // A later deposit is an order: its minimum mint is checked at t*
+    assert_eq!(not_filled(lp_deposit(&mut base, &l2, 1_000 * USDC, expected + 1).await), (perr(PerpsError::SlippageExceeded), 0));
     lp_deposit(&mut base, &l2, 1_000 * USDC, expected).await.unwrap();
     assert_eq!(lp_position(&mut base, &l2).await.shares, expected);
     assert_eq!(token_balance(&mut base, l2.tokens).await, 0);
@@ -155,41 +178,72 @@ async fn max_pool_cash_caps_lp_nav() {
     set_max_pool_cash(&mut base, &admin, LP_SEED + 1 + 100 * USDC).await.unwrap();
     let l2 = lp(&mut base, 200 * USDC).await;
     lp_deposit(&mut base, &l2, 100 * USDC, 0).await.unwrap();
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, 1, 0).await), perr(PerpsError::PoolCashCapExceeded));
+    // The cap and the mint are judged at the deposit's t*: misses
+    assert_eq!(not_filled(lp_deposit(&mut base, &l2, 1, 0).await), (perr(PerpsError::PoolCashCapExceeded), 0));
     set_max_pool_cash(&mut base, &admin, 0).await.unwrap();
     // 1 unit mints 0 shares
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, 1, 0).await), perr(PerpsError::SlippageExceeded));
+    assert_eq!(not_filled(lp_deposit(&mut base, &l2, 1, 0).await), (perr(PerpsError::SlippageExceeded), 0));
     lp_deposit(&mut base, &l2, 100 * USDC, 0).await.unwrap();
 }
 
+/// A deposit order's gates: paused and closed at the clock, the reopen
+/// quiet time at t*, all at commit. Execution cranks funding to t* and
+/// reads the qualifying update, so neither a funding crank nor a fresh
+/// pinned price is needed (D57 (8)). The immediate seed deposit keeps every
+/// gate: paused, closed, the quiet time, funding current (a crank in the
+/// same transaction does it) and a fresh oracle.
 #[tokio::test]
 async fn deposit_gates() {
-    let mut base = base_with(PoolParams { lp_reopen_quiet_secs: 1_800, ..PoolParams::neutral() }).await;
+    let params = PoolParams { lp_reopen_quiet_secs: 1_800, ..PoolParams::neutral() };
+    let mut base = base_with(params).await;
     let guardian = base.guardian.insecure_clone();
     let l2 = lp(&mut base, 1_000 * USDC).await;
 
     pause(&mut base, &guardian).await.unwrap();
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::MarketPaused));
+    assert_eq!(commit_refused(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::MarketPaused));
     configure(&mut base, cme_config()).await.unwrap(); // unpauses, CME hours
 
     set_time(&mut base, SATURDAY).await;
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::MarketClosed));
+    assert_eq!(commit_refused(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::MarketClosed));
 
+    // The reopen quiet time at t*: a commit DELAY before its end is refused
+    set_time(&mut base, SUNDAY_OPEN + 1_800 - DELAY - 1).await;
+    assert_eq!(commit_refused(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::LpFlowWindowClosed));
+
+    // After it, with no funding crank for the 49 hours since Friday
+    set_time(&mut base, SUNDAY_OPEN + 1_800 - DELAY).await;
+    assert!(!market(&mut base).await.funding_current(now(&mut base).await));
+    lp_deposit(&mut base, &l2, USDC, 0).await.unwrap();
+    // And with the pinned price 61 s old
+    let t = now(&mut base).await;
+    set_price_raw(&mut base, pyth_dollars(OIL_PRICE), 0, t - 61).await;
+    lp_deposit(&mut base, &l2, USDC, 0).await.unwrap();
+
+    // The seed deposit into an empty pool, immediate (D11)
+    let mut base = start_seeded(ProgramTest::default(), params, 0).await;
+    let seed = seed_lp(&base);
+    let amount = 5 * USDC;
+    let guardian = base.guardian.insecure_clone();
+    pause(&mut base, &guardian).await.unwrap();
+    assert_eq!(custom_error(lp_deposit(&mut base, &seed, amount, 0).await), perr(PerpsError::MarketPaused));
+    configure(&mut base, cme_config()).await.unwrap();
+    set_time(&mut base, SATURDAY).await;
+    assert_eq!(custom_error(lp_deposit(&mut base, &seed, amount, 0).await), perr(PerpsError::MarketClosed));
     // The reopen quiet time, even with funding cranked
     set_time(&mut base, SUNDAY_OPEN + 600).await;
-    let dep = lp_deposit_ix(&base, &l2, USDC, 0);
-    assert_eq!(custom_error(send_current(&mut base, dep, &l2.kp).await), perr(PerpsError::LpFlowWindowClosed));
-
-    // After it: funding must be current, and a crank in the same transaction does it
+    let dep = lp_deposit_ix_for(base.market, base.oracle, &seed, amount, 0);
+    assert_eq!(custom_error(send_current(&mut base, dep, &seed.kp).await), perr(PerpsError::LpFlowWindowClosed));
+    // After it: funding must be current, and a crank does it
     set_time(&mut base, SUNDAY_OPEN + 1_801).await;
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::FundingStale));
-    let dep = lp_deposit_ix(&base, &l2, USDC, 0);
-    send_current(&mut base, dep, &l2.kp).await.unwrap();
-
+    assert_eq!(custom_error(lp_deposit(&mut base, &seed, amount, 0).await), perr(PerpsError::FundingStale));
+    update_funding(&mut base).await.unwrap();
     // A stale oracle
     let t = now(&mut base).await;
     set_price_raw(&mut base, pyth_dollars(OIL_PRICE), 0, t - 61).await;
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, USDC, 0).await), perr(PerpsError::StaleOraclePrice));
+    assert_eq!(custom_error(lp_deposit(&mut base, &seed, amount, 0).await), perr(PerpsError::StaleOraclePrice));
+    set_price(&mut base, OIL_PRICE).await;
+    lp_deposit(&mut base, &seed, amount, 0).await.unwrap();
+    assert_eq!(pool(&mut base).await.lp_shares, amount);
 }
 
 #[tokio::test]
@@ -207,10 +261,10 @@ async fn pending_bad_debt_and_insolvency_block_deposits_until_a_donation() {
         p.pending_since_long = t;
     })
     .await;
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, 100 * USDC, 0).await), perr(PerpsError::PoolAdlPending));
-    // Requests are never gated; withdrawals are
+    assert_eq!(commit_refused(lp_deposit(&mut base, &l2, 100 * USDC, 0).await), perr(PerpsError::PoolAdlPending));
+    // Requests are never gated; claims are, at commit
     lp_request(&mut base, &seed, USDC).await.unwrap();
-    assert_eq!(custom_error(lp_withdraw(&mut base, &seed).await), perr(PerpsError::PoolAdlPending));
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &seed).await), perr(PerpsError::PoolAdlPending));
     lp_cancel(&mut base, &seed).await.unwrap();
 
     assert_eq!(custom_error(donate(&mut base, &donor, donor_tokens, 0).await), perr(PerpsError::InvalidLpAmount));
@@ -225,7 +279,8 @@ async fn pending_bad_debt_and_insolvency_block_deposits_until_a_donation() {
 
     // Traders up $1.5M on an unhedged pool (20k contracts long at entry 0): NAV_mint < 0
     patch_market(&mut base, |m| m.long_open_interest = 20_000 * CONTRACT).await;
-    assert_eq!(custom_error(lp_deposit(&mut base, &l2, 100 * USDC, 0).await), perr(PerpsError::PoolInsolvent));
+    // Judged at the deposit's t*: a miss, the reserve back in full
+    assert_eq!(not_filled(lp_deposit(&mut base, &l2, 100 * USDC, 0).await), (perr(PerpsError::PoolInsolvent), 0));
     // A donation, not a cheap mint, recapitalises it (red-team F34)
     donate(&mut base, &donor, donor_tokens, 600_000 * USDC).await.unwrap();
     lp_deposit(&mut base, &l2, 100 * USDC, 0).await.unwrap();
@@ -250,7 +305,7 @@ async fn withdrawal_delay_is_fixed_at_request_time() {
     assert_eq!(pool(&mut base).await.pending_withdraw_shares, s2 / 2);
     lp_cancel(&mut base, &l2).await.unwrap();
     assert_eq!(custom_error(lp_cancel(&mut base, &l2).await), perr(PerpsError::NoWithdrawalPending));
-    assert_eq!(custom_error(lp_withdraw(&mut base, &l2).await), perr(PerpsError::NoWithdrawalPending));
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &l2).await), perr(PerpsError::NoWithdrawalPending));
     let pos = lp_position(&mut base, &l2).await;
     assert_eq!((pos.pending_shares, pos.requested_value, pos.unlock_at), (0, 0, 0));
     assert_eq!(pool(&mut base).await.pending_withdraw_shares, 0);
@@ -270,22 +325,23 @@ async fn withdrawal_delay_is_fixed_at_request_time() {
     apply_pool_params(&mut base).await.unwrap();
     assert_eq!(pool(&mut base).await.params.withdrawal_delay_secs, 2 * delay);
 
+    // The delay is judged at the claim's commit
     set_time(&mut base, t0 + 16 * DAY - 1).await;
-    let w = lp_withdraw_ix(&base, &l2);
-    assert_eq!(custom_error(send_current(&mut base, w, &l2.kp).await), perr(PerpsError::WithdrawalDelayNotElapsed));
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &l2).await), perr(PerpsError::WithdrawalDelayNotElapsed));
     set_time(&mut base, t0 + 16 * DAY).await;
     let before = pool(&mut base).await;
-    let w = lp_withdraw_ix(&base, &l2);
-    send_current(&mut base, w, &l2.kp).await.unwrap();
+    lp_withdraw(&mut base, &l2).await.unwrap();
 
-    let value = token_balance(&mut base, l2.tokens).await;
+    let value = claimed(&mut base, &l2).await;
     assert_eq!(value, pos.requested_value);
     assert!(value < 1_000 * USDC && value + 2 >= 1_000 * USDC, "{}", value);
     let after = pool(&mut base).await;
     assert_eq!((after.cash, after.lp_shares, after.pending_withdraw_shares), (before.cash - value, before.lp_shares - s2, 0));
     let pos = lp_position(&mut base, &l2).await;
     assert_eq!((pos.shares, pos.pending_shares, pos.withdrawn_cum), (0, 0, value));
-    assert_eq!(vault_token_balance(&mut base).await, LP_SEED + 1_000 * USDC - value);
+    // Paid into the free bucket: no token left the vault
+    assert_eq!(vault_token_balance(&mut base).await, LP_SEED + 1_000 * USDC);
+    assert_eq!(after.free_collateral, before.free_collateral + value);
 }
 
 #[tokio::test]
@@ -305,14 +361,13 @@ async fn matured_requests_lapse_after_the_claim_window_in_open_seconds() {
         send_current(&mut base, req, &l.kp).await.unwrap();
     }
     assert_eq!(lp_position(&mut base, &a).await.claim_window_secs, DAY as u32);
+    // The claim window is judged at the claim's commit
     let monday_1pm = FRIDAY_CLOSE + 68 * HOUR;
     set_time(&mut base, monday_1pm).await;
-    let w = lp_withdraw_ix(&base, &a);
-    send_current(&mut base, w, &a.kp).await.unwrap();
+    lp_withdraw(&mut base, &a).await.unwrap();
 
     set_time(&mut base, monday_1pm + 1).await;
-    let w = lp_withdraw_ix(&base, &b);
-    assert_eq!(custom_error(send_current(&mut base, w, &b.kp).await), perr(PerpsError::WithdrawalExpired));
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &b).await), perr(PerpsError::WithdrawalExpired));
     // Cancel and re-request: the delay restarts. From Tue 13:00:01 a day of
     // open time ends Wed 14:00:01 (the 17:00 break does not count).
     lp_cancel(&mut base, &b).await.unwrap();
@@ -321,9 +376,8 @@ async fn matured_requests_lapse_after_the_claim_window_in_open_seconds() {
     let unlock = monday_1pm + 1 + DAY;
     assert_eq!(lp_position(&mut base, &b).await.unlock_at, unlock);
     set_time(&mut base, unlock + 25 * HOUR).await;
-    let w = lp_withdraw_ix(&base, &b);
-    send_current(&mut base, w, &b.kp).await.unwrap();
-    assert!(token_balance(&mut base, b.tokens).await > 0);
+    lp_withdraw(&mut base, &b).await.unwrap();
+    assert!(claimed(&mut base, &b).await > 0);
     assert_eq!(perps_core::session::open_seconds_between(1, unlock, unlock + 25 * HOUR), DAY);
 }
 
@@ -346,9 +400,8 @@ async fn wider_gates_extend_a_stored_claim_window() {
     let monday_1pm = FRIDAY_CLOSE + 68 * HOUR;
     set_time(&mut base, monday_1pm + 1).await;
     patch_pool(&mut base, |p| p.params.weekend_cap_window_secs = HOUR as u32).await;
-    let w = lp_withdraw_ix(&base, &b);
-    send_current(&mut base, w, &b.kp).await.unwrap();
-    assert!(token_balance(&mut base, b.tokens).await > 0);
+    lp_withdraw(&mut base, &b).await.unwrap();
+    assert!(claimed(&mut base, &b).await > 0);
 }
 
 #[tokio::test]
@@ -360,26 +413,23 @@ async fn pre_close_window_and_reopen_quiet_time_block_exits() {
     let l2 = deposited_lp(&mut base, 1_000 * USDC).await;
     lp_request(&mut base, &l2, 1_000).await.unwrap();
 
-    // Inside W: no exits, but deposits are fine
+    // Inside W: no exits, but deposits are fine (the gates at t*, at commit)
     set_time(&mut base, FRIDAY_MORNING).await;
-    let w = lp_withdraw_ix(&base, &l2);
-    assert_eq!(custom_error(send_current(&mut base, w, &l2.kp).await), perr(PerpsError::LpFlowWindowClosed));
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &l2).await), perr(PerpsError::LpFlowWindowClosed));
     deposited_lp(&mut base, 500 * USDC).await;
 
     set_time(&mut base, SATURDAY).await;
-    assert_eq!(custom_error(lp_withdraw(&mut base, &l2).await), perr(PerpsError::MarketClosed));
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &l2).await), perr(PerpsError::MarketClosed));
 
-    // The quiet time after the reopen blocks both directions
-    set_time(&mut base, SUNDAY_OPEN + 1_799).await;
-    let w = lp_withdraw_ix(&base, &l2);
-    assert_eq!(custom_error(send_current(&mut base, w, &l2.kp).await), perr(PerpsError::LpFlowWindowClosed));
+    // The quiet time after the reopen blocks both directions: judged at
+    // t*, so a commit DELAY before its last second is refused
+    set_time(&mut base, SUNDAY_OPEN + 1_799 - DELAY).await;
+    assert_eq!(commit_refused(lp_withdraw(&mut base, &l2).await), perr(PerpsError::LpFlowWindowClosed));
     let l3 = lp(&mut base, 10 * USDC).await;
-    let d = lp_deposit_ix(&base, &l3, 10 * USDC, 0);
-    assert_eq!(custom_error(send_current(&mut base, d, &l3.kp).await), perr(PerpsError::LpFlowWindowClosed));
+    assert_eq!(commit_refused(lp_deposit(&mut base, &l3, 10 * USDC, 0).await), perr(PerpsError::LpFlowWindowClosed));
 
-    set_time(&mut base, SUNDAY_OPEN + 1_800).await;
-    let w = lp_withdraw_ix(&base, &l2);
-    send_current(&mut base, w, &l2.kp).await.unwrap();
+    set_time(&mut base, SUNDAY_OPEN + 1_800 - DELAY).await;
+    lp_withdraw(&mut base, &l2).await.unwrap();
 }
 
 #[tokio::test]
@@ -399,7 +449,7 @@ async fn withdrawal_pays_the_lower_of_request_and_now() {
     let t = now(&mut base).await;
     set_time(&mut base, t + 1).await; // fully vested
     lp_withdraw(&mut base, &l2).await.unwrap();
-    assert_eq!(token_balance(&mut base, l2.tokens).await, requested);
+    assert_eq!(claimed(&mut base, &l2).await, requested);
 
     // NAV falls during the delay: the leaver bears it (a $100k pool loss)
     let l3 = deposited_lp(&mut base, 1_000 * USDC).await;
@@ -410,7 +460,7 @@ async fn withdrawal_pays_the_lower_of_request_and_now() {
     let p = pool(&mut base).await;
     let expected = mul_div(s3, p.cash - 1, p.lp_shares);
     lp_withdraw(&mut base, &l3).await.unwrap();
-    assert_eq!(token_balance(&mut base, l3.tokens).await, expected);
+    assert_eq!(claimed(&mut base, &l3).await, expected);
     assert!(expected < requested);
 }
 
@@ -423,7 +473,9 @@ async fn withdrawal_needs_cash_behind_it() {
     patch_market(&mut base, |m| m.short_open_interest = 10_000 * CONTRACT).await;
     lp_request(&mut base, &seed, LP_SEED - LP_DEAD_SHARES).await.unwrap();
     assert!(lp_position(&mut base, &seed).await.requested_value > LP_SEED);
-    assert_eq!(custom_error(lp_withdraw(&mut base, &seed).await), perr(PerpsError::PoolCashInsufficient));
+    // Judged at the claim's t*: a miss, and the request stays
+    assert_eq!(not_filled(lp_withdraw(&mut base, &seed).await), (perr(PerpsError::PoolCashInsufficient), 0));
+    assert!(lp_position(&mut base, &seed).await.pending_shares > 0);
 }
 
 #[tokio::test]
@@ -448,7 +500,7 @@ async fn hard_net_post_check_counts_other_pending_shares() {
     lp_request(&mut base, &seed, LP_SEED - LP_DEAD_SHARES).await.unwrap();
     lp_request(&mut base, &l2, s2).await.unwrap();
     lp_withdraw(&mut base, &l2).await.unwrap();
-    assert_eq!(custom_error(lp_withdraw(&mut base, &seed).await), perr(PerpsError::PoolCapWouldBreach));
+    assert_eq!(not_filled(lp_withdraw(&mut base, &seed).await), (perr(PerpsError::PoolCapWouldBreach), 0));
 }
 
 /// D43: with the weekend bound on, `lp_withdraw` also needs
@@ -474,7 +526,7 @@ async fn weekend_bound_keeps_the_capital_behind_the_net() {
         match case {
             // B' ≈ $1M: G·$1.2M > α·$1M (the hard-net line is off)
             "on" => {
-                assert_eq!(custom_error(lp_withdraw(&mut base, &l2).await), perr(PerpsError::PoolCapWouldBreach));
+                assert_eq!(not_filled(lp_withdraw(&mut base, &l2).await), (perr(PerpsError::PoolCapWouldBreach), 0));
                 // Half the request fits: B' ≈ $1.5M ≥ $1.2M
                 lp_cancel(&mut base, &l2).await.unwrap();
                 lp_request(&mut base, &l2, s2 / 2).await.unwrap();
@@ -489,7 +541,9 @@ async fn weekend_bound_keeps_the_capital_behind_the_net() {
                 lp_withdraw(&mut base, &l2).await.unwrap();
             }
         }
-        assert!(token_balance(&mut base, l2.tokens).await > 0, "{}", case);
+        // A claim pays into the UserAccount, the settled lp_withdraw to the wallet
+        let paid = if case == "settled" { token_balance(&mut base, l2.tokens).await } else { claimed(&mut base, &l2).await };
+        assert!(paid > 0, "{}", case);
     }
 }
 
@@ -535,11 +589,9 @@ async fn production_exit_buffer_at_the_net_cap() {
     let cap = v.cap_nav * prod.k_net_bps as u128 / 10_000;
     let n_max = (cap * 1_000_000 / mark as u128) as u64;
     let last = n_max - v.net as u64;
-    let (ix, _) = open_ix(&mut base, &traders[4].key(), 0, last + 1, 5_000).await;
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&traders[4].kp]).await), perr(PerpsError::PoolExposureLimit));
-    let (ix, _) = open_ix(&mut base, &traders[4].key(), 0, last, 5_000).await;
-    send(&mut base.ctx, &[ix], &[&traders[4].kp]).await.unwrap();
-    assert_eq!(custom_error(open(&mut base, &traders[0], 0, 1, 5).await.map(|_| ())), perr(PerpsError::PoolExposureLimit));
+    assert_eq!(commit_refused(open_with(&mut base, &traders[4], 0, last + 1, 5_000, 0).await), perr(PerpsError::PoolExposureLimit));
+    open_with(&mut base, &traders[4], 0, last, 5_000, 0).await.unwrap();
+    assert_eq!(commit_refused(open(&mut base, &traders[0], 0, 1, 5).await), perr(PerpsError::PoolExposureLimit));
     let v = pool_view_at(&mut base, mark).await;
     assert_eq!(v.net as u64, n_max);
     // At the cap the weekend line still has room: G·net < α·capNAV
@@ -547,11 +599,11 @@ async fn production_exit_buffer_at_the_net_cap() {
 
     // A week later (past the 4 d delay, outside W, inside the claim window)
     set_time(&mut base, WEDNESDAY + 7 * DAY).await;
-    let before = token_balance(&mut base, early.tokens).await;
+    let before = claimed(&mut base, &early).await;
     lp_withdraw(&mut base, &early).await.unwrap();
     // In full, short only of its share of the per-position rounding slack
     // (2 units per open position, §2.2) NAV_redeem took since the request
-    let paid = token_balance(&mut base, early.tokens).await - before;
+    let paid = claimed(&mut base, &early).await - before;
     assert!(paid <= early_value && paid + 11 >= early_value, "paid {} of {}", paid, early_value);
 
     // The exit room after the fill: B' ≥ G·net_notional/α = 2·net_notional
@@ -573,17 +625,17 @@ async fn production_exit_buffer_at_the_net_cap() {
     lp_request(&mut base, &l2, s_max + 1).await.unwrap();
     lp_request(&mut base, &seed, s_max).await.unwrap();
     set_time(&mut base, WEDNESDAY + 14 * DAY).await;
-    assert_eq!(custom_error(lp_withdraw(&mut base, &l2).await), perr(PerpsError::PoolCapWouldBreach));
-    let before = token_balance(&mut base, seed.tokens).await;
+    assert_eq!(not_filled(lp_withdraw(&mut base, &l2).await), (perr(PerpsError::PoolCapWouldBreach), 0));
+    let before = claimed(&mut base, &seed).await;
     lp_withdraw(&mut base, &seed).await.unwrap();
-    let paid = (token_balance(&mut base, seed.tokens).await - before) as u128;
+    let paid = (claimed(&mut base, &seed).await - before) as u128;
     assert!(paid <= room && paid + 2 >= room, "paid {} room {}", paid, room);
     // The buffer is used up: the pool sits on the weekend line, and further
     // exits wait for traders to close
     let v = pool_view_at(&mut base, mark).await;
     assert!(v.net_notional * 2_000 <= v.nav_redeem as u128 * 1_000);
     assert!((v.net_notional * 2_000 + 3_000) > v.nav_redeem as u128 * 1_000);
-    assert_eq!(custom_error(lp_withdraw(&mut base, &l2).await), perr(PerpsError::PoolCapWouldBreach));
+    assert_eq!(not_filled(lp_withdraw(&mut base, &l2).await), (perr(PerpsError::PoolCapWouldBreach), 0));
     assert_buckets(&mut base).await;
 }
 
@@ -597,12 +649,12 @@ async fn drawdown_block_stops_withdrawals_when_enabled() {
     // A 20% loss of LP cash
     patch_pool(&mut base, |p| p.cash = p.cash / 5 * 4).await;
     lp_request(&mut base, &seed, USDC).await.unwrap();
-    assert_eq!(custom_error(lp_withdraw(&mut base, &seed).await), perr(PerpsError::PoolWithdrawalsBlocked));
+    // Judged at the claim's t*: a miss, and the request stays
+    assert_eq!(not_filled(lp_withdraw(&mut base, &seed).await), (perr(PerpsError::PoolWithdrawalsBlocked), 0));
     // After a week the peak resets and the block lifts
     let t = now(&mut base).await;
     set_time(&mut base, t + 7 * DAY).await;
-    let w = lp_withdraw_ix(&base, &seed);
-    send_current(&mut base, w, &seed.kp).await.unwrap();
+    lp_withdraw(&mut base, &seed).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -616,11 +668,16 @@ async fn sweep_recovers_pending_then_vests_the_excess() {
     let mut base = base_with(p).await;
     let seed = seed_lp(&base);
     assert_eq!(custom_error(sweep(&mut base).await), perr(PerpsError::NothingToSweep));
+    // l2's deposit order, committed now: it executes at its t*, after the
+    // first sweep and just before the second, both at t*
+    let l2 = lp_user(&mut base, 0, 1_000 * USDC).await;
+    let dep = commit_deposit(&mut base, &l2, 1_000 * USDC, 0).await.unwrap();
+    let t = load_order(&mut base, dep).await.target_time;
+    set_time(&mut base, t).await;
 
     // $300 of fees in the fund (as closes will credit it), $50 of long bad debt pending
     fund_vault(&mut base, 300 * USDC).await;
     patch_market(&mut base, |m| m.insurance_fund = 300 * USDC).await;
-    let t = now(&mut base).await;
     patch_pool(&mut base, |p| {
         p.pending_bad_debt_long = 50 * USDC;
         p.pending_since_long = t - 10;
@@ -636,7 +693,8 @@ async fn sweep_recovers_pending_then_vests_the_excess() {
     // A deposit just before a sweep pays NAV_mint, which counts unvested
     // value at once, and a request just after is valued without it:
     // depositing around a sweep earns nothing from it (red-team F11)
-    let l2 = deposited_lp(&mut base, 1_000 * USDC).await;
+    execute_lp_at(&mut base, &l2.trader(), dep).await.filled();
+    let l2 = l2.lp();
     fund_vault(&mut base, 300 * USDC).await;
     patch_market(&mut base, |m| m.insurance_fund += 300 * USDC).await;
     sweep(&mut base).await.unwrap();
@@ -753,13 +811,16 @@ async fn settled_market_positions_are_closed_by_anyone_and_lps_exit() {
     // The seed LP leaves on a Saturday: settled markets need no session
     let seed_shares = LP_SEED - LP_DEAD_SHARES;
     set_time(&mut base, SATURDAY + 1).await; // the swept value has vested
-    assert_eq!(custom_error(lp_deposit(&mut base, &seed, USDC, 0).await), perr(PerpsError::MarketPaused));
+    // A deposit order is refused once settled (MarketSettled, which a settled
+    // market reports before its pause)
+    mint_to(&mut base, seed.tokens, USDC).await;
+    assert_eq!(commit_refused(lp_deposit(&mut base, &seed, USDC, 0).await), perr(PerpsError::MarketSettled));
     lp_request(&mut base, &seed, seed_shares).await.unwrap();
     let cash = pool(&mut base).await.cash;
     let expected = mul_div(seed_shares, cash - 1, LP_SEED);
     assert_eq!(lp_position(&mut base, &seed).await.requested_value, expected);
     lp_withdraw(&mut base, &seed).await.unwrap();
-    assert_eq!(token_balance(&mut base, seed.tokens).await, expected);
+    assert_eq!(token_balance(&mut base, seed.tokens).await, USDC + expected);
     assert_eq!(pool(&mut base).await.lp_shares, LP_DEAD_SHARES);
 }
 
@@ -806,7 +867,8 @@ async fn settle_market_charges_the_funding_due() {
     let pa = open(&mut base, &alice, 0, 10, 5).await.unwrap();
     let before = market(&mut base).await;
     // Three periods and 600 s overdue, nobody cranked
-    let t = now(&mut base).await + 3 * HOUR + 600;
+    // (from the last crank: the market's creation, before the open's t*)
+    let t = before.last_funding_time + 3 * HOUR + 600;
     set_time(&mut base, t).await;
     let mut expected = before.clone();
     let ev = perps_core::instructions::update_funding::apply_funding(&mut expected, usd(76.0), t).unwrap();
@@ -912,33 +974,69 @@ async fn lp_positions_are_class_zero_only() {
 // Compute (§14, §17.3): asserted against the SBF binary
 // ---------------------------------------------------------------------------
 
+/// The LP flows as they run now (D57 (8)): the immediate seed deposit, and
+/// the deposit and claim orders (commit, then execute_lp_order filling it),
+/// the claim in its worst case (not settled, CME hours, the claim window
+/// and funding checks: open_seconds_between twice, funding cranked to t*).
 #[tokio::test]
 async fn lp_flows_fit_the_compute_budget() {
     let p = PoolParams { withdrawal_delay_secs: DAY as u32, withdrawal_claim_window_secs: DAY as u32, ..PoolParams::neutral() };
+    let mut empty = start_seeded(ProgramTest::default(), p, 0).await;
+    let seed = seed_lp(&empty);
+    let dep = lp_deposit_ix_for(empty.market, empty.oracle, &seed, LP_SEED, 0);
+    let (result, seed_units) = simulate(&mut empty.ctx, &[dep], &[&seed.kp]).await;
+    result.unwrap();
+
     let mut base = base_with(p).await;
     configure(&mut base, cme_config()).await.unwrap();
-    let l2 = lp(&mut base, 1_000 * USDC).await;
-    let dep = lp_deposit_ix(&base, &l2, 1_000 * USDC, 0);
-    let (result, deposit_units) = simulate(&mut base.ctx, &[dep.clone()], &[&l2.kp]).await;
+    let l2 = lp_user(&mut base, 0, 1_000 * USDC).await;
+    let t2 = l2.trader();
+    // commit_lp_deposit, then its execution
+    let nonce = next_nonce(&mut base, &l2.key()).await;
+    let c = commit_deposit_ix(&base, &l2.key(), nonce, 1_000 * USDC, 0);
+    let (result, deposit_commit_units) = simulate(&mut base.ctx, &[c.clone()], &[&l2.kp]).await;
     result.unwrap();
-    send(&mut base.ctx, &[dep], &[&l2.kp]).await.unwrap();
+    send(&mut base.ctx, &[c], &[&l2.kp]).await.unwrap();
+    let order = order_pda(&l2.key(), &base.market, nonce);
+    let o = load_order(&mut base, order).await;
+    set_clock(&mut base, o.target_time).await;
+    let update = qualifying_update(&mut base, &o).await;
+    let e = execute_lp_ix(&base, &l2.key(), order, &o, update, false);
+    let (result, deposit_exec_units) = simulate(&mut base.ctx, &[e.clone()], &[&l2.kp]).await;
+    result.unwrap();
+    outcome_in(&send_logs(&mut base.ctx, &[e], &[&l2.kp]).await.unwrap()).filled();
 
-    // Worst case for lp_withdraw: not settled, CME hours, the claim window
-    // and funding checks (open_seconds_between twice)
+    // The claim's worst case
     set_time(&mut base, THURSDAY_NOON).await;
     update_funding(&mut base).await.unwrap();
-    let s2 = lp_position(&mut base, &l2).await.shares;
-    lp_request(&mut base, &l2, s2).await.unwrap();
+    let s2 = lp_position(&mut base, &l2.lp()).await.shares;
+    request(&mut base, &l2, s2).await.unwrap();
     set_time(&mut base, FRIDAY_CLOSE + 68 * HOUR).await;
     update_funding(&mut base).await.unwrap();
-    let w = lp_withdraw_ix(&base, &l2);
-    let (result, withdraw_units) = simulate(&mut base.ctx, &[w], &[&l2.kp]).await;
+    let nonce = next_nonce(&mut base, &l2.key()).await;
+    let c = commit_claim_ix(&base, &l2.key(), nonce);
+    let (result, claim_commit_units) = simulate(&mut base.ctx, &[c.clone()], &[&l2.kp]).await;
     result.unwrap();
+    send(&mut base.ctx, &[c], &[&l2.kp]).await.unwrap();
+    let order = order_pda(&l2.key(), &base.market, nonce);
+    let o = load_order(&mut base, order).await;
+    set_clock(&mut base, o.target_time).await;
+    let update = qualifying_update(&mut base, &o).await;
+    let e = execute_lp_ix(&base, &l2.key(), order, &o, update, false);
+    let (result, claim_exec_units) = simulate(&mut base.ctx, &[e.clone()], &[&l2.kp]).await;
+    result.unwrap();
+    outcome_in(&execute_lp_at_logs(&mut base, &t2, order).await).filled();
     if is_sbf() {
-        assert!(deposit_units < 100_000, "lp_deposit used {} CU", deposit_units);
-        assert!(withdraw_units < 100_000, "lp_withdraw used {} CU", withdraw_units);
+        assert!(seed_units < 100_000, "lp_deposit (the seed) used {} CU", seed_units);
+        assert!(deposit_commit_units < 100_000, "commit_lp_deposit used {} CU", deposit_commit_units);
+        assert!(deposit_exec_units < 100_000, "execute_lp_order (deposit) used {} CU", deposit_exec_units);
+        assert!(claim_commit_units < 100_000, "commit_lp_withdraw used {} CU", claim_commit_units);
+        assert!(claim_exec_units < 100_000, "execute_lp_order (claim) used {} CU", claim_exec_units);
     }
-    println!("lp_deposit {} CU, lp_withdraw {} CU", deposit_units, withdraw_units);
+    println!(
+        "lp_deposit (seed) {} CU, commit_lp_deposit {} CU, execute_lp_order deposit {} CU, commit_lp_withdraw {} CU, execute_lp_order claim {} CU",
+        seed_units, deposit_commit_units, deposit_exec_units, claim_commit_units, claim_exec_units
+    );
 }
 
 // ---------------------------------------------------------------------------

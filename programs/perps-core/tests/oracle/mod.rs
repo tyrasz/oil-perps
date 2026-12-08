@@ -15,6 +15,8 @@ use perps_core::state::PoolParams;
 mod mainnet;
 // The delayed-order reads (D57): read_order_update, read_pinned_publish_time, read_liq_price
 mod order_reads;
+// Updates the real Receivers wrote with post_update (backend/pusher/e2e/receiver-post.sh): orders fill at them (D57)
+mod receiver_posts;
 
 fn perr(e: PerpsError) -> u32 {
     perps_err(e)
@@ -93,24 +95,37 @@ fn acceptances(t: i64) -> Vec<(&'static str, PriceUpdateV2View, u64)> {
     ]
 }
 
-/// Every refusal at `open_position`, then the accepted updates open at the
-/// price they carry.
+/// Every refusal at a pinned reader (lp_request_withdrawal, through
+/// `read_price`), then the accepted updates: the request lands, and an open
+/// order fills at the price the update carries (the pinned account,
+/// restamped as its qualifying update: the wrapper rewrites only its
+/// publish and prev publish times, so the EMA, posted slot and write
+/// authority of "other metadata" reach the execution, which ignores them).
+/// An order's commit takes the pinned price at any age (D57 (11)) but not
+/// one more than min_delay ahead of the clock (ClockBehindFeed), so the
+/// "60 s ahead" update is `read_price`'s acceptance only.
 #[tokio::test]
 async fn read_price_refuses_every_bad_update() {
     let mut base = start(ProgramTest::default()).await;
     let alice = trader(&mut base, 10_000 * USDC).await;
+    let seed = Lp { kp: base.seed_lp.kp.insecure_clone(), tokens: base.seed_lp.tokens, position: base.seed_lp.position };
     let t = now(&mut base).await;
     for (what, data, owner, code) in refusals(t) {
         set_feed(&mut base, data, owner).await;
-        let (ix, _) = open_ix(&mut base, &alice.key(), 0, CONTRACT, 5_000).await;
-        assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), code, "{}", what);
+        assert_eq!(custom_error(lp_request(&mut base, &seed, 1).await), code, "{}", what);
     }
     for (what, v, price) in acceptances(t) {
         let mut data = v.to_bytes();
         if what == "Partial-length tail" {
             data[133] = 0xff;
         }
+        set_clock(&mut base, t).await;
         set_feed(&mut base, data, PYTH_PROGRAM).await;
+        lp_request(&mut base, &seed, 1).await.unwrap_or_else(|e| panic!("{}: {:?}", what, e));
+        lp_cancel(&mut base, &seed).await.unwrap();
+        if what == "60 s ahead" {
+            continue;
+        }
         let position = open(&mut base, &alice, 0, 1, 5).await.unwrap_or_else(|e| panic!("{}: {:?}", what, e));
         let p: perps_core::state::Position = load(&mut base, position).await;
         // The house fills at the oracle price plus its skew premium; the
@@ -137,9 +152,11 @@ async fn market_limits_apply_to_the_update() {
     assert_eq!(custom_error(open(&mut base, &alice, 0, 1, 5).await.map(|_| ())), perr(PerpsError::OracleConfidenceTooWide));
 }
 
-/// Another account in the feed slot fails the Accounts constraint
-/// (ConstraintRaw) before read_price runs, even a valid update for the same
-/// feed id owned by the oracle program.
+/// Another account in the feed slot: a reader whose Accounts pin the feed
+/// fails the constraint (ConstraintRaw: update_funding), a commit checks the
+/// key itself (InvalidOracleAccount, D57), and so does an execution under a
+/// non-Receiver oracle program, even with a valid update for the same feed
+/// id, owned by the oracle program and inside the order's window.
 #[tokio::test]
 async fn only_the_pinned_account_is_read() {
     let mut base = start(ProgramTest::default()).await;
@@ -148,12 +165,21 @@ async fn only_the_pinned_account_is_read() {
     let other = Pubkey::new_unique();
     base.ctx.set_account(&other, &AccountSharedData::from(pyth_account(pyth_dollars(70.0), 0, -8, t)));
     let pinned = base.oracle;
+    let (a, maxc) = open_bounds(&mut base, 0, CONTRACT, 5_000, 0).await;
     base.oracle = other;
-    let (ix, _) = open_ix(&mut base, &alice.key(), 0, CONTRACT, 5_000).await;
-    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), anchor_err(anchor_lang::error::ErrorCode::ConstraintRaw));
+    assert_eq!(commit_refused(open_order(&mut base, &alice, 0, CONTRACT, 5_000, a, maxc).await), perr(PerpsError::InvalidOracleAccount));
     let ix = update_funding_ix(&base);
     assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[]).await), anchor_err(anchor_lang::error::ErrorCode::ConstraintRaw));
     base.oracle = pinned;
+    // The other account as an order's update, in its window
+    let order = commit_open(&mut base, &alice, 0, CONTRACT, 5_000, a, maxc).await.unwrap();
+    let o = load_order(&mut base, order).await;
+    set_clock(&mut base, o.target_time).await;
+    let v = good(o.target_time).with_times(o.target_time - 1, o.target_time);
+    base.ctx.set_account(&other, &AccountSharedData::from(feed_account(v.to_bytes(), PYTH_PROGRAM)));
+    let ix = execute_order_ix(&base, &alice.key(), order, &o, other, false);
+    assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&alice.kp]).await), perr(PerpsError::InvalidOracleAccount));
+    execute_at(&mut base, &alice, order).await.filled();
     open(&mut base, &alice, 0, 1, 5).await.unwrap();
 }
 
@@ -162,40 +188,75 @@ fn update_funding_ix(base: &Base) -> Instruction {
     ix(perps_core::ID, accounts, perps_core::instruction::UpdateFunding {})
 }
 
-/// Every instruction that reads a price goes through the same checks:
-/// open, close, liquidate, update_funding, lp_deposit,
-/// lp_request_withdrawal, lp_withdraw, settle_position_pnl and adl (venue_fill
-/// is in `venue_fill_reads_the_feed_like_open_position`).
+/// The custom error code of a simulated transaction's failure.
+fn sim_code(r: Result<(), TransactionError>) -> u32 {
+    match r.expect_err("the simulation should fail") {
+        TransactionError::InstructionError(_, InstructionError::Custom(c)) => c,
+        other => panic!("unexpected error: {:?}", other),
+    }
+}
+
+/// Simulate `ix` signed by `signer` and return the order outcome its logs carry.
+async fn simulated_outcome(base: &mut Base, ix: Instruction, signer: &Keypair) -> Outcome {
+    let payer = base.ctx.payer.insecure_clone();
+    let blockhash = base.ctx.get_new_latest_blockhash().await.unwrap();
+    let tx = Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer, signer], blockhash);
+    let sim = base.ctx.banks_client.simulate_transaction(tx).await.unwrap();
+    sim.result.expect("simulation ran").expect("the execution lands");
+    outcome_in(&sim.simulation_details.expect("logs").logs)
+}
+
+/// Every instruction that reads a price goes through the same checks, each
+/// as its rule reads it (venue_fill is in
+/// `venue_fill_reads_the_feed_like_open_position`):
+///
+/// - the pinned readers, through `read_price`: liquidate, update_funding,
+///   lp_request_withdrawal, settle_position_pnl and adl;
+/// - the commits, on the pinned key with no age check (D57 (11)):
+///   commit_order, commit_close and commit_lp_withdraw validate the pinned
+///   price too, commit_lp_deposit reads only its publish time; a stale
+///   pinned price is taken, one more than min_delay ahead of the clock is
+///   ClockBehindFeed;
+/// - the executions, execute_order and execute_lp_order, on the update
+///   account: the account checks refuse it, an update outside the window
+///   is PriceOutsideOrderWindow, and `validate_price`'s refusals (the
+///   market's floor and confidence limit included) are not-filled
+///   outcomes, with no fee even for a keeper.
 #[tokio::test]
 async fn every_price_reader_runs_the_checks() {
     let mut base = start(ProgramTest::default()).await;
     let alice = trader(&mut base, 10_000 * USDC).await;
     let keeper = trader(&mut base, 0).await;
     let position = open(&mut base, &alice, 0, 10, 5).await.unwrap();
-    let l2 = lp(&mut base, 1_000 * USDC).await;
-    lp_deposit(&mut base, &l2, 1_000 * USDC, 0).await.unwrap();
-    let l3 = lp(&mut base, 1_000 * USDC).await;
-    lp_deposit(&mut base, &l3, 1_000 * USDC, 0).await.unwrap();
+    let l2 = lp_user(&mut base, 1_000 * USDC, 10 * USDC).await;
+    let l3 = lp_user(&mut base, 1_000 * USDC, 0).await;
     // l3 has a request to claim (neutral params: no delay)
-    let shares = lp_position(&mut base, &l3).await.shares;
-    lp_request(&mut base, &l3, shares).await.unwrap();
+    let shares = lp_position(&mut base, &l3.lp()).await.shares;
+    request(&mut base, &l3, shares).await.unwrap();
     let t0 = now(&mut base).await;
     // Funding falls due an hour on, so update_funding reaches the oracle
     set_time(&mut base, t0 + 3_600).await;
     let t = now(&mut base).await;
 
     let payer = base.ctx.payer.pubkey();
-    let (open_ix_, _) = open_ix(&mut base, &alice.key(), 0, CONTRACT, 5_000).await;
+    let (a, maxc) = open_bounds(&mut base, 0, CONTRACT, 5_000, 0).await;
+    let (commit_open_ix, _) = commit_ix(&mut base, &alice.key(), 0, CONTRACT, 5_000, a, maxc).await;
+    let (commit_close_ix_, _) = commit_close_ix_for(&mut base, &alice.key(), position, 0).await;
+    let n2 = next_nonce(&mut base, &l2.key()).await;
+    let n3 = next_nonce(&mut base, &l3.key()).await;
     let readers: Vec<(&str, Instruction, Vec<&Keypair>)> = vec![
-        ("open_position", open_ix_, vec![&alice.kp]),
-        ("close_position", close_ix(&base, &alice, position), vec![&alice.kp]),
         ("liquidate", liquidate_ix(&base, &keeper, &alice.key(), position), vec![&keeper.kp]),
         ("update_funding", update_funding_ix(&base), vec![]),
-        ("lp_deposit", lp_deposit_ix(&base, &l2, USDC, 0), vec![&l2.kp]),
-        ("lp_request_withdrawal", lp_request_ix(&base, &l2, 1), vec![&l2.kp]),
-        ("lp_withdraw", lp_withdraw_ix(&base, &l3), vec![&l3.kp]),
+        ("lp_request_withdrawal", lp_request_ix(&base, &l2.lp(), 1), vec![&l2.kp]),
         ("settle_position_pnl", settle_pnl_ix(&base, &payer, position), vec![]),
         ("adl", adl_ix(&base, &payer, &alice.key(), position, 0, 0), vec![]),
+    ];
+    // (name, instruction, signer, whether it validates the pinned price)
+    let commits: Vec<(&str, Instruction, &Keypair, bool)> = vec![
+        ("commit_order", commit_open_ix.clone(), &alice.kp, true),
+        ("commit_close", commit_close_ix_, &alice.kp, true),
+        ("commit_lp_deposit", commit_deposit_ix(&base, &l2.key(), n2, USDC, 0), &l2.kp, false),
+        ("commit_lp_withdraw", commit_claim_ix(&base, &l3.key(), n3), &l3.kp, true),
     ];
     let checks = ["wrong owner", "wrong discriminator", "truncated", "partial", "other feed id", "61 s old", "61 s ahead", "wide confidence", "negative price"];
     for (what, data, owner, code) in refusals(t).into_iter().filter(|r| checks.contains(&r.0)) {
@@ -203,12 +264,89 @@ async fn every_price_reader_runs_the_checks() {
         for (name, ix, signers) in &readers {
             assert_eq!(custom_error(send(&mut base.ctx, &[ix.clone()], signers).await), code, "{} at {}", what, name);
         }
+        for (name, ix, signer, validates) in &commits {
+            let want = match what {
+                "61 s old" => None,
+                "61 s ahead" => Some(perr(PerpsError::ClockBehindFeed)),
+                "wide confidence" | "negative price" if !validates => None,
+                _ => Some(code),
+            };
+            let (r, _) = simulate(&mut base.ctx, &[ix.clone()], &[*signer]).await;
+            match want {
+                None => r.unwrap_or_else(|e| panic!("{} at {}: {:?}", what, name, e)),
+                Some(c) => assert_eq!(sim_code(r), c, "{} at {}", what, name),
+            }
+        }
     }
-    // With a good update every one of them gets past the oracle (the ones
-    // that then refuse do so for their own reasons)
+
+    // The executions: an open and a deposit order committed on a good feed,
+    // executed at their t* with the update in the pinned account
     set_feed(&mut base, good(t).to_bytes(), PYTH_PROGRAM).await;
+    send(&mut base.ctx, &[commit_open_ix], &[&alice.kp]).await.unwrap();
+    let nonce = next_nonce(&mut base, &alice.key()).await - 1;
+    let open_order = order_pda(&alice.key(), &base.market, nonce);
+    let dep_order = commit_deposit(&mut base, &l2, USDC, 0).await.unwrap();
+    let (o, d) = (load_order(&mut base, open_order).await, load_order(&mut base, dep_order).await);
+    assert_eq!(o.target_time, d.target_time);
+    let ts = o.target_time;
+    set_clock(&mut base, ts).await;
+    let w = good(ts).with_times(ts - 1, ts);
+    let outside = Err(perr(PerpsError::PriceOutsideOrderWindow));
+    let invalid_account = Err(perr(PerpsError::InvalidOracleAccount));
+    // (what, data, owner, Err(error) or Ok(not-filled reason))
+    let cases: Vec<(&str, Vec<u8>, Pubkey, Result<u32, u32>)> = vec![
+        ("wrong owner", w.to_bytes(), Pubkey::new_unique(), invalid_account),
+        ("wrong discriminator", with_disc_byte_flipped(w.to_bytes()), PYTH_PROGRAM, invalid_account),
+        ("truncated", w.to_bytes()[..132].to_vec(), PYTH_PROGRAM, invalid_account),
+        ("partial", w.to_partial_bytes(13), PYTH_PROGRAM, Err(perr(PerpsError::OracleNotFullyVerified))),
+        ("other feed id", PriceUpdateV2View { feed_id: [7; 32], ..w }.to_bytes(), PYTH_PROGRAM, Err(perr(PerpsError::OracleFeedIdMismatch))),
+        ("61 s old", w.with_times(ts - 62, ts - 61).to_bytes(), PYTH_PROGRAM, outside),
+        ("61 s ahead", w.with_times(ts + 60, ts + 61).to_bytes(), PYTH_PROGRAM, outside),
+        ("wide confidence", PriceUpdateV2View { conf: 75_010_000, ..w }.to_bytes(), PYTH_PROGRAM, Ok(perr(PerpsError::OracleConfidenceTooWide))),
+        ("negative price", PriceUpdateV2View { price: -3_763_000_000, ..w }.to_bytes(), PYTH_PROGRAM, Ok(perr(PerpsError::InvalidOraclePrice))),
+    ];
+    for (what, data, owner, want) in cases {
+        set_feed(&mut base, data, owner).await;
+        let executions = [
+            ("execute_order", execute_order_ix(&base, &keeper.key(), open_order, &o, base.oracle, true)),
+            ("execute_lp_order", execute_lp_ix(&base, &keeper.key(), dep_order, &d, base.oracle, true)),
+        ];
+        for (name, ix) in executions {
+            match want {
+                Err(c) => {
+                    let (r, _) = simulate(&mut base.ctx, &[ix], &[&keeper.kp]).await;
+                    assert_eq!(sim_code(r), c, "{} at {}", what, name);
+                }
+                Ok(reason) => {
+                    let e = simulated_outcome(&mut base, ix, &keeper.kp).await.not_filled();
+                    assert_eq!((e.reason, e.keeper_fee), (reason, 0), "{} at {}", what, name);
+                }
+            }
+        }
+    }
+
+    // The market's floor, raised above the update's $75 after the commits:
+    // judged at execution like the rest of validate_price, a miss the
+    // trader did not cause
+    let mkt = base.market;
+    patch::<perps_core::state::Market>(&mut base, mkt, |m| m.min_oracle_price = usd(75.01)).await;
+    set_feed(&mut base, w.to_bytes(), PYTH_PROGRAM).await;
+    for (name, ix) in [
+        ("execute_order", execute_order_ix(&base, &keeper.key(), open_order, &o, base.oracle, true)),
+        ("execute_lp_order", execute_lp_ix(&base, &keeper.key(), dep_order, &d, base.oracle, true)),
+    ] {
+        let e = simulated_outcome(&mut base, ix, &keeper.kp).await.not_filled();
+        assert_eq!((e.reason, e.trader_caused, e.keeper_fee), (perr(PerpsError::OraclePriceBelowFloor), false, 0), "the floor at {}", name);
+    }
+    patch::<perps_core::state::Market>(&mut base, mkt, |m| m.min_oracle_price = 0).await;
+
+    // With good updates every one of them gets past the oracle (the ones
+    // that then refuse do so for their own reasons)
+    set_feed(&mut base, good(ts).to_bytes(), PYTH_PROGRAM).await;
     update_funding(&mut base).await.unwrap();
-    lp_withdraw(&mut base, &l3).await.unwrap();
+    execute_at(&mut base, &keeper, open_order).await.filled();
+    execute_lp_at(&mut base, &keeper, dep_order).await.filled();
+    lp_withdraw(&mut base, &l3.lp()).await.unwrap();
     close(&mut base, &alice, position).await.unwrap();
 }
 
@@ -278,7 +416,7 @@ async fn rotation_applies_at_once_before_the_seed() {
 
     // The old account is no longer the market's; the new one prices
     let seed = Lp { kp: base.seed_lp.kp.insecure_clone(), tokens: base.seed_lp.tokens, position: base.seed_lp.position };
-    let ix = lp_deposit_ix(&base, &seed, LP_SEED, 0);
+    let ix = lp_deposit_ix_for(base.market, base.oracle, &seed, LP_SEED, 0);
     assert_eq!(custom_error(send(&mut base.ctx, &[ix], &[&seed.kp]).await), anchor_err(anchor_lang::error::ErrorCode::ConstraintRaw));
     base.oracle = new;
     lp_deposit(&mut base, &seed, LP_SEED, 0).await.unwrap();
@@ -381,14 +519,15 @@ async fn oracle_program_changes_reach_markets_only_through_rotation() {
     let admin = base.admin.insecure_clone();
     let new_program = Pubkey::new_unique();
     update_roles(&mut base, &admin, new_program).await.unwrap();
-    // The market still reads its PYTH_PROGRAM feed
+    // The market still reads its PYTH_PROGRAM feed (the seed deposit)
     let seed = Lp { kp: base.seed_lp.kp.insecure_clone(), tokens: base.seed_lp.tokens, position: base.seed_lp.position };
     lp_deposit(&mut base, &seed, LP_SEED / 2, 0).await.unwrap();
-    // A feed owned by the new program cannot be read until rotated in
+    // A feed owned by the new program cannot be read until rotated in: a
+    // deposit order's commit refuses it
     let t = now(&mut base).await;
     let moved = PriceUpdateV2View::new(OIL_FEED_ID, pyth_dollars(75.0), 0, -8, t).to_bytes();
     set_feed(&mut base, moved.clone(), new_program).await;
-    assert_eq!(custom_error(lp_deposit(&mut base, &seed, USDC, 0).await), perr(PerpsError::InvalidOracleAccount));
+    assert_eq!(commit_refused(lp_deposit(&mut base, &seed, USDC, 0).await), perr(PerpsError::InvalidOracleAccount));
     // Rotating to the same account under the new program: timelocked now
     // (LPs are in), then applied
     let oracle = base.oracle;

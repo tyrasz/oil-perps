@@ -163,7 +163,7 @@ reopen). `price.jsonl` logs every print with its chain time and event
 
 ### Keeper (the real `backend/keeper` binary)
 
-Run with `SOLANA_RPC_URL`, `KEEPER_KEYPAIR`, `PERPS_PROGRAM_ID`, `USDC_MINT`
+Run with `SOLANA_RPC_URL` (required: no default cluster), `KEEPER_KEYPAIR`, `PERPS_PROGRAM_ID`, `USDC_MINT`
 (the run's mint) and `MARKETS=OIL`, from `target/localnet/` (it reads a
 `.env` from its working directory). The only keeper change for localnet: its
 poll intervals and back-offs, tuned for CME hours, can be set from the
@@ -172,7 +172,11 @@ environment (defaults unchanged): `KEEPER_FUNDING_CHECK_SECS` (60; localnet
 `KEEPER_POOL_CHECK_SECS` (30; 10), `KEEPER_ERROR_BACKOFF_SECS` (60/300; 10),
 `KEEPER_SETTLE_PERIOD_SECS` (900; 120). Its session decisions come from the
 shared `session.rs`, so it knows the test schedule with no change. Its key
-receives liquidation rewards (setup creates its USDC account).
+receives liquidation rewards (setup creates its USDC account). For the
+delayed orders (D57) it also runs a backstop cancel sweep
+([pusher.md](pusher.md#keeper-backstop)): `KEEPER_CANCEL_CHECK_SECS` (10),
+`KEEPER_CANCEL_SWEEP` (`0` turns it off), and with it `SOLANA_WS_URL`,
+`KEEPER_PRIORITY_FEE` and `KEEPER_MIN_BALANCE_SOL` (0.5).
 
 Two keeper changes came out of the first full live run (both in every
 build, both with unit tests):

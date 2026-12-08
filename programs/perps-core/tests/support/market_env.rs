@@ -7,7 +7,7 @@
 use anchor_lang::{AccountDeserialize, AccountSerialize, InstructionData, ToAccountMetas};
 use perps_core::errors::PerpsError;
 use perps_core::instructions::{
-    CommitCloseParams, CommitOrderParams, InitializeMarketParams, MarketConfigParams, OpenPositionParams, ProtocolRolesParams,
+    CommitCloseParams, CommitOrderParams, InitializeMarketParams, MarketConfigParams, ProtocolRolesParams,
     VenueApprovalParams, VenueParams,
 };
 use perps_core::events::{OrderCancelled, OrderExecuted, OrderNotFilled};
@@ -71,11 +71,6 @@ pub fn config_pda() -> Pubkey {
 
 pub fn user_pda(owner: &Pubkey, market: &Pubkey) -> Pubkey {
     pda(&[b"user", owner.as_ref(), market.as_ref()], &perps_core::ID)
-}
-
-/// `[b"position", owner, market, market.total_positions]`: open_position's PDA.
-pub fn position_pda(owner: &Pubkey, market: &Pubkey, index: u64) -> Pubkey {
-    pda(&[b"position", owner.as_ref(), market.as_ref(), &index.to_le_bytes()], &perps_core::ID)
 }
 
 pub fn vault_pda(market: &Pubkey) -> Pubkey {
@@ -549,11 +544,81 @@ pub async fn simulate(ctx: &mut ProgramTestContext, ixs: &[Instruction], signers
     (sim.result.expect("simulation ran"), units)
 }
 
-pub fn custom_error(result: Result<(), BanksClientError>) -> u32 {
-    match result.expect_err("transaction should fail").unwrap() {
-        TransactionError::InstructionError(_, InstructionError::Custom(c)) => c,
-        other => panic!("unexpected error: {:?}", other),
+/// The reason code of a refused transaction or two-step order: its custom
+/// error, or for a `Refusal`, the commit's custom error or the
+/// OrderNotFilled reason (`ReasonCode`). So a cap or slippage refusal that
+/// moved from the old one-step open or close to the execution (D57) is
+/// still compared by its code; the wrappers assert the rest of a miss.
+pub fn custom_error<E: ReasonCode>(result: Result<(), E>) -> u32 {
+    result.expect_err("transaction should fail").reason_code()
+}
+
+/// What `custom_error` reads a code from.
+pub trait ReasonCode: std::fmt::Debug {
+    fn reason_code(self) -> u32;
+}
+
+impl ReasonCode for BanksClientError {
+    fn reason_code(self) -> u32 {
+        match self.unwrap() {
+            TransactionError::InstructionError(_, InstructionError::Custom(c)) => c,
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
+}
+
+/// Why a two-step wrapper's order (`open`, `close`, `lp_deposit`,
+/// `lp_withdraw`; docs/lp-pool.md D57) did not fill.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The commit transaction failed: nothing was written.
+    Commit(BanksClientError),
+    /// The order executed at t* and was not filled: OrderNotFilled's reason
+    /// and keeper fee. The wrapper has asserted that nothing else moved
+    /// (`assert_miss_moved_only_the_fee`, and for an LP order
+    /// `lp_miss_state`). The wrappers execute as the owner, so `fee` is
+    /// always 0 here: a test about the keeper fee executes with a keeper
+    /// (`execute_order_ix`, `execute_lp_ix`).
+    NotFilled { reason: u32, fee: u64 },
+}
+
+impl Refusal {
+    /// The OrderNotFilled `(reason, keeper fee)`; panics on a commit refusal.
+    pub fn not_filled(self) -> (u32, u64) {
+        match self {
+            Refusal::NotFilled { reason, fee } => (reason, fee),
+            Refusal::Commit(e) => panic!("expected a miss at execution, got a commit refusal: {:?}", e),
+        }
+    }
+
+    /// The commit's error; panics on a miss at execution.
+    pub fn commit(self) -> BanksClientError {
+        match self {
+            Refusal::Commit(e) => e,
+            other => panic!("expected a commit refusal, got {:?}", other),
+        }
+    }
+}
+
+impl ReasonCode for Refusal {
+    fn reason_code(self) -> u32 {
+        match self {
+            Refusal::Commit(e) => e.reason_code(),
+            Refusal::NotFilled { reason, .. } => reason,
+        }
+    }
+}
+
+/// A wrapper's miss at execution: `(reason, fee)`, panicking on a fill or a
+/// commit refusal.
+pub fn not_filled<T: std::fmt::Debug>(result: Result<T, Refusal>) -> (u32, u64) {
+    result.expect_err("the order should not fill").not_filled()
+}
+
+/// A wrapper's refusal at commit, as its custom error code, panicking on a
+/// fill or a miss at execution.
+pub fn commit_refused<T: std::fmt::Debug>(result: Result<T, Refusal>) -> u32 {
+    result.expect_err("the commit should be refused").commit().reason_code()
 }
 
 pub fn perps_err(e: PerpsError) -> u32 {
@@ -611,6 +676,12 @@ pub struct Lp {
 impl Lp {
     pub fn key(&self) -> Pubkey {
         self.kp.pubkey()
+    }
+
+    /// The same wallet as a trader in `market`: its UserAccount, which LP
+    /// orders reserve from and pay into (D57 (8)).
+    pub fn trader(&self, market: &Pubkey) -> Trader {
+        Trader { kp: self.kp.insecure_clone(), tokens: self.tokens, user: user_pda(&self.key(), market) }
     }
 }
 
@@ -715,8 +786,19 @@ pub async fn start_on_feed(mut pt: ProgramTest, pool_params: PoolParams, seed: u
     ixs.extend(pool_bootstrap_ixs(&admin.pubkey(), market, oracle, &seed_lp, pool_params, seed));
     send(&mut ctx, &ixs, &[&admin]).await.unwrap();
     let mut base = Base { ctx, admin, guardian, market, oracle, mint, vault, vault_token, lp_pool, seed_lp };
+    // Test markets charge no keeper fee unless a test sets one
+    // (`set_keeper_fee`; D57 (5)), so the order wrappers' reserves are
+    // exactly the margin and fee of the fill
+    set_keeper_fee(&mut base, 0).await;
     set_clock(&mut base, feed.clock).await;
     base
+}
+
+/// Set the market's keeper fee (D57 (5)) directly. update_market_config
+/// keeps the fee on 0, so a fee of 0 can only be patched in.
+pub async fn set_keeper_fee(base: &mut Base, fee: u64) {
+    let m = base.market;
+    patch::<Market>(base, m, |m| m.keeper_fee = fee).await;
 }
 
 /// `initialize_pool(params)` by `admin`, `init_lp_position(0)` for `seed` and
@@ -738,7 +820,9 @@ pub fn pool_bootstrap_ixs(admin: &Pubkey, market: Pubkey, oracle: Pubkey, seed: 
     ixs
 }
 
-/// lp_deposit accounts for `lp` in `market` (vault token and pool derived).
+/// The immediate lp_deposit by `lp` in `market` (vault token and pool
+/// derived): the seed deposit (D11) of `pool_bootstrap_ixs` and of
+/// `lp_deposit` into a pool with no LPs.
 pub fn lp_deposit_ix_for(market: Pubkey, oracle: Pubkey, lp: &Lp, amount: u64, min_shares_out: u64) -> Instruction {
     perps_ix(perps_core::accounts::LpDeposit {
         owner: lp.key(), market, lp_pool: lp_pool_pda(&market), lp_position: lp.position,
@@ -934,13 +1018,52 @@ pub async fn lp(base: &mut Base, usdc: u64) -> Lp {
     Lp { kp, tokens, position }
 }
 
-pub fn lp_deposit_ix(base: &Base, lp: &Lp, amount: u64, min_shares_out: u64) -> Instruction {
-    lp_deposit_ix_for(base.market, base.oracle, lp, amount, min_shares_out)
-}
-
-pub async fn lp_deposit(base: &mut Base, lp: &Lp, amount: u64, min_shares_out: u64) -> Result<(), BanksClientError> {
-    let ix = lp_deposit_ix(base, lp, amount, min_shares_out);
-    send(&mut base.ctx, &[ix], &[&lp.kp]).await
+/// Deposit `amount` from `lp`'s wallet into the pool, as an LP does it now
+/// (D57 (8)). Into a pool with no LPs this is the immediate seed deposit
+/// (D11, `lp_deposit_ix_for`). Otherwise it is an order: one transaction
+/// moves `amount` from the wallet into the LP's UserAccount (created if
+/// needed), with as much of the keeper fee as its free balance lacks, and
+/// commits the deposit, which reserves `amount + keeper_fee`; the LP then
+/// executes it at t* with the qualifying update (so no fee is charged), and
+/// what the free balance gained goes back to the wallet: the fee's part on
+/// a fill, everything on a miss. So the wallet and the free balance move
+/// exactly as the one-step lp_deposit moved them.
+pub async fn lp_deposit(base: &mut Base, lp: &Lp, amount: u64, min_shares_out: u64) -> Result<(), Refusal> {
+    if pool(base).await.lp_shares == 0 {
+        let ix = lp_deposit_ix_for(base.market, base.oracle, lp, amount, min_shares_out);
+        return send(&mut base.ctx, &[ix], &[&lp.kp]).await.map_err(Refusal::Commit);
+    }
+    ensure_user(base, &lp.kp).await;
+    let t = lp.trader(&base.market);
+    let free = user(base, &lp.key()).await.collateral_balance;
+    let funded = amount.saturating_add(market(base).await.keeper_fee.saturating_sub(free));
+    let nonce = next_nonce(base, &lp.key()).await;
+    // What a miss must leave: the state before, plus `funded` in the free
+    // balance and the pool's free bucket (deposit_collateral, same transaction)
+    let (mut before, written_off) = miss_state(base, &lp.key()).await;
+    before[0] += funded as i128;
+    before[10] += funded as i128;
+    let lp_before = lp_miss_state(base, lp).await;
+    let ixs = [deposit_ix(base, &t, funded), commit_deposit_ix(base, &lp.key(), nonce, amount, min_shares_out)];
+    send(&mut base.ctx, &ixs, &[&lp.kp]).await.map_err(Refusal::Commit)?;
+    let order = order_pda(&lp.key(), &base.market, nonce);
+    let outcome = outcome_in(&execute_lp_at_logs(base, &t, order).await);
+    match &outcome {
+        Outcome::Cancelled(e) => panic!("the deposit was cancelled (cause {})", e.cause),
+        Outcome::NotFilled(e) => {
+            assert_miss_moved_only_the_fee(base, &lp.key(), &(before, written_off), e.keeper_fee).await;
+            assert_eq!(lp_miss_state(base, lp).await, lp_before, "a missed deposit mints no shares: (pool shares, pending withdraw shares, LP shares, pending shares, requested value, unlock_at, claim nonce)");
+        }
+        Outcome::Filled(_) => {}
+    }
+    let back = user(base, &lp.key()).await.collateral_balance - free;
+    if back > 0 {
+        withdraw(base, &t, back).await.unwrap();
+    }
+    match outcome {
+        Outcome::NotFilled(e) => Err(Refusal::NotFilled { reason: e.reason, fee: e.keeper_fee }),
+        _ => Ok(()),
+    }
 }
 
 pub fn lp_request_ix(base: &Base, lp: &Lp, shares: u64) -> Instruction {
@@ -961,7 +1084,10 @@ pub async fn lp_cancel(base: &mut Base, lp: &Lp) -> Result<(), BanksClientError>
     send(&mut base.ctx, &[ix], &[&lp.kp]).await
 }
 
-pub fn lp_withdraw_ix(base: &Base, lp: &Lp) -> Instruction {
+/// The immediate lp_withdraw, which pays the matured request out of the
+/// vault to `lp.tokens`: on a settled market only (D57 (8); unsettled
+/// claims are orders, `lp_withdraw`).
+pub fn lp_withdraw_settled_ix(base: &Base, lp: &Lp) -> Instruction {
     perps_ix(perps_core::accounts::LpWithdraw {
         owner: lp.key(), market: base.market, lp_pool: base.lp_pool, lp_position: lp.position, vault: base.vault,
         vault_token_account: base.vault_token, owner_token_account: lp.tokens, pyth_price_feed: base.oracle,
@@ -969,9 +1095,48 @@ pub fn lp_withdraw_ix(base: &Base, lp: &Lp) -> Instruction {
     }, perps_core::instruction::LpWithdraw {})
 }
 
-pub async fn lp_withdraw(base: &mut Base, lp: &Lp) -> Result<(), BanksClientError> {
-    let ix = lp_withdraw_ix(base, lp);
-    send(&mut base.ctx, &[ix], &[&lp.kp]).await
+/// Claim `lp`'s matured withdrawal request, as an LP does it now (D57 (8)):
+/// on a settled market the immediate lp_withdraw (`lp_withdraw_settled_ix`),
+/// paid to `lp.tokens`; otherwise an order, committed and executed by the
+/// LP at t* with the qualifying update, whose payout is credited to the
+/// LP's UserAccount (created if needed), not its wallet.
+pub async fn lp_withdraw(base: &mut Base, lp: &Lp) -> Result<(), Refusal> {
+    if market(base).await.is_settled() {
+        let ix = lp_withdraw_settled_ix(base, lp);
+        return send(&mut base.ctx, &[ix], &[&lp.kp]).await.map_err(Refusal::Commit);
+    }
+    ensure_user(base, &lp.kp).await;
+    let nonce = next_nonce(base, &lp.key()).await;
+    let before = miss_state(base, &lp.key()).await;
+    let lp_before = lp_miss_state(base, lp).await;
+    let ix = commit_claim_ix(base, &lp.key(), nonce);
+    send(&mut base.ctx, &[ix], &[&lp.kp]).await.map_err(Refusal::Commit)?;
+    let order = order_pda(&lp.key(), &base.market, nonce);
+    let t = lp.trader(&base.market);
+    match outcome_in(&execute_lp_at_logs(base, &t, order).await) {
+        Outcome::Filled(_) => Ok(()),
+        Outcome::NotFilled(e) => {
+            // The request stays, unclaimed (claim_nonce back to 0), and the
+            // pool pays nothing
+            assert_miss_moved_only_the_fee(base, &lp.key(), &before, e.keeper_fee).await;
+            assert_eq!(lp_miss_state(base, lp).await, lp_before, "a missed claim keeps the request: (pool shares, pending withdraw shares, LP shares, pending shares, requested value, unlock_at, claim nonce)");
+            Err(Refusal::NotFilled { reason: e.reason, fee: e.keeper_fee })
+        }
+        Outcome::Cancelled(e) => panic!("the claim was cancelled (cause {})", e.cause),
+    }
+}
+
+/// What an LP order's miss leaves as it was, besides `miss_state`: the
+/// pool's shares and pending withdrawal shares, and the LpPosition's shares
+/// and request with its claim nonce (0 before a commit and after a miss,
+/// which clears it).
+pub async fn lp_miss_state(base: &mut Base, lp: &Lp) -> Vec<i128> {
+    let p = pool(base).await;
+    let mut v = vec![p.lp_shares as i128, p.pending_withdraw_shares as i128];
+    if let Some(q) = try_load::<LpPosition>(base, lp.position).await {
+        v.extend([q.shares as i128, q.pending_shares as i128, q.requested_value as i128, q.unlock_at as i128, q.claim_nonce as i128]);
+    }
+    v
 }
 
 /// `donor` gives `amount` from `tokens` to the pool.
@@ -1139,13 +1304,18 @@ pub async fn trader(base: &mut Base, usdc: u64) -> Trader {
     t
 }
 
-pub async fn deposit(base: &mut Base, t: &Trader, amount: u64) -> Result<(), BanksClientError> {
+pub fn deposit_ix(base: &Base, t: &Trader, amount: u64) -> Instruction {
     let accounts = perps_core::accounts::DepositCollateral {
         owner: t.key(), user_account: t.user, market: base.market, vault: base.vault,
         vault_token_account: base.vault_token, user_token_account: t.tokens, token_program: spl_token::ID,
         lp_pool: base.lp_pool,
     };
-    send(&mut base.ctx, &[perps_ix(accounts, perps_core::instruction::DepositCollateral { amount })], &[&t.kp]).await
+    perps_ix(accounts, perps_core::instruction::DepositCollateral { amount })
+}
+
+pub async fn deposit(base: &mut Base, t: &Trader, amount: u64) -> Result<(), BanksClientError> {
+    let ix = deposit_ix(base, t, amount);
+    send(&mut base.ctx, &[ix], &[&t.kp]).await
 }
 
 pub async fn withdraw(base: &mut Base, t: &Trader, amount: u64) -> Result<(), BanksClientError> {
@@ -1155,6 +1325,21 @@ pub async fn withdraw(base: &mut Base, t: &Trader, amount: u64) -> Result<(), Ba
         lp_pool: base.lp_pool,
     };
     send(&mut base.ctx, &[perps_ix(accounts, perps_core::instruction::WithdrawCollateral { amount })], &[&t.kp]).await
+}
+
+pub fn init_user_ix(base: &Base, owner: &Pubkey) -> Instruction {
+    let accounts = perps_core::accounts::InitializeUser {
+        owner: *owner, market: base.market, user_account: user_pda(owner, &base.market), system_program: system_program::ID,
+    };
+    perps_ix(accounts, perps_core::instruction::InitializeUser {})
+}
+
+/// Create `kp`'s UserAccount in the market if it has none.
+pub async fn ensure_user(base: &mut Base, kp: &Keypair) {
+    if !exists(base, user_pda(&kp.pubkey(), &base.market)).await {
+        let ix = init_user_ix(base, &kp.pubkey());
+        send(&mut base.ctx, &[ix], &[kp]).await.unwrap();
+    }
 }
 
 // --- market admin ------------------------------------------------------------------
@@ -1204,53 +1389,190 @@ pub async fn update_funding(base: &mut Base) -> Result<(), BanksClientError> {
     send(&mut base.ctx, &[perps_ix(accounts, perps_core::instruction::UpdateFunding {})], &[]).await
 }
 
-// --- positions ----------------------------------------------------------------------
+// --- positions: two-step orders (docs/lp-pool.md D57) ---------------------------------
+//
+// Opens and closes are orders: `open` and `close` commit, move the clock to
+// the order's target time t*, put the qualifying update in place
+// (`qualifying_update`: the pinned account restamped to (t* − 1, t*) at its
+// price, as the pusher would publish it, on markets whose oracle program is
+// not a Pyth Receiver; an update posted into a Receiver-owned account on
+// Receiver markets), and execute as the owner, so no keeper fee is charged.
+// They leave the clock at t* with the pinned account published then.
+//
+// A commit refusal is `Refusal::Commit`; a miss at execution is
+// `Refusal::NotFilled`, after the wrapper has asserted that the miss moved
+// nothing but the keeper fee: the free and reserved balances, the house
+// notional and its reservation, the open interest and the order
+// reservations, and the pool's buckets are as they were before the commit,
+// and an open's Position is gone, a close's still open. `custom_error`
+// compares either by its code.
 
-/// open_position for `owner` at index `market.total_positions` as of now.
-/// Returns the instruction and the position it creates, for sending later.
-pub async fn open_ix(base: &mut Base, owner: &Pubkey, side: u8, size: u64, leverage: u32) -> (Instruction, Pubkey) {
-    open_ix_with(base, owner, side, size, leverage, 0).await
-}
-
-/// `open_ix` with an `acceptable_price` bound (0 = none).
-pub async fn open_ix_with(base: &mut Base, owner: &Pubkey, side: u8, size: u64, leverage: u32, acceptable_price: u64) -> (Instruction, Pubkey) {
-    let index = market(base).await.total_positions;
-    let position = position_pda(owner, &base.market, index);
-    let accounts = perps_core::accounts::OpenPosition {
-        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, position,
-        pyth_price_feed: base.oracle, system_program: system_program::ID, lp_pool: base.lp_pool,
+/// What a miss must leave as it was before the commit: the owner's
+/// (free + fee, reserved, house, pending house), the market's (OI, pending
+/// OI, pending buys and sells) and the pool's (free, position collateral,
+/// treasury, open positions, and its cash and the insurance fund unless the
+/// commit or the execution wrote off due bad debt, `write_off_due`).
+async fn miss_state(base: &mut Base, owner: &Pubkey) -> (Vec<i128>, u64) {
+    let (u, m, p) = (user_pda(owner, &base.market), base.market, base.lp_pool);
+    let (u, m, p) = match (try_load::<UserAccount>(base, u).await, try_load::<Market>(base, m).await, try_load::<LpPool>(base, p).await) {
+        (Some(u), Some(m), Some(p)) => (u, m, p),
+        // An account is missing: the commit will be refused
+        _ => return (Vec::new(), 0),
     };
-    let params = OpenPositionParams { side, size, leverage, acceptable_price };
-    (perps_ix(accounts, perps_core::instruction::OpenPosition { params }), position)
+    let v = [
+        u.collateral_balance, u.reserved_collateral, u.house_entry_notional, u.pending_house_notional,
+        m.long_open_interest, m.short_open_interest, m.pending_long_oi, m.pending_short_oi, m.pending_buy_size, m.pending_sell_size,
+        p.free_collateral, p.position_collateral, p.treasury, p.open_positions, p.cash, m.insurance_fund,
+    ]
+    .iter()
+    .map(|&x| x as i128)
+    .collect();
+    (v, p.bad_debt_written_off_cum)
 }
 
-/// open_position of `contracts` whole contracts at `leverage_x`.
-pub async fn open(base: &mut Base, t: &Trader, side: u8, contracts: u64, leverage_x: u32) -> Result<Pubkey, BanksClientError> {
-    let (ix, position) = open_ix(base, &t.key(), side, contracts * CONTRACT, leverage_x * 1_000).await;
-    send(&mut base.ctx, &[ix], &[&t.kp]).await?;
-    Ok(position)
+/// Assert a miss changed nothing in `miss_state` but the fee out of the
+/// owner's free balance (a keeper fee stays in the free bucket, credited
+/// to the executor).
+async fn assert_miss_moved_only_the_fee(base: &mut Base, owner: &Pubkey, before: &(Vec<i128>, u64), fee: u64) {
+    let (mut want, written_off) = before.clone();
+    want[0] -= fee as i128;
+    let (mut after, written_off_after) = miss_state(base, owner).await;
+    if written_off_after != written_off {
+        // A write-off moved cash and insurance; the rest still holds
+        want.truncate(14);
+        after.truncate(14);
+    }
+    assert_eq!(after, want, "a miss moves nothing but the keeper fee: (free, reserved, house, pending house, OI long/short, pending OI long/short, buys, sells, pool free, position collateral, treasury, open positions, cash, insurance)");
 }
 
-pub fn close_ix(base: &Base, t: &Trader, position: Pubkey) -> Instruction {
-    close_ix_with(base, t, position, 0)
+/// The default bounds of an open of `size` at `leverage` (3 dp), as a
+/// trader would set them: the house's execution price now (the skew price
+/// at the pinned price), the acceptable price 1% past it (a long's above, a
+/// short's below) unless `acceptable_price` is given, kept inside the
+/// commit's ORDER_BAND_BPS band around the pinned price, and `max_collateral`
+/// the margin of the fill at the worse end of the execution price ± 1% (or
+/// at a short's given bound, if higher), at the higher initial margin of
+/// t* and the deadline, as execute_order sizes it (`venue_margin`). With
+/// that bound the order's notional bound is at least the size's notional
+/// at the execution price, so it also passes the commit's notional floor.
+/// Returns `(acceptable_price, max_collateral)`.
+pub async fn open_bounds(base: &mut Base, side: u8, size: u64, leverage: u32, acceptable_price: u64) -> (u64, u64) {
+    let m = market(base).await;
+    let p = pool(base).await;
+    let pinned = raw(base, base.oracle).await.and_then(|x| parse_price_update_v2(&x.data).ok());
+    let t_c = now(base).await;
+    order_bounds(&m, &p, pinned.as_ref(), t_c, side, size, leverage, acceptable_price)
 }
 
-/// close_position with an `acceptable_price` bound (0 = none). No referral:
-/// the three optional slots carry the program id, `lp_pool` is account 13.
-pub fn close_ix_with(base: &Base, t: &Trader, position: Pubkey, acceptable_price: u64) -> Instruction {
-    let accounts = perps_core::accounts::ClosePosition {
-        owner: t.key(), user_account: t.user, market: base.market, position, vault: base.vault,
-        vault_token_account: base.vault_token, user_token_account: t.tokens, pyth_price_feed: base.oracle,
-        token_program: spl_token::ID, user_referral: None, referral_code: None, referrer_token_account: None,
-        lp_pool: base.lp_pool,
+/// `open_bounds` on loaded state: the market, its pool, the pinned update
+/// (None when the pinned account holds none: a commit then refuses on the
+/// feed before any bound matters) and the clock `t_c`.
+#[allow(clippy::too_many_arguments)]
+pub fn order_bounds(m: &Market, p: &LpPool, pinned: Option<&PriceUpdateV2View>, t_c: i64, side: u8, size: u64, leverage: u32, acceptable_price: u64) -> (u64, u64) {
+    let mark = pinned
+        .and_then(|v| perps_core::price::normalize_pyth_price(v.price, v.exponent))
+        .filter(|&x| x > 0)
+        .unwrap_or(usd(OIL_PRICE));
+    let long = side == 0;
+    let skew = m.long_open_interest as i128 - m.short_open_interest as i128;
+    let delta = if long { size as i128 } else { -(size as i128) };
+    let exec = perps_core::pool_math::skew_price_raw(mark, skew, delta, p.params.skew_scale, p.params.max_impact_bps)
+        .and_then(|e| u64::try_from(e).ok())
+        .filter(|&e| e > 0)
+        .unwrap_or(mark);
+    let up = |x: u64| ((x as u128 * 101).div_ceil(100)) as u64;
+    let down = |x: u64| (x as u128 * 99 / 100) as u64;
+    let band = perps_core::instructions::commit_order::ORDER_BAND_BPS as u128;
+    let a = if acceptable_price != 0 {
+        acceptable_price
+    } else if long {
+        up(exec).max((mark as u128 * (10_000 - band)).div_ceil(10_000) as u64)
+    } else {
+        down(exec).min((mark as u128 * (10_000 + band) / 10_000) as u64).max(1)
     };
-    perps_ix(accounts, perps_core::instruction::ClosePosition { acceptable_price })
+    let (lo, hi) = (down(exec), if long { up(exec) } else { up(exec).max(a) });
+    // t* and the deadline as the commit will set them
+    let p_c = pinned.map(|v| v.publish_time).unwrap_or(t_c);
+    let t_star = t_c.max(p_c) + m.min_delay();
+    let deadline = m.order_exec_deadline(t_star).unwrap_or(t_star);
+    let side_ = if long { Side::Long } else { Side::Short };
+    let mut max_collateral = 0u64;
+    for price in [lo, hi] {
+        for t in [t_star, deadline] {
+            let x = perps_core::state::venue_margin(m, side_, size, price, mark, leverage, t);
+            max_collateral = max_collateral.max(x.unwrap_or(0));
+        }
+    }
+    if max_collateral == 0 {
+        // A leverage the margin refuses: the commit refuses it before this matters
+        max_collateral = (size as u128 * hi as u128 / 1_000_000 * 1_000 / leverage.max(1) as u128).max(1) as u64;
+    }
+    (a, max_collateral)
 }
 
-/// Close `position`; the payout goes to `t.tokens`.
-pub async fn close(base: &mut Base, t: &Trader, position: Pubkey) -> Result<(), BanksClientError> {
-    let ix = close_ix(base, t, position);
-    send(&mut base.ctx, &[ix], &[&t.kp]).await
+/// Open through an order with the given bounds (docs/lp-pool.md D57):
+/// commit, execute at t* as the owner (see the section comment). Returns
+/// the order's Position, `[b"oposition", owner, market, nonce]`.
+pub async fn open_order(base: &mut Base, t: &Trader, side: u8, size: u64, leverage: u32, acceptable_price: u64, max_collateral: u64) -> Result<Pubkey, Refusal> {
+    let before = miss_state(base, &t.key()).await;
+    let (ix, order) = commit_ix(base, &t.key(), side, size, leverage, acceptable_price, max_collateral).await;
+    send(&mut base.ctx, &[ix], &[&t.kp]).await.map_err(Refusal::Commit)?;
+    let position = load_order(base, order).await.position;
+    match outcome_in(&execute_at_logs(base, t, order).await) {
+        Outcome::Filled(_) => Ok(position),
+        Outcome::NotFilled(e) => {
+            assert_miss_moved_only_the_fee(base, &t.key(), &before, e.keeper_fee).await;
+            assert!(!exists(base, position).await, "a missed open's Position is closed");
+            Err(Refusal::NotFilled { reason: e.reason, fee: e.keeper_fee })
+        }
+        Outcome::Cancelled(e) => panic!("the open was cancelled (cause {})", e.cause),
+    }
+}
+
+/// `open_order` with `size` (6 dp) at `leverage` (3 dp) and the default
+/// bounds (`open_bounds`); `acceptable_price` 0 takes the default price bound.
+pub async fn open_with(base: &mut Base, t: &Trader, side: u8, size: u64, leverage: u32, acceptable_price: u64) -> Result<Pubkey, Refusal> {
+    let (a, max_collateral) = open_bounds(base, side, size, leverage, acceptable_price).await;
+    open_order(base, t, side, size, leverage, a, max_collateral).await
+}
+
+/// Open `contracts` whole contracts at `leverage_x` through an order with
+/// the default bounds; returns the Position.
+pub async fn open(base: &mut Base, t: &Trader, side: u8, contracts: u64, leverage_x: u32) -> Result<Pubkey, Refusal> {
+    open_with(base, t, side, contracts * CONTRACT, leverage_x * 1_000, 0).await
+}
+
+/// Close `position` through an order with the acceptable price `a` (0 =
+/// none): commit_close (with the referral code the owner's UserReferral
+/// names), execute at t* as the owner. The payout is credited to the
+/// owner's free balance (`collateral_balance`), not its wallet. On a
+/// settled market a position closes at the settlement price through
+/// close_settled_position, here signed by the payer (permissionless), and
+/// is paid the same way.
+pub async fn close_with(base: &mut Base, t: &Trader, position: Pubkey, a: u64) -> Result<(), Refusal> {
+    if market(base).await.is_settled() {
+        return close_settled(base, &t.key(), position).await.map_err(Refusal::Commit);
+    }
+    let before = miss_state(base, &t.key()).await;
+    let held = try_load::<Position>(base, position).await.map(|q| (q.status as u8, q.size, q.collateral, q.entry_price));
+    let order = commit_close(base, t, position, a).await.map_err(Refusal::Commit)?;
+    match outcome_in(&execute_at_logs(base, t, order).await) {
+        Outcome::Filled(_) => Ok(()),
+        Outcome::NotFilled(e) => {
+            assert_miss_moved_only_the_fee(base, &t.key(), &before, e.keeper_fee).await;
+            let q: Position = load(base, position).await;
+            assert_eq!(Some((q.status as u8, q.size, q.collateral, q.entry_price)), held, "a missed close leaves the position as it was");
+            assert_eq!(q.close_order_nonce, 0, "and no longer close-pending");
+            Err(Refusal::NotFilled { reason: e.reason, fee: e.keeper_fee })
+        }
+        Outcome::Cancelled(e) => panic!("the close was cancelled (cause {})", e.cause),
+    }
+}
+
+/// Close `position` through an order with no price bound; the payout goes
+/// to `t`'s free balance.
+pub async fn close(base: &mut Base, t: &Trader, position: Pubkey) -> Result<(), Refusal> {
+    close_with(base, t, position, 0).await
 }
 
 pub fn liquidate_ix(base: &Base, keeper: &Trader, owner: &Pubkey, position: Pubkey) -> Instruction {
@@ -1521,6 +1843,16 @@ pub async fn execute_at_logs(base: &mut Base, keeper: &Trader, order: Pubkey) ->
     send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap()
 }
 
+/// Execute `order` as `keeper` at the clock as it is (at or after its t*,
+/// before its deadline: an executor acting late), with its qualifying
+/// update put in place (`qualifying_update`; the clock does not move).
+pub async fn execute_late(base: &mut Base, keeper: &Trader, order: Pubkey) -> Outcome {
+    let o = load_order(base, order).await;
+    let update = qualifying_update(base, &o).await;
+    let ix = execute_order_ix(base, &keeper.key(), order, &o, update, keeper.key() != o.owner);
+    outcome_in(&send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap())
+}
+
 // --- close orders (docs/lp-pool.md D57) ------------------------------------------
 
 /// `[b"user_referral", owner]`.
@@ -1589,6 +1921,181 @@ pub async fn close_via_order(base: &mut Base, t: &Trader, pos: Pubkey, a: u64) -
         }
     }
     outcome
+}
+
+// --- LP orders (docs/lp-pool.md D57 (8)) -------------------------------------------
+//
+// LP deposits and claims through the LP's UserAccount: commit_lp_deposit,
+// commit_lp_withdraw, execute_lp_order and cancel_expired_lp. `lp_deposit`
+// and `lp_withdraw` above wrap them for a whole deposit or claim.
+
+/// An LP with a UserAccount in the market (D57 (8)): LP orders reserve from
+/// and pay into its free balance.
+pub struct LpUser {
+    pub kp: Keypair,
+    pub tokens: Pubkey,
+    pub user: Pubkey,
+    pub position: Pubkey,
+}
+
+impl LpUser {
+    pub fn key(&self) -> Pubkey {
+        self.kp.pubkey()
+    }
+
+    pub fn lp(&self) -> Lp {
+        Lp { kp: self.kp.insecure_clone(), tokens: self.tokens, position: self.position }
+    }
+
+    pub fn trader(&self) -> Trader {
+        Trader { kp: self.kp.insecure_clone(), tokens: self.tokens, user: self.user }
+    }
+}
+
+pub fn update_funding_ix(base: &Base) -> Instruction {
+    let accounts = perps_core::accounts::UpdateFunding { keeper: base.ctx.payer.pubkey(), market: base.market, pyth_price_feed: base.oracle };
+    perps_ix(accounts, perps_core::instruction::UpdateFunding {})
+}
+
+/// Send `ixs`, preceded by an update_funding crank when funding is not
+/// current (lp_request_withdrawal requires it, §8).
+pub async fn send_current(base: &mut Base, ixs: &[Instruction], signer: &Keypair) -> Result<(), BanksClientError> {
+    let t = now(base).await;
+    let mut all = Vec::new();
+    if !market(base).await.funding_current(t) {
+        all.push(update_funding_ix(base));
+    }
+    all.extend_from_slice(ixs);
+    send(&mut base.ctx, &all, &[signer]).await
+}
+
+/// A wallet with an LpPosition and a UserAccount: `pooled` deposited into
+/// the pool (`lp_deposit`: the seed when the pool has no LPs, else a
+/// deposit order), `free` deposited as free collateral, nothing left in the
+/// wallet but, on a market with a keeper fee above `free`, the difference
+/// the deposit order's reserve needed.
+pub async fn lp_user(base: &mut Base, pooled: u64, free: u64) -> LpUser {
+    let kp = funded_keypair(base).await;
+    let top = market(base).await.keeper_fee.saturating_sub(free);
+    let tokens = token_account(base, &kp.pubkey(), pooled + free + top).await;
+    let position = lp_position_pda(&base.lp_pool, &kp.pubkey(), 0);
+    let init = perps_ix(perps_core::accounts::InitLpPosition {
+        owner: kp.pubkey(), lp_pool: base.lp_pool, lp_position: position, system_program: system_program::ID,
+    }, perps_core::instruction::InitLpPosition { class: 0 });
+    let u = LpUser { user: user_pda(&kp.pubkey(), &base.market), kp, tokens, position };
+    let iu = init_user_ix(base, &u.key());
+    send(&mut base.ctx, &[init, iu], &[&u.kp]).await.unwrap();
+    if free > 0 {
+        deposit(base, &u.trader(), free).await.unwrap();
+    }
+    if pooled > 0 {
+        lp_deposit(base, &u.lp(), pooled, 0).await.unwrap();
+    }
+    u
+}
+
+/// The protocol's seed LP (the admin) with a UserAccount holding `free`.
+pub async fn seed_user(base: &mut Base, free: u64) -> LpUser {
+    let kp = base.seed_lp.kp.insecure_clone();
+    let u = LpUser { user: user_pda(&kp.pubkey(), &base.market), tokens: base.seed_lp.tokens, position: base.seed_lp.position, kp };
+    ensure_user(base, &u.kp).await;
+    if free > 0 {
+        mint_to(base, u.tokens, free).await;
+        deposit(base, &u.trader(), free).await.unwrap();
+    }
+    u
+}
+
+/// lp_request_withdrawal of `shares` by `u`, cranking funding first if due.
+pub async fn request(base: &mut Base, u: &LpUser, shares: u64) -> Result<(), BanksClientError> {
+    let r = lp_request_ix(base, &u.lp(), shares);
+    send_current(base, &[r], &u.kp).await
+}
+
+pub fn lp_cancel_ix(base: &Base, u: &LpUser) -> Instruction {
+    perps_ix(perps_core::accounts::LpCancelWithdrawal {
+        owner: u.key(), lp_pool: base.lp_pool, lp_position: u.position,
+    }, perps_core::instruction::LpCancelWithdrawal {})
+}
+
+pub async fn cancel_request(base: &mut Base, u: &LpUser) -> Result<(), BanksClientError> {
+    let c = lp_cancel_ix(base, u);
+    send(&mut base.ctx, &[c], &[&u.kp]).await
+}
+
+pub fn commit_deposit_ix(base: &Base, owner: &Pubkey, nonce: u64, amount: u64, min_shares_out: u64) -> Instruction {
+    perps_ix(perps_core::accounts::CommitLpDeposit {
+        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, lp_pool: base.lp_pool,
+        lp_position: lp_position_pda(&base.lp_pool, owner, 0), pyth_price_feed: base.oracle,
+        order: order_pda(owner, &base.market, nonce), system_program: system_program::ID,
+    }, perps_core::instruction::CommitLpDeposit { nonce, amount, min_shares_out })
+}
+
+pub fn commit_claim_ix(base: &Base, owner: &Pubkey, nonce: u64) -> Instruction {
+    perps_ix(perps_core::accounts::CommitLpWithdraw {
+        owner: *owner, user_account: user_pda(owner, &base.market), market: base.market, lp_pool: base.lp_pool,
+        lp_position: lp_position_pda(&base.lp_pool, owner, 0), pyth_price_feed: base.oracle,
+        order: order_pda(owner, &base.market, nonce), system_program: system_program::ID,
+    }, perps_core::instruction::CommitLpWithdraw { nonce })
+}
+
+/// execute_lp_order of `o` (at `order`) by `executor`, reading
+/// `price_update`; `keeper_fee` passes the executor's UserAccount.
+pub fn execute_lp_ix(base: &Base, executor: &Pubkey, order: Pubkey, o: &PendingOrder, price_update: Pubkey, keeper_fee: bool) -> Instruction {
+    perps_ix(perps_core::accounts::ExecuteLpOrder {
+        executor: *executor, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
+        lp_pool: base.lp_pool, lp_position: o.position, order, price_update,
+        keeper_fee_account: keeper_fee.then(|| user_pda(executor, &base.market)),
+    }, perps_core::instruction::ExecuteLpOrder {})
+}
+
+pub fn cancel_lp_ix(base: &Base, signer: &Pubkey, order: Pubkey, o: &PendingOrder) -> Instruction {
+    perps_ix(perps_core::accounts::CancelExpiredLp {
+        signer: *signer, owner: o.owner, user_account: user_pda(&o.owner, &base.market), market: base.market,
+        lp_position: o.position, order,
+    }, perps_core::instruction::CancelExpiredLp {})
+}
+
+pub async fn commit_deposit(base: &mut Base, u: &LpUser, amount: u64, min_shares_out: u64) -> Result<Pubkey, BanksClientError> {
+    let nonce = next_nonce(base, &u.key()).await;
+    let ix = commit_deposit_ix(base, &u.key(), nonce, amount, min_shares_out);
+    send(&mut base.ctx, &[ix], &[&u.kp]).await?;
+    Ok(order_pda(&u.key(), &base.market, nonce))
+}
+
+pub async fn commit_claim(base: &mut Base, u: &LpUser) -> Result<Pubkey, BanksClientError> {
+    let nonce = next_nonce(base, &u.key()).await;
+    let ix = commit_claim_ix(base, &u.key(), nonce);
+    send(&mut base.ctx, &[ix], &[&u.kp]).await?;
+    Ok(order_pda(&u.key(), &base.market, nonce))
+}
+
+/// Execute an LP order as `keeper` at its target time: the clock to t*,
+/// the qualifying update (`qualifying_update`), the keeper's UserAccount
+/// for the fee unless the keeper is the owner.
+pub async fn execute_lp_at(base: &mut Base, keeper: &Trader, order: Pubkey) -> Outcome {
+    outcome_in(&execute_lp_at_logs(base, keeper, order).await)
+}
+
+pub async fn execute_lp_at_logs(base: &mut Base, keeper: &Trader, order: Pubkey) -> Vec<String> {
+    let o = load_order(base, order).await;
+    set_clock(base, o.target_time).await;
+    let update = qualifying_update(base, &o).await;
+    let ix = execute_lp_ix(base, &keeper.key(), order, &o, update, keeper.key() != o.owner);
+    send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await.unwrap()
+}
+
+/// Execute with what the pinned account holds, at the clock as it is.
+pub async fn execute_lp_now(base: &mut Base, keeper: &Trader, order: Pubkey) -> Result<Outcome, BanksClientError> {
+    let o = load_order(base, order).await;
+    let ix = execute_lp_ix(base, &keeper.key(), order, &o, base.oracle, keeper.key() != o.owner);
+    Ok(outcome_in(&send_logs(&mut base.ctx, &[ix], &[&keeper.kp]).await?))
+}
+
+pub async fn cancel_lp(base: &mut Base, signer: &Trader, order: Pubkey) -> Result<Outcome, BanksClientError> {
+    let o = load_order(base, order).await;
+    let ix = cancel_lp_ix(base, &signer.key(), order, &o);
+    Ok(outcome_in(&send_logs(&mut base.ctx, &[ix], &[&signer.kp]).await?))
 }
 
 // --- venues -----------------------------------------------------------------------

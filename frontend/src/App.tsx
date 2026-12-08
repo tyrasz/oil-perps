@@ -17,6 +17,7 @@ import { PriceAlerts } from './components/PriceAlerts';
 import { ReferralPanel } from './components/ReferralPanel';
 import { AdminPanel } from './components/AdminPanel';
 import { useTriggerOrderMonitor } from './hooks/useTriggerOrderMonitor';
+import { usePendingOrders } from './hooks/usePendingOrders';
 import { useMarketFeed } from './hooks/useMarket';
 import { NETWORK } from './config/program';
 import './App.css';
@@ -28,6 +29,9 @@ function App() {
 
   // Single app-wide market data feed (REST polling + WebSocket)
   useMarketFeed();
+
+  // The wallet's delayed orders, followed to their outcomes (docs/lp-pool.md D57)
+  usePendingOrders();
 
   // Initialize trigger order monitoring (TP/SL execution)
   useTriggerOrderMonitor();

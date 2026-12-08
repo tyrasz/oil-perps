@@ -149,6 +149,39 @@ export function isFresh(publishTime: number, now: number, maxAgeSecs = MAX_PRICE
   return publishTime >= now ? publishTime - now <= MAX_FUTURE_PUBLISH_SECS : now - publishTime <= maxAgeSecs;
 }
 
+/**
+ * `price::normalize_pyth_price`: a Pyth price at `exponent` in 6 decimals,
+ * rounded down; null when the price is not positive or rounds to 0.
+ */
+export function normalizePythPrice(price: bigint, exponent: number): bigint | null {
+  if (price <= 0n) return null;
+  const shift = 6 + exponent;
+  const out = shift >= 0 ? price * 10n ** BigInt(shift) : price / 10n ** BigInt(-shift);
+  return out > 0n ? out : null;
+}
+
+/** Why an update does not qualify for an order (`pyth_receiver::WindowRejection`), in the program's order. */
+export type WindowRejection = 'BeforeTarget' | 'NotFirst' | 'PastWindow';
+export type WindowCheck = { ok: true } | { ok: false; reason: WindowRejection };
+
+/**
+ * `pyth_receiver::order_window` (docs/lp-pool.md D57, "The price rule"):
+ * whether the update with `prevPublishTime` and `publishTime` is the one an
+ * order with target time `tStar` fills at,
+ *
+ *   prev_publish_time < t* <= publish_time <= t* + window
+ *
+ * checked in the program's order (BeforeTarget, NotFirst, PastWindow), so
+ * only the first update at or after t* qualifies. Whole seconds; the same
+ * rule as backend/pusher's timing.ts.
+ */
+export function inOrderWindow(prevPublishTime: number, publishTime: number, tStar: number, windowSecs: number): WindowCheck {
+  if (publishTime < tStar) return { ok: false, reason: 'BeforeTarget' };
+  if (prevPublishTime >= tStar) return { ok: false, reason: 'NotFirst' };
+  if (publishTime > tStar + windowSecs) return { ok: false, reason: 'PastWindow' };
+  return { ok: true };
+}
+
 /** Whether two 32-byte values (feed ids, keys) are equal. */
 export function sameFeedId(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === 32 && b.length === 32 && a.every((x, i) => x === b[i]);

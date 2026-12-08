@@ -124,10 +124,11 @@ impl Sim {
         let fatal = self.checks.fatal_count();
         let solvency_failures = self.checks.results.get(crate::checks::SOLVENCY).map_or(0, |r| r.1);
         let pool = self.pool_report().await;
+        let orders = self.orders_report();
         let m = &self.metrics;
         json!({
             "config": { "scenario": self.cfg.scenario.name(), "strict_solvency": self.cfg.strict_solvency, "seed": self.cfg.seed, "days": self.cfg.days, "tick_secs": self.cfg.tick_secs, "mode": info.mode, "start_time": info.start_time, "end_time": self.now, "ticks": info.ticks },
-            "runtime": { "wall_secs": info.wall_secs, "transactions": self.chain.transactions, "failed_transactions": self.chain.failed_transactions, "account_in_use_retries": self.chain.lock_retries },
+            "runtime": { "wall_secs": info.wall_secs, "transactions": self.chain.transactions, "failed_transactions": self.chain.failed_transactions, "account_in_use_retries": self.chain.lock_retries, "blockhash_waits": self.chain.blockhash_waits },
             "oracle": {
                 "start": 75.0, "end": self.px as f64 / 1e6, "min": info.price_min as f64 / 1e6, "max": info.price_max as f64 / 1e6,
                 "jumps": self.oracle.jumps.iter().map(|(t, j)| json!({ "time": t, "move_pct": j })).collect::<Vec<_>>(), "outages": self.oracle.outages, "wide_confidence": self.oracle.wide_conf,
@@ -163,6 +164,7 @@ impl Sim {
                 "first_insolvent_tick": m.first_insolvent,
             },
             "pool": pool,
+            "orders": orders,
             "probes": self.metrics.probes.iter().map(|(k, p)| (k.clone(), json!({
                 "checked": p.checked, "ok": p.ok, "not_reached": p.not_reached, "last": p.last,
             }))).collect::<serde_json::Map<_, _>>(),
@@ -189,6 +191,41 @@ impl Sim {
 }
 
 impl Sim {
+    /// The report's delayed-orders section (D57): commits, fills, misses by
+    /// kind and reason, cancellations, keeper fees, the fill latency past t*
+    /// and the orders the executor withheld with the price they would have
+    /// filled at.
+    fn orders_report(&self) -> Value {
+        let m = &self.metrics;
+        let mut lat = m.fill_latency.clone();
+        lat.sort_unstable();
+        let q = |f: f64| lat.get(((lat.len() as f64 - 1.0) * f).round().max(0.0) as usize).copied();
+        let mut by_kind: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut cancel_causes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_owner = 0u64;
+        for t in &self.ledger.pending {
+            let kind = format!("{:?}", t.kind);
+            let end = match &t.end {
+                Some(crate::ledger::PendingEnd::Filled { .. }) => "filled".to_string(),
+                Some(crate::ledger::PendingEnd::NotFilled { reason, .. }) => format!("not_filled:{}", reason),
+                Some(crate::ledger::PendingEnd::Cancelled { cause }) => {
+                    *cancel_causes.entry(format!("cause{}", cause)).or_default() += 1;
+                    "cancelled".to_string()
+                }
+                None => "live_at_end".to_string(),
+            };
+            *by_kind.entry(kind).or_default().entry(end).or_default() += 1;
+            by_owner += (t.self_execute && matches!(t.end, Some(crate::ledger::PendingEnd::Filled { .. }))) as u64;
+        }
+        json!({
+            "committed": m.orders_committed, "filled": m.orders_filled, "cancelled": m.pending_cancelled,
+            "not_filled": m.not_filled, "by_kind": by_kind, "cancel_causes": cancel_causes,
+            "keeper_fees_usdc": usdc(m.keeper_fees), "filled_by_owner": by_owner,
+            "fill_latency_secs": { "count": lat.len(), "p50": q(0.5), "p90": q(0.9), "max": lat.last() },
+            "withheld": m.withheld_orders,
+        })
+    }
+
     /// The report's pool section (docs/lp-pool.md §16.7): NAV path,
     /// drawdown, capital use, haircuts, ADL, funding drops and the weekend
     /// criterion per weekly close.
@@ -252,6 +289,11 @@ pub fn print_summary(r: &Value) {
     let kind = |k: &str| bd.iter().filter(|e| e["kind"].as_str() == Some(k)).count();
     println!("bad debt: {} close deficits (${:.2}), {} liquidation deficits, reward top-ups ${:.2}, uncovered ${:.2}", kind("close"), f(&r["closes"]["deficit_usdc"]), kind("liquidation"),
         reward_top_ups(r), f(&r["bad_debt"]["uncovered_usdc"]));
+    let or = &r["orders"];
+    println!("orders (D57): {} committed, {} filled ({} by their owners), {} cancelled; keeper fees ${:.2}; fill latency past t* p50 {} s, p90 {} s, max {} s",
+        or["committed"], or["filled"], or["filled_by_owner"], or["cancelled"], f(&or["keeper_fees_usdc"]),
+        or["fill_latency_secs"]["p50"], or["fill_latency_secs"]["p90"], or["fill_latency_secs"]["max"]);
+    println!("  not filled {} | cancel causes {} | withheld {}", or["not_filled"], or["cancel_causes"], or["withheld"].as_array().map_or(0, |w| w.len()));
     let fu = &r["funding"];
     println!("funding: {} cranks, {} periods charged, {} dropped (must be 0)", fu["updates"], fu["periods"], fu["periods_dropped"]);
     let ins = &r["insurance"];
